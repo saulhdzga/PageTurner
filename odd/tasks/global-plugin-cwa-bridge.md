@@ -327,3 +327,22 @@ online to match device paths, and it was offline during the check.
 One consequence worth knowing: because positions now come from CWA, the
 "In progress" list is empty when the Kindle is offline, whereas the sidecar
 version could be built from device files alone.
+
+### Taking over session B (2026-11-02)
+
+The user consolidated both workstreams into one session. Device configuration
+was verified on the device rather than assumed, and it was further along than
+session B's status note claimed:
+
+- The `cwa` OPDS catalog already existed with `raw_names = true` (KOReader's
+  "Use server filenames"), which is exactly what collision 1 needs from the
+  KOReader side.
+- `sync_dir` was already `/mnt/us/documents/Calibre`.
+- `download_dir` was the remaining gap: `/mnt/us/documents`. Corrected and
+  read back, after checking the edited file with `luac5.1 -p`.
+- KOSync comes from `cwasync.koplugin` with `auto_sync = true`, confirming D1
+  (CWA canonical) and raising D3 (an auto-pull on open can move the document
+  under a phone-driven session).
+- `ops/koreader/README.md` now records the configuration with the mechanism:
+  `getFileName()` returns nil when `raw_names` is set, so
+  `getLocalDownloadPath()` falls back to the server's `Content-Disposition`.
