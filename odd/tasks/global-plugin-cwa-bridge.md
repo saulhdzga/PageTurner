@@ -177,5 +177,17 @@ be exception-proof and free of mutable external state.
       current path, so it now reports "Already open — page N" instead.
 - [x] T9 — Hide books at 0% from the "In progress" section: a book that was
       opened but not advanced is not in progress.
-- [ ] T10 — Correct CWA's title for the Iain M. Banks book (`Excesión` ->
-      `Excession`) so it matches the device file at the source.
+- [x] T10 — Correct CWA's title for the Iain M. Banks book (`Excesión` ->
+      `Excession`) so it matches the device file at the source. Done with
+      `calibredb set_metadata 46 --field title:Excession`; the app now matches
+      it and it left the missing list. The catalogue count stayed at 9 because
+      the newly uploaded `Halo: Cryptum` entered it in the same refresh.
+
+## Plugin verification status (2026-11-01)
+
+- `progress`: verified. Returns 10 sidecar rows, and reports `finished` for
+  books at 100%.
+- `rm`: only the error path has been exercised (missing file -> error).
+- `fetch`: failed with "HTTP redirect not supported" (LuaSec does not follow
+  redirects). Fixed in cwa5 by resolving the chain with a null sink first,
+  then downloading from the final URL. **Not yet installed or run.**
