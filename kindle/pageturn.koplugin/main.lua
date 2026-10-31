@@ -34,8 +34,11 @@ local _ = require("gettext")
 local DEFAULT_PORT = 9099
 local POLL_INTERVAL = 0.1
 local MAX_HISTORY = 20
-local MAX_DOCUMENTS = 250
+local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
+
+-- Bumped on every change so `diag` can prove which build is actually loaded.
+local PLUGIN_VERSION = "2026-10-31-lfs2"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -295,30 +298,58 @@ local function getLfs()
     return lfsModule or nil
 end
 
--- Walks the documents tree rather than reading history: history only knows what
--- was opened, which is exactly the wrong set for "what is installed".
-function PageTurn:listDocuments(root, limit)
+-- lfs exposes the same call as both attr() and attributes() depending on
+-- version, and the bundled binding may omit one. Calling a nil function here
+-- raised, the pcall in the poll loop swallowed it, and the client saw silence
+-- instead of an error.
+local function safeAttr(lfs, path)
+    local fn = lfs.attr or lfs.attributes
+    if type(fn) ~= "function" then
+        return nil
+    end
+    local ok, attr = pcall(fn, path)
+    if ok then
+        return attr
+    end
+    return nil
+end
+
+-- Reports which lfs calls the bundled binding actually exposes.
+local function lfsApiName()
+    local lfs = getLfs()
+    if not lfs then
+        return "none"
+    end
+    local parts = {}
+    parts[#parts + 1] = type(lfs.dir) == "function" and "dir" or "no-dir"
+    if type(lfs.attr) == "function" then
+        parts[#parts + 1] = "attr"
+    end
+    if type(lfs.attributes) == "function" then
+        parts[#parts + 1] = "attributes"
+    end
+    return table.concat(parts, "+")
+end
+
+function PageTurn:walkDocuments(root, limit)
     local out = {}
-    if type(root) ~= "string" or root == "" then
-        root = DOCUMENTS_ROOT
-    end
-    if root:sub(1, 7) ~= "/mnt/us" then
-        return out, "path outside /mnt/us"
-    end
     local lfs = getLfs()
     if not lfs then
         return out, "no filesystem api"
+    end
+    if type(lfs.dir) ~= "function" then
+        return out, "filesystem api has no dir()"
     end
     -- Iterative walk: an explicit stack keeps deep trees off the Lua call stack.
     local stack = { root }
     while #stack > 0 and #out < limit do
         local dir = table.remove(stack)
         local ok, iter, dir_obj = pcall(lfs.dir, dir)
-        if ok and iter then
+        if ok and type(iter) == "function" then
             for entry in iter, dir_obj do
                 if entry ~= "." and entry ~= ".." then
                     local path = dir .. "/" .. entry
-                    local attr = lfs.attr(path)
+                    local attr = safeAttr(lfs, path)
                     if attr then
                         if attr.mode == "directory" then
                             stack[#stack + 1] = path
@@ -341,6 +372,26 @@ function PageTurn:listDocuments(root, limit)
     return out
 end
 
+-- Walks the documents tree rather than reading history: history only knows what
+-- was opened, which is exactly the wrong set for "what is installed".
+-- Always returns a reason on failure so the caller can reply instead of
+-- leaving the client waiting.
+function PageTurn:listDocuments(root, limit)
+    if type(root) ~= "string" or root == "" then
+        root = DOCUMENTS_ROOT
+    end
+    if root:sub(1, 7) ~= "/mnt/us" then
+        return nil, "path outside /mnt/us"
+    end
+    local ok, out, err = pcall(function()
+        return self:walkDocuments(root, limit)
+    end)
+    if not ok then
+        return nil, "walk raised: " .. tostring(out)
+    end
+    return out, err
+end
+
 function PageTurn:diagJson()
     local ui = self.ui
     local reader = getReader()
@@ -355,9 +406,10 @@ function PageTurn:diagJson()
         end, "nil"))
     end
     return string.format(
-        '{"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
+        '{"version":%s,"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
         '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
-        '"has_frontlight":%s,"intensity":%s}',
+        '"has_frontlight":%s,"intensity":%s,"lfs":%s}',
+        jsonStr(PLUGIN_VERSION),
         jsonStr(ui and "yes" or "no"),
         jsonStr(ui and ui.name or ""),
         tostring(ui and ui.openFile ~= nil),
@@ -366,7 +418,8 @@ function PageTurn:diagJson()
         tostring(reader ~= nil and reader.switchDocument ~= nil),
         tostring(has_history),
         tostring(has_frontlight),
-        intensity == "nil" and "null" or jsonStr(intensity))
+        intensity == "nil" and "null" or jsonStr(intensity),
+        jsonStr(lfsApiName()))
 end
 
 -- Tries the reader first, then the file manager. Returns ok plus the name of
@@ -423,8 +476,8 @@ function PageTurn:handleCommand(raw, host, port)
         self:reply(self:listJson(), host, port)
     elseif cmd == "ls" then
         local books, err = self:listDocuments(rest, MAX_DOCUMENTS)
-        if err then
-            self:reply("error: " .. err, host, port)
+        if err or not books then
+            self:reply("error: " .. tostring(err or "unknown"), host, port)
         else
             self:reply("[" .. table.concat(books, ",") .. "]", host, port)
         end
