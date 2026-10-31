@@ -420,3 +420,30 @@ re-download still resumes (accepted behaviour, D2).
 With this, every plugin command has been exercised on the device at least
 once: ping, next, prev, ok, status, list, ls, progress, fetch, rm, open, diag,
 help.
+
+### Loose ends closed (2026-11-02)
+
+**Password rotated.** The CWA password leaked into the session transcript when a
+masking pattern failed on the `["password"]` key form.
+
+- New password generated locally (24 alphanumeric chars), passed to the
+  container over stdin so it never appeared in a command line or argv.
+- Hash created with `werkzeug.security.generate_password_hash` *inside* the CWA
+  container, so the format (`scrypt:32768:8:1`) matches what CWA verifies.
+- Verified: old password → 401, new password → 200 on `/opds/`, and the username
+  is case-insensitive (cwasync stores `Saul`, the account is `saul`).
+- App preferences updated; the app now loads 115 in catalogue with the new
+  credential, so OPDS auth is proven end to end.
+- **Outstanding:** the Kindle's `cwasync` password is still the old one, so
+  KOSync will fail until it is updated. `ops/koreader/set-cwasync-password.py`
+  does it, and the README documents the three consumers of that one password.
+
+**KOSync percentage units normalised.** The column mixed fractions and percents
+(`6.94` beside `0.1`). One row was divided by 100 so every row is a fraction;
+the endpoint still reports Daemon 7% and Casa Capitular Dune 10%, now from
+consistent data. The endpoint's >1.5 heuristic stays as a safety net.
+
+**Orphan `kosync_progress` row left in place deliberately.** `e885a82a…` matches
+no recorded checksum, so it resolves to no book. It is inert, and deleting it
+would destroy a position for a book that might be re-imported with that hash
+later. Not worth the risk for one unreachable row.

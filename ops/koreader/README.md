@@ -60,3 +60,38 @@ grep -nE '".download_dir."' "Internal Storage/koreader/settings.reader.lua"
 ```
 
 Validate before trusting the file: `luac5.1 -p settings.reader.lua`.
+
+## Rotating the CWA password
+
+CWA's KOSync authenticates against the same `user` row as the web UI and OPDS,
+so one password change affects three consumers:
+
+| Consumer | Where it is stored | How to update |
+| --- | --- | --- |
+| Web login | `user.password` in CWA's `app.db` (scrypt) | the change itself |
+| OPDS basic auth (phone app) | app preferences `cwa_pass` | app → Library → overflow → CWA settings |
+| KOSync (cwasync on the Kindle) | `["cwasync"]["password"]` in `settings.reader.lua` | this directory's `set-cwasync-password.py` |
+
+The Kindle's OPDS *catalog* entry stores only a username, so it prompts for the
+password on the next download rather than failing silently.
+
+Rotate the hash with the same library CWA verifies with, so the format always
+matches:
+
+```
+openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 24 > /tmp/newpass
+docker exec -i calibre-web-automated python3 -c '
+import sys, sqlite3
+from werkzeug.security import generate_password_hash
+pw = sys.stdin.readline().strip()
+c = sqlite3.connect("/config/app.db")
+c.execute("update user set password=? where name=?", (generate_password_hash(pw), "saul"))
+c.commit()' < /tmp/newpass
+```
+
+Then update the device copy, validating before replacing:
+
+```
+python3 set-cwasync-password.py "<...>/settings.reader.lua" "$(cat /tmp/newpass)"
+luac5.1 -p "<...>/settings.reader.lua.new" && mv "<...>.new" "<...>"
+```
