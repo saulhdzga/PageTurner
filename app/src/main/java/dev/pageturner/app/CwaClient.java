@@ -42,7 +42,10 @@ public final class CwaClient {
     private static final String ACQUISITION_REL = "http://opds-spec.org/acquisition";
     private static final String THUMBNAIL_REL = "http://opds-spec.org/image/thumbnail";
     private static final String IMAGE_REL = "http://opds-spec.org/image";
+    private static final String COVER_REL = "http://opds-spec.org/cover";
     private static final String SUBSECTION_REL = "subsection";
+    private static final String SUBSECTION_URL_REL = "http://opds-spec.org/subsection";
+    private static final String CRAWLABLE_REL = "http://opds-spec.org/crawlable";
 
     private CwaClient() {
     }
@@ -82,9 +85,25 @@ public final class CwaClient {
      */
     public static List<CwaBook> fetchCatalog(String baseUrl, String user, String password)
             throws IOException {
-        String url = normalizeCatalogUrl(baseUrl);
-        Feed feed = fetchFeed(url, user, password);
+        return collectBooks(fetchFeed(normalizeCatalogUrl(baseUrl), user, password),
+                user, password);
+    }
 
+    /** The shelves navigation feed at {@code /opds/shelfindex}. */
+    public static List<CwaBook> fetchShelves(String baseUrl, String user, String password)
+            throws IOException {
+        String url = normalizeCatalogUrl(baseUrl) + "/shelfindex";
+        return fetchFeed(url, user, password).subsections;
+    }
+
+    /** Books on an arbitrary feed, descending navigation and following pages. */
+    public static List<CwaBook> fetchBooks(String url, String user, String password)
+            throws IOException {
+        return collectBooks(fetchFeed(url, user, password), user, password);
+    }
+
+    private static List<CwaBook> collectBooks(Feed feed, String user, String password)
+            throws IOException {
         // Calibre-Web nests navigation: /opds -> /opds/books -> /opds/books/letter/00
         // -> actual books. Descend until a feed yields books, bounded so a
         // mis-shaped catalogue cannot loop.
@@ -262,6 +281,8 @@ public final class CwaClient {
                                             || type.contains("acquisition")));
                             boolean isNavigation =
                                     SUBSECTION_REL.equals(rel)
+                                    || SUBSECTION_URL_REL.equals(rel)
+                                    || CRAWLABLE_REL.equals(rel)
                                     || (rel == null && type != null
                                         && type.contains("opds-catalog"));
 
@@ -269,7 +290,8 @@ public final class CwaClient {
                                 href = absolute(linkHref, baseUrl);
                             } else if (isNavigation) {
                                 subsection = absolute(linkHref, baseUrl);
-                            } else if (THUMBNAIL_REL.equals(rel) || IMAGE_REL.equals(rel)) {
+                            } else if (THUMBNAIL_REL.equals(rel) || IMAGE_REL.equals(rel)
+                                    || COVER_REL.equals(rel)) {
                                 if (cover == null || THUMBNAIL_REL.equals(rel)) {
                                     cover = absolute(linkHref, baseUrl);
                                 }
