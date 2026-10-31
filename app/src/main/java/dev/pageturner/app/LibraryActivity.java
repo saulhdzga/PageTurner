@@ -800,14 +800,8 @@ public class LibraryActivity extends Activity {
                     kindleError = e.getMessage();
                 }
             }
-            List<dev.pageturner.core.ProgressEntry> progress = null;
-            if (host != null) {
-                try {
-                    progress = KindleClient.progress(host);
-                } catch (Exception ignored) {
-                    // Progress is a nicety; never let it hide the library.
-                }
-            }
+            // Progress authority is CWA's database (decision D1): the device
+            // sidecar is NOT consulted, and the two are never compared.
             java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
             if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
                 try {
@@ -870,6 +864,23 @@ public class LibraryActivity extends Activity {
             }
             if (kindleError != null && catalogue == null) {
                 note.append(" (").append(kindleError).append(")");
+            }
+
+            // Build the reading list from CWA positions only.
+            List<dev.pageturner.core.ProgressEntry> progress = null;
+            if (books != null && catalogue != null) {
+                progress = new ArrayList<>();
+                for (BookEntry deviceBook : books) {
+                    CwaClient.CwaBook match = bestMatch(deviceBook, catalogue);
+                    String title = match != null && !match.title.isEmpty()
+                            ? match.title : deviceBook.baseName();
+                    CwaClient.MetaEntry entry = meta.get(normalize(title));
+                    if (entry != null && entry.position != null) {
+                        progress.add(new dev.pageturner.core.ProgressEntry(
+                                deviceBook.name, deviceBook.path, entry.position,
+                                entry.position >= 100));
+                    }
+                }
             }
 
             final List<BookEntry> finalBooks = books;

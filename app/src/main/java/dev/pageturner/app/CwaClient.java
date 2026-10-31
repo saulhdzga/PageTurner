@@ -87,14 +87,20 @@ public final class CwaClient {
         public final String series;
         public final String pubdate;
         public final double seriesIndex;
+        /** KOSync position in percent; null when CWA has no synced position. */
+        public final Integer position;
+        /** Raw stored value, which is not consistently scaled. */
+        public final Double positionRaw;
 
         MetaEntry(String title, String authors, String series, String pubdate,
-                  double seriesIndex) {
+                  double seriesIndex, Integer position, Double positionRaw) {
             this.title = title == null ? "" : title;
             this.authors = authors == null ? "" : authors;
             this.series = series == null ? "" : series;
             this.pubdate = pubdate == null ? "" : pubdate;
             this.seriesIndex = seriesIndex;
+            this.position = position;
+            this.positionRaw = positionRaw;
         }
     }
 
@@ -128,7 +134,9 @@ public final class CwaClient {
                         b.optString("authors"),
                         b.optString("series"),
                         b.optString("pubdate"),
-                        b.optDouble("series_index", 0)));
+                        b.optDouble("series_index", 0),
+                        b.isNull("position") ? null : b.optInt("position"),
+                        b.isNull("position_raw") ? null : b.optDouble("position_raw")));
             }
             return out;
         } catch (org.json.JSONException e) {

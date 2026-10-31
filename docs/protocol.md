@@ -35,6 +35,22 @@ collecting `pong` replies.
 `in_book` is false and `book` empty when nothing is open. `battery` and `light`
 are `-1` when the device cannot report them.
 
+## Progress authority (decision D1)
+
+CWA's database is canonical for reading position, because KOSync writes KOReader
+positions into it. `/ingest/meta` serves that value as `position` (percent).
+
+Consequences, and they are deliberate:
+
+- The sidecar-derived `progress` command is **device-local and advisory**. It is
+  not the resume authority and the app must not use it for that.
+- The app reads `/ingest/meta` and does **not** compare the two values. One
+  authority, one number.
+- `position_raw` is exposed because CWA's `percentage` column is not
+  consistently scaled: KOReader pushes a 0..1 fraction, while at least one
+  writer stored a percentage (6.94). The service normalises anything above 1.5
+  as a percentage and everything else as a fraction.
+
 ## `list` vs `ls`
 
 These answer different questions and are not interchangeable:

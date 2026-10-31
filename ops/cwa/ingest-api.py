@@ -26,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 INGEST_DIR = os.environ.get("INGEST_DIR", "/ingest")
 # Calibre's database, mounted read-only. Used for /ingest/meta only.
 LIBRARY_DB = os.environ.get("LIBRARY_DB", "/library/metadata.db")
+# KOSync progress lives in CWA's own database, not Calibre's library DB.
+KOSYNC_DB = os.environ.get("KOSYNC_DB", "/config/app.db")
 MAX_BYTES = int(os.environ.get("INGEST_MAX_MB", "120")) * 1024 * 1024
 ALLOWED = {".epub", ".pdf", ".mobi", ".azw3", ".azw", ".kepub", ".fb2", ".cbz", ".cbr"}
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._ ()\-\[\]]")
@@ -127,9 +129,15 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def _meta(self):
+        """Books plus their KOSync position.
+
+        Position is joined two ways because the progress table is not consistent
+        about what `document` holds: KOReader pushes the partial-MD5 checksum,
+        while other writers have used the Calibre book id. Both are tried.
+        """
         try:
-            conn = sqlite3.connect("file:%s?mode=ro" % LIBRARY_DB, uri=True)
-            rows = conn.execute(
+            lib = sqlite3.connect("file:%s?mode=ro" % LIBRARY_DB, uri=True)
+            books = lib.execute(
                 """
                 SELECT b.id, b.title, b.series_index, s.name, b.pubdate,
                        (SELECT group_concat(a.name, ' & ')
@@ -142,16 +150,54 @@ class Handler(BaseHTTPRequestHandler):
                  ORDER BY b.id
                 """
             ).fetchall()
-            conn.close()
+            checksums = {}
+            for book_id, checksum in lib.execute(
+                    "SELECT book, checksum FROM book_format_checksums "
+                    "WHERE checksum IS NOT NULL"):
+                checksums.setdefault(book_id, []).append(checksum)
+            lib.close()
+
+            progress = {}
+            try:
+                app = sqlite3.connect("file:%s?mode=ro" % KOSYNC_DB, uri=True)
+                for document, percentage, stamp in app.execute(
+                        "SELECT document, percentage, timestamp FROM kosync_progress"):
+                    if document is None:
+                        continue
+                    progress[str(document)] = (percentage, stamp)
+                app.close()
+            except Exception:
+                # No KOSync database is not an error: positions are optional.
+                pass
         except Exception as exc:  # noqa: BLE001 - report, never crash
             return self._json(500, {"error": str(exc)[:160]})
-        payload = [
-            {"id": r[0], "title": r[1], "series_index": r[2],
-             "series": r[3] or "", "pubdate": (r[4] or "")[:10],
-             "authors": r[5] or ""}
-            for r in rows
-        ]
-        self._json(200, {"books": payload, "count": len(payload)})
+
+        payload = []
+        for r in books:
+            book_id, title, series_index, series, pubdate, authors = r
+            raw = None
+            stamp = None
+            for key in [str(book_id)] + [str(c) for c in checksums.get(book_id, [])]:
+                if key in progress:
+                    raw, stamp = progress[key]
+                    break
+            # The column mixes units: KOReader pushes a 0..1 fraction, but at
+            # least one writer stored a percentage (6.94). Anything above 1.5 is
+            # read as a percentage, everything else as a fraction.
+            percent = None
+            if isinstance(raw, (int, float)):
+                percent = int(round(raw if raw > 1.5 else raw * 100))
+                percent = max(0, min(100, percent))
+            payload.append({
+                "id": book_id, "title": title, "series_index": series_index,
+                "series": series or "", "pubdate": (pubdate or "")[:10],
+                "authors": authors or "",
+                "position": percent,
+                "position_raw": raw,
+                "position_updated": stamp,
+            })
+        self._json(200, {"books": payload, "count": len(payload),
+                         "position_source": "kosync"})
 
     def do_POST(self):
         if self.path not in ("/ingest", "/ingest/"):

@@ -299,3 +299,31 @@ phone-driven sessions: sync on close, or manual only.
   open on the KOReader side no matter what the plugin does.
 - Confirm whether KOSync is on/off on the device (decides D1 and D2).
 - D3: prefer sync-on-close or manual while the phone drives sessions.
+
+### D1 resolved: CWA DB is canonical (2026-11-02)
+
+User decision: **CWA database canonical, KOSync on.** Implemented.
+
+- `ops/cwa/ingest-api.py` now joins `kosync_progress` (in CWA's `/config/app.db`)
+  to books two ways, because the `document` column is not consistent: KOReader
+  pushes the partial-MD5 from `book_format_checksums`, while other writers used
+  the Calibre book id. Both are tried, checksum first.
+- Normalisation: the `percentage` column mixes units — book 2 holds `6.94`
+  (a percent, matching its sidecar) while others hold `0.1`/`0.2` (fractions).
+  Anything above 1.5 is read as a percent, everything else as a fraction.
+  `position_raw` is returned so the raw value stays visible.
+- App: the `KindleClient.progress()` call is gone. The reading list is built
+  from `/ingest/meta` positions only, matched to device files for tap-to-open.
+  The sidecar is never consulted and the two are never compared.
+- `docs/protocol.md` records the authority and the `progress` demotion.
+
+Verified: `/ingest/meta` returns positions for 2 books (Daemon 7% from raw 6.94,
+Casa Capitular Dune 10% from raw 0.1). The third `kosync_progress` row carries a
+hash that matches no recorded checksum, so it resolves to no book.
+
+Not verified end-to-end on the phone: the reading section needs the Kindle
+online to match device paths, and it was offline during the check.
+
+One consequence worth knowing: because positions now come from CWA, the
+"In progress" list is empty when the Kindle is offline, whereas the sidecar
+version could be built from device files alone.
