@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa5"
+local PLUGIN_VERSION = "2026-11-01-cwa6"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -190,8 +190,18 @@ pollTick = function()
 end
 
 function PageTurn:reply(message, host, port)
-    if host and port and shared.udp then
-        shared.udp:sendto(message, host, port)
+    if not (host and port and shared.udp) then
+        return
+    end
+    local text = tostring(message or "")
+    -- A reply larger than the path allows fails to send, and the client then
+    -- sees silence instead of the error it was owed.
+    if #text > 1000 then
+        text = text:sub(1, 1000) .. "..."
+    end
+    local ok, err = pcall(shared.udp.sendto, shared.udp, text, host, port)
+    if not ok then
+        logger.warn("PageTurn: reply failed", err)
     end
 end
 
@@ -639,9 +649,12 @@ function PageTurn:fetchBook(argument)
     if not client then
         return false, clientErr
     end
-    local ok_ltn12, ltn12 = pcall(require, "ltn12")
-    if not ok_ltn12 then
-        return false, "ltn12 unavailable"
+    -- Local sinks on purpose. ltn12.sink.file() closes the handle when the
+    -- stream ends, so closing it again afterwards raises "attempt to use a
+    -- closed file" - inside a pcall, that means no reply at all. ltn12.sink.null
+    -- is also not guaranteed to exist in KOReader's bundled copy.
+    local function discard_sink()
+        return function() return 1 end
     end
 
     local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
@@ -659,7 +672,7 @@ function PageTurn:fetchBook(argument)
     for _ = 1, 5 do
         local ok, _, code, headers = pcall(client.request, {
             url = target,
-            sink = ltn12.sink.null(),
+            sink = discard_sink(),
             headers = { ["Authorization"] = auth },
             redirect = false,
             timeout = 60,
@@ -679,9 +692,16 @@ function PageTurn:fetchBook(argument)
         end
     end
 
+    local function file_sink(chunk)
+        if chunk then
+            handle:write(chunk)
+        end
+        return 1
+    end
+
     local ok, body, code = pcall(client.request, {
         url = target,
-        sink = ltn12.sink.file(handle),
+        sink = file_sink,
         headers = { ["Authorization"] = auth },
         redirect = false,
         timeout = 120,
@@ -747,8 +767,12 @@ function PageTurn:handleCommand(raw, host, port)
         local ok, detail = self:removeBook(rest)
         self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
     elseif cmd == "fetch" then
-        local ok, detail = self:fetchBook(rest)
-        self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
+        local ok, success, detail = pcall(function() return self:fetchBook(rest) end)
+        if not ok then
+            self:reply("error: fetch raised: " .. clip(success, 120), host, port)
+        else
+            self:reply(success and ("ok: " .. detail) or ("error: " .. detail), host, port)
+        end
     elseif cmd == "open" then
         local ok, detail = self:openBook(rest)
         if ok then

@@ -236,3 +236,25 @@ for anything that arrives by another route.
   index, so the client now walks navigation feeds until it finds books instead
   of descending blindly. Verified: Browse > Authors > A > Kevin J. Anderson
   > 5 books.
+
+## Series data review (2026-11-01)
+
+Audit found real problems, fixed with `ops/cwa/fix-series.py`:
+
+- `Nova` and `Solaris Ficción` were publisher imprints recorded as series, with
+  printing numbers (101, 148, 247, 284, 327 / 40, 158) as positions. Series
+  cleared on all seven books.
+- Dune had four books at position 1.0 and one at 0. Companions now sit at
+  fractional slots by publication date: 5.5, 7.5, 8.5, 8.6. The canonical
+  novels keep 1-8.
+- The Expanse had Drive, Leviathan Wakes and The Churn all at 1.0. Drive is a
+  prequel (0.5) and The Churn landed after Cibola Burn (4.5).
+- Halo had duplicates at 1.0 and 13.0; moved to 30.5 and 16.5. Gaps were left
+  alone deliberately: they most likely represent books not owned yet, so
+  renumbering would have destroyed that.
+
+Verified after: 17 series, zero duplicate or zero positions.
+
+Follow-up: the app still sorts by title/author/date. `/ingest/meta` now exposes
+series and position, so a series-order sort can be wired without more backend
+work.
