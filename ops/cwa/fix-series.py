@@ -9,6 +9,14 @@ would destroy that.
   * duplicate positions -> moved to a fractional slot derived from pubdate
   * position 0 -> next available fractional slot
 
+Ordering policy, in priority order:
+
+  1. The series' official numbering (publisher / Wikipedia / author's site).
+  2. Publication date, when no official numbering exists.
+
+Publication date alone is not good enough: novellas are often numbered by
+reading order, so a later-printed prequel belongs before book one.
+
 Run with --dry-run to see the plan.
 """
 
@@ -30,9 +38,12 @@ MOVES = {
     79: ("7.5", "Tesoro en la arena (2006, between Hunters 7 and Sandworms 8)"),
     62: ("8.5", "Las aguas de Kanly (2016, after Sandworms 8)"),
     77: ("8.6", "Las arenas de Dune (2025, latest collection)"),
-    # The Expanse novellas.
-    25: ("0.5", "Drive (prequel novella)"),
-    30: ("4.5", "The Churn (published after Cibola Burn 4)"),
+    # The Expanse novellas. Official numbering from the series' own list:
+    # Drive is 0.1 and The Churn 0.5, because both are prequels. Publication
+    # date would have put The Churn at 4.5 and been wrong - novellas are placed
+    # by reading order, not by when they were printed.
+    25: ("0.1", "Drive (official: 0.1, prequel)"),
+    30: ("0.5", "The Churn (official: 0.5, despite 2014 publication)"),
     # Halo: one book claims 1.0 alongside The Fall of Reach, another claims 13.0.
     100: ("30.5", "El protocolo rubicón (2022, newest in the series)"),
     102: ("16.5", "Humo y sombras (2018, between Legacy 16 and Blood 23)"),
