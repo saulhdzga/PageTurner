@@ -46,6 +46,26 @@ These answer different questions and are not interchangeable:
 A client asking "is this book on the device?" wants `ls`. Asking "what was I
 reading?" wants `list`.
 
+## `fetch` and the canonical filename
+
+`fetch <url>|<fallback-name>` asks the Kindle to download a book from CWA.
+
+Naming rule, which both writers must follow or the same book lands twice:
+
+- destination folder is always `/mnt/us/documents/Calibre/`
+- the filename is the **server filename** from the download's
+  `Content-Disposition` header (RFC 5987 `filename*=` form is decoded)
+- the caller-supplied name is only a fallback, used when the server sends no
+  disposition header
+
+KOReader's own OPDS plugin writes into the same folder, so it must be
+configured with "Use server filenames" on; otherwise it derives a name from the
+title and the two writers disagree.
+
+The request follows CWA's 302 with LuaSocket's own redirect handling in a single
+pass and buffers the body in memory: an EPUB is a few megabytes, and the earlier
+streaming version failed silently because the sink closed the file handle.
+
 ## `open`
 
 Replies `ok:<api>` naming the API that worked (`switchDocument` or `openFile`),

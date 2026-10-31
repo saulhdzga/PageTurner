@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa6"
+local PLUGIN_VERSION = "2026-11-02-cwa8"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -196,8 +196,8 @@ function PageTurn:reply(message, host, port)
     local text = tostring(message or "")
     -- A reply larger than the path allows fails to send, and the client then
     -- sees silence instead of the error it was owed.
-    if #text > 1000 then
-        text = text:sub(1, 1000) .. "..."
+    if #text > 60000 then
+        text = text:sub(1, 60000) .. "..."
     end
     local ok, err = pcall(shared.udp.sendto, shared.udp, text, host, port)
     if not ok then
@@ -627,6 +627,44 @@ local function clip(value, limit)
     return text
 end
 
+-- Canonical naming: both PageTurn and KOReader's OPDS plugin write into
+-- /documents/Calibre/, so they must agree on the file name or the same book
+-- lands twice with two sidecars. The server's name wins; a caller-supplied name
+-- is only a fallback for servers that send no Content-Disposition.
+local function dispositionFilename(headers)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local raw = headers["content-disposition"] or headers["Content-Disposition"]
+    if type(raw) ~= "string" then
+        return nil
+    end
+    -- RFC 5987 form first: filename*=UTF-8''name%20with%20escapes
+    local encoded = raw:match("filename%*=%s*[Uu][Tt][Ff]%-8''([^;]+)")
+    if encoded then
+        return (encoded:gsub("%%(%x%x)", function(hex)
+            return string.char(tonumber(hex, 16))
+        end))
+    end
+    local plain = raw:match('filename%s*=%s*"([^"]+)"') or raw:match("filename%s*=%s*([^;]+)")
+    if plain then
+        return plain:gsub("^%s+", ""):gsub("%s+$", "")
+    end
+    return nil
+end
+
+local function safeFilename(name)
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    name = name:match("([^/\\]+)$") or name
+    local ext = name:match("%.([%w]+)$")
+    if not ext or not EBOOK_EXTENSIONS[ext:lower()] then
+        return nil
+    end
+    return name
+end
+
 -- The Kindle pulls from CWA itself: one hop, no multi-megabyte relay through
 -- the phone. Credentials come from cwasync's stored settings, which live in
 -- G_reader_settings, so no password is ever sent over the wire.
@@ -657,71 +695,47 @@ function PageTurn:fetchBook(argument)
         return function() return 1 end
     end
 
-    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
+    local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
+
+    -- One request, no sinks. LuaSocket follows the 302 itself when asked, and
+    -- the response body comes back as a string: a single-hop download avoids the
+    -- sink lifetimes that made the previous version fail (or hang) silently.
+    logger.info("PageTurn: fetch", url)
+    local ok, body, code, headers = pcall(client.request, {
+        url = url,
+        headers = { ["Authorization"] = auth },
+        redirect = true,
+        timeout = 90,
+    })
+    if not ok then
+        return false, "request failed: " .. clip(body, 90)
+    end
+    if tonumber(code) ~= 200 then
+        return false, "HTTP " .. clip(code, 40)
+    end
+    if type(body) ~= "string" or #body == 0 then
+        return false, "empty response"
+    end
+    logger.info("PageTurn: fetch got", #body, "bytes")
+
+    local serverName = safeFilename(dispositionFilename(headers))
+    local finalName = serverName or filename
+    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. finalName
     local part = dest .. ".part"
+
     local handle = io.open(part, "wb")
     if not handle then
         return false, "cannot write " .. part
     end
-    local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
-
-    -- CWA answers /opds/download with a 302 to the real file, and LuaSec does
-    -- not follow redirects. Resolve the chain first, discarding bodies (a
-    -- redirect body is tiny), then download from the final URL.
-    local target = url
-    for _ = 1, 5 do
-        local ok, _, code, headers = pcall(client.request, {
-            url = target,
-            sink = discard_sink(),
-            headers = { ["Authorization"] = auth },
-            redirect = false,
-            timeout = 60,
-        })
-        if not ok then
-            return false, "request failed: " .. clip(code, 90)
-        end
-        local location = headers and (headers.location or headers.Location)
-        if code and code >= 300 and code < 400 and location then
-            target = location:match("^https?://") and location
-                or (target:match("^(https?://[^/]+)") .. "/" .. location:gsub("^/", ""))
-        else
-            if tonumber(code) ~= 200 then
-                return false, "HTTP " .. clip(code, 40)
-            end
-            break
-        end
-    end
-
-    local function file_sink(chunk)
-        if chunk then
-            handle:write(chunk)
-        end
-        return 1
-    end
-
-    local ok, body, code = pcall(client.request, {
-        url = target,
-        sink = file_sink,
-        headers = { ["Authorization"] = auth },
-        redirect = false,
-        timeout = 120,
-    })
+    handle:write(body)
     handle:close()
-    if not ok then
-        os.remove(part)
-        return false, "download failed: " .. clip(body, 90)
-    end
-    if tonumber(code) ~= 200 then
-        os.remove(part)
-        return false, "HTTP " .. clip(code, 40)
-    end
     os.remove(dest)
     local moved = os.rename(part, dest)
     if not moved then
         os.remove(part)
         return false, "could not move into place"
     end
-    return true, "saved " .. filename
+    return true, "saved " .. finalName
 end
 
 function PageTurn:handleCommand(raw, host, port)
