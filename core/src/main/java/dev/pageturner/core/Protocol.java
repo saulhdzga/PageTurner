@@ -22,11 +22,19 @@ public final class Protocol {
     public static final String CMD_PING = "ping";
     public static final String CMD_NEXT = "next";
     public static final String CMD_PREV = "prev";
+    public static final String CMD_STATUS = "status";
+    public static final String CMD_LIST = "list";
+    public static final String CMD_LS = "ls";
+    public static final String CMD_OPEN = "open";
+    public static final String CMD_DIAG = "diag";
 
     public static final String REPLY_PONG = "pong";
     public static final String REPLY_OK = "ok";
 
+    /** Page turns and pings answer in a couple of bytes. */
     private static final int MAX_REPLY = 64;
+    /** JSON replies: `ls` over a full library is a few KB. */
+    public static final int MAX_REPLY_JSON = 65535;
     private static final int READ_SLICE_MS = 120;
 
     private Protocol() {
@@ -39,6 +47,17 @@ public final class Protocol {
      * @throws IOException on network failure or timeout
      */
     public static String send(String host, String command, int timeoutMs) throws IOException {
+        return request(host, command, timeoutMs, MAX_REPLY);
+    }
+
+    /**
+     * Send one command and wait for a reply of up to {@code maxBytes}.
+     *
+     * <p>JSON commands need the larger buffer: a 64-byte datagram buffer
+     * truncates {@code status} and silently mangles {@code ls}.
+     */
+    public static String request(String host, String command, int timeoutMs, int maxBytes)
+            throws IOException {
         if (host == null || host.trim().isEmpty()) {
             throw new IOException("no host");
         }
@@ -48,7 +67,7 @@ public final class Protocol {
             byte[] payload = command.getBytes(StandardCharsets.UTF_8);
             socket.send(new DatagramPacket(payload, payload.length, address, PORT));
 
-            byte[] buffer = new byte[MAX_REPLY];
+            byte[] buffer = new byte[Math.max(MAX_REPLY, maxBytes)];
             DatagramPacket reply = new DatagramPacket(buffer, buffer.length);
             socket.receive(reply);
             return new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8).trim();
