@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-02-cwa8"
+local PLUGIN_VERSION = "2026-11-02-cwa10"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -690,52 +690,57 @@ function PageTurn:fetchBook(argument)
     if not client then
         return false, clientErr
     end
-    -- Local sinks on purpose. ltn12.sink.file() closes the handle when the
-    -- stream ends, so closing it again afterwards raises "attempt to use a
-    -- closed file" - inside a pcall, that means no reply at all. ltn12.sink.null
-    -- is also not guaranteed to exist in KOReader's bundled copy.
-    local function discard_sink()
-        return function() return 1 end
-    end
-
     local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
 
-    -- One request, no sinks. LuaSocket follows the 302 itself when asked, and
-    -- the response body comes back as a string: a single-hop download avoids the
-    -- sink lifetimes that made the previous version fail (or hang) silently.
-    logger.info("PageTurn: fetch", url)
-    local ok, body, code, headers = pcall(client.request, {
-        url = url,
-        headers = { ["Authorization"] = auth },
-        redirect = true,
-        timeout = 90,
-    })
-    if not ok then
-        return false, "request failed: " .. clip(body, 90)
-    end
-    if tonumber(code) ~= 200 then
-        return false, "HTTP " .. clip(code, 40)
-    end
-    if type(body) ~= "string" or #body == 0 then
-        return false, "empty response"
-    end
-    logger.info("PageTurn: fetch got", #body, "bytes")
-
-    local serverName = safeFilename(dispositionFilename(headers))
-    local finalName = serverName or filename
-    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. finalName
+    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
     local part = dest .. ".part"
 
+    -- CWA answers with the EPUB directly (200, Content-Disposition), not a 302.
+    -- Its string-return mode came back empty through LuaSec, so the body is
+    -- streamed into a file instead. The sink must NOT close the handle:
+    -- ltn12.sink.file closes it, and the later close then raised "attempt to use
+    -- a closed file" inside the pcall, which is why earlier builds replied
+    -- nothing at all.
     local handle = io.open(part, "wb")
     if not handle then
         return false, "cannot write " .. part
     end
-    handle:write(body)
+    local function file_sink(chunk)
+        if chunk then
+            handle:write(chunk)
+        end
+        return 1
+    end
+
+    logger.info("PageTurn: fetch", url)
+    local ok, _, code, headers = pcall(client.request, {
+        url = url,
+        sink = file_sink,
+        headers = { ["Authorization"] = auth },
+        redirect = false,
+        timeout = 90,
+    })
     handle:close()
-    os.remove(dest)
-    local moved = os.rename(part, dest)
-    if not moved then
+    if not ok then
         os.remove(part)
+        return false, "request failed: " .. clip(code, 90)
+    end
+    if tonumber(code) ~= 200 then
+        os.remove(part)
+        return false, "HTTP " .. clip(code, 40)
+    end
+
+    local serverName = safeFilename(dispositionFilename(headers))
+    local finalName = serverName or filename
+    local finalDest = DOCUMENTS_ROOT .. "/Calibre/" .. finalName
+    local finalPart = finalDest .. ".part"
+    if finalPart ~= part then
+        os.rename(part, finalPart)
+    end
+    os.remove(finalDest)
+    local moved = os.rename(finalPart, finalDest)
+    if not moved then
+        os.remove(finalPart)
         return false, "could not move into place"
     end
     return true, "saved " .. finalName
