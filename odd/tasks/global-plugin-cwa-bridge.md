@@ -108,3 +108,38 @@ Design notes worth keeping:
 Attach the Kindle, install `kindle/pageturnctl.koplugin` into
 `koreader/plugins/`, then run the UDP checks for `ping`, `diag`, `status`,
 `list`, `open`. Confirm `pageturn.koplugin` still answers on 9099.
+
+## Incident: KOReader closed on every book open
+
+First install crashed the reader. `crash.log`:
+
+```
+PageTurnCtl: listening on UDP 9098
+PageTurnCtl: stopped
+./luajit: plugins/pageturnctl.koplugin/main.lua:154:
+attempt to index field 'owner' (a nil value)
+  in function 'action'
+  frontend/ui/uimanager.lua:1019: in '_checkTasks'
+```
+
+Two mistakes, both mine:
+
+1. The scheduled task was a closure over `shared.owner`, dereferenced when the
+   task *ran*, not when it was scheduled. Opening a book closes the file
+   manager, whose `onCloseWidget` called `stop()` and nilled the owner; the
+   already-queued task then indexed nil inside `_checkTasks`, which is fatal.
+2. `onCloseWidget` stopping a *global* plugin was wrong regardless. Closing the
+   file manager to open a book is normal operation, not a shutdown.
+
+Fix:
+
+- The tick is now a module-level function `pollTick`, with a single scheduling
+  point that re-checks state after each run and never touches a closure.
+- The whole tick is `pcall`-wrapped; a raise is logged and the loop stops
+  cleanly instead of propagating into UIManager.
+- `onCloseWidget` removed: the socket dies with the process, and the menu Stop
+  entry is the explicit exit.
+- `init()` guards `self.ui.menu` being nil during UI construction.
+
+Lesson: anything scheduled on UIManager is effectively top-level code and must
+be exception-proof and free of mutable external state.

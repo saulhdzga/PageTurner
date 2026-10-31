@@ -39,6 +39,10 @@ local shared = {
     owner = nil,
 }
 
+-- Scheduled on UIManager, so it must never raise: an error inside a UIManager
+-- task takes the whole application down. Assigned below, after the class.
+local pollTick
+
 local function esc(value)
     local s = tostring(value or "")
     s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("[%c]", " ")
@@ -90,7 +94,10 @@ local PageTurnCtl = WidgetContainer:extend{
 
 function PageTurnCtl:init()
     self.port = G_reader_settings:readSetting("pageturnctl_port") or DEFAULT_PORT
-    self.ui.menu:registerToMainMenu(self)
+    -- The menu may not exist yet depending on which UI is constructing us.
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
     if G_reader_settings:isTrue("pageturnctl_autostart") then
         self:start()
     end
@@ -117,7 +124,7 @@ function PageTurnCtl:start()
     shared.udp = udp
     shared.running = true
     shared.owner = self
-    UIManager:scheduleIn(POLL_INTERVAL, function() self:onPoll() end)
+    UIManager:scheduleIn(POLL_INTERVAL, pollTick)
     logger.info("PageTurnCtl: listening on UDP", self.port)
 end
 
@@ -126,7 +133,7 @@ function PageTurnCtl:stop()
         return
     end
     shared.running = false
-    UIManager:unschedule(self.onPoll)
+    UIManager:unschedule(pollTick)
     if shared.udp then
         shared.udp:close()
         shared.udp = nil
@@ -135,23 +142,33 @@ function PageTurnCtl:stop()
     logger.info("PageTurnCtl: stopped")
 end
 
-function PageTurnCtl:onPoll()
-    if not shared.running or not shared.udp then
-        return
-    end
-    while true do
-        local data, host, port = shared.udp:receivefrom()
-        if not data then
-            break
+pollTick = function()
+    local ok, err = pcall(function()
+        local owner = shared.owner
+        if not shared.running or not shared.udp or not owner then
+            return
         end
-        local ok, err = pcall(function()
-            shared.owner:handleCommand(data, host, port)
-        end)
-        if not ok then
-            logger.warn("PageTurnCtl: command failed", err)
+        while true do
+            local data, host, port = shared.udp:receivefrom()
+            if not data then
+                break
+            end
+            local handled, herr = pcall(function()
+                owner:handleCommand(data, host, port)
+            end)
+            if not handled then
+                logger.warn("PageTurnCtl: command failed", herr)
+            end
         end
+    end)
+    if not ok then
+        logger.warn("PageTurnCtl: poll failed", err)
     end
-    UIManager:scheduleIn(POLL_INTERVAL, function() shared.owner:onPoll() end)
+    -- Single scheduling point, re-checked after every tick: the owner can go
+    -- away between ticks and that must stop the loop, not crash it.
+    if shared.running and shared.udp and shared.owner then
+        UIManager:scheduleIn(POLL_INTERVAL, pollTick)
+    end
 end
 
 function PageTurnCtl:reply(message, host, port)
@@ -378,11 +395,8 @@ function PageTurnCtl:addToMainMenu(menu_items)
     }
 end
 
-function PageTurnCtl:onCloseWidget()
-    -- Only the instance holding the socket may release it.
-    if shared.owner == self then
-        self:stop()
-    end
-end
+-- Deliberately no onCloseWidget handler. This plugin is global: closing the
+-- file manager to open a book is normal and must not drop the listener. The
+-- socket dies with the process, and the menu Stop entry is the explicit exit.
 
 return PageTurnCtl
