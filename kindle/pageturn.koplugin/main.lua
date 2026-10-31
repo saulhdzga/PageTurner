@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-10-31-lfs2"
+local PLUGIN_VERSION = "2026-10-31-fast1"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -302,14 +302,18 @@ end
 -- version, and the bundled binding may omit one. Calling a nil function here
 -- raised, the pcall in the poll loop swallowed it, and the client saw silence
 -- instead of an error.
-local function safeAttr(lfs, path)
+--
+-- Asking for "mode" only is deliberate: on the Kindle's userstore each stat
+-- costs tens of milliseconds, and statting every entry in a library-sized tree
+-- turned `ls` into a 45-second call.
+local function safeMode(lfs, path)
     local fn = lfs.attr or lfs.attributes
     if type(fn) ~= "function" then
         return nil
     end
-    local ok, attr = pcall(fn, path)
+    local ok, mode = pcall(fn, path, "mode")
     if ok then
-        return attr
+        return mode
     end
     return nil
 end
@@ -331,6 +335,8 @@ local function lfsApiName()
     return table.concat(parts, "+")
 end
 
+local MAX_DEPTH = 4
+
 function PageTurn:walkDocuments(root, limit)
     local out = {}
     local lfs = getLfs()
@@ -340,29 +346,35 @@ function PageTurn:walkDocuments(root, limit)
     if type(lfs.dir) ~= "function" then
         return out, "filesystem api has no dir()"
     end
-    -- Iterative walk: an explicit stack keeps deep trees off the Lua call stack.
-    local stack = { root }
+    -- Iterative walk with an explicit stack, so deep trees stay off the Lua
+    -- call stack and depth can be bounded.
+    local stack = { { path = root, depth = 0 } }
     while #stack > 0 and #out < limit do
-        local dir = table.remove(stack)
+        local item = table.remove(stack)
+        local dir, depth = item.path, item.depth
         local ok, iter, dir_obj = pcall(lfs.dir, dir)
         if ok and type(iter) == "function" then
             for entry in iter, dir_obj do
                 if entry ~= "." and entry ~= ".." then
                     local path = dir .. "/" .. entry
-                    local attr = safeAttr(lfs, path)
-                    if attr then
-                        if attr.mode == "directory" then
-                            stack[#stack + 1] = path
-                        elseif attr.mode == "file" then
-                            local ext = path:match("%.([%w]+)$")
-                            if ext and EBOOK_EXTENSIONS[ext:lower()] then
-                                out[#out + 1] = string.format(
-                                    '{"name":%s,"file":%s}',
-                                    jsonStr(entry), jsonStr(path))
-                                if #out >= limit then
-                                    break
-                                end
+                    local ext = path:match("%.([%w]+)$")
+                    if ext then
+                        -- A known extension classifies the entry. Anything else
+                        -- (covers, .sdr sidecars) is skipped without a stat,
+                        -- which is what keeps this fast.
+                        if EBOOK_EXTENSIONS[ext:lower()] then
+                            out[#out + 1] = string.format(
+                                '{"name":%s,"file":%s}',
+                                jsonStr(entry), jsonStr(path))
+                            if #out >= limit then
+                                break
                             end
+                        end
+                    elseif depth < MAX_DEPTH then
+                        -- No extension: the only case that can be a directory,
+                        -- so the only case worth a stat.
+                        if safeMode(lfs, path) == "directory" then
+                            stack[#stack + 1] = { path = path, depth = depth + 1 }
                         end
                     end
                 end
