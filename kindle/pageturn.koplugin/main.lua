@@ -560,11 +560,11 @@ local function removeSidecar(bookPath)
     return removeTree(dir)
 end
 
--- Deleting the book wipes its sidecar as well, by request. Whether a
--- re-download then starts clean depends on KOSync: CWA keys progress on a
--- content-derived hash, so the old row can reattach and resume mid-book. That is
--- open decision D2 in docs/cwa-integration-contract.md; this function does not
--- pretend either way.
+-- Deleting the book wipes its sidecar as well. A re-download then RESUMES
+-- where the book left off rather than starting at page one: CWA is the progress
+-- authority (D1) and keys progress on a content-derived hash, so the same file
+-- reattaches the existing row. That is intended (D2) - deleting frees space, it
+-- does not forget.
 function PageTurn:removeBook(path)
     if type(path) ~= "string" or path == "" then
         return false, "empty path"
