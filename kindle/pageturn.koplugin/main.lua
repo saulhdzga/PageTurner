@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa4"
+local PLUGIN_VERSION = "2026-11-01-cwa5"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -652,19 +652,44 @@ function PageTurn:fetchBook(argument)
     end
     local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
 
-    -- pcall returns every value the call produced, so capture body and status
-    -- separately: reading only the first gave the body where the code belongs.
+    -- CWA answers /opds/download with a 302 to the real file, and LuaSec does
+    -- not follow redirects. Resolve the chain first, discarding bodies (a
+    -- redirect body is tiny), then download from the final URL.
+    local target = url
+    for _ = 1, 5 do
+        local ok, _, code, headers = pcall(client.request, {
+            url = target,
+            sink = ltn12.sink.null(),
+            headers = { ["Authorization"] = auth },
+            redirect = false,
+            timeout = 60,
+        })
+        if not ok then
+            return false, "request failed: " .. clip(code, 90)
+        end
+        local location = headers and (headers.location or headers.Location)
+        if code and code >= 300 and code < 400 and location then
+            target = location:match("^https?://") and location
+                or (target:match("^(https?://[^/]+)") .. "/" .. location:gsub("^/", ""))
+        else
+            if tonumber(code) ~= 200 then
+                return false, "HTTP " .. clip(code, 40)
+            end
+            break
+        end
+    end
+
     local ok, body, code = pcall(client.request, {
-        url = url,
+        url = target,
         sink = ltn12.sink.file(handle),
         headers = { ["Authorization"] = auth },
-        redirect = true,
-        timeout = 60,
+        redirect = false,
+        timeout = 120,
     })
     handle:close()
     if not ok then
         os.remove(part)
-        return false, "request failed: " .. clip(body, 90)
+        return false, "download failed: " .. clip(body, 90)
     end
     if tonumber(code) ~= 200 then
         os.remove(part)

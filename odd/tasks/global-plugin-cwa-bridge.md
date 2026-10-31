@@ -168,3 +168,14 @@ Fix:
 
 Lesson: anything scheduled on UIManager is effectively top-level code and must
 be exception-proof and free of mutable external state.
+
+## Follow-up tasks
+
+- [x] T8 — Do not re-open the book that is already open. Tapping it used to
+      call `open` anyway, which made KOReader re-lay-out the document and
+      flash the screen for no reason. The status check already knows the
+      current path, so it now reports "Already open — page N" instead.
+- [x] T9 — Hide books at 0% from the "In progress" section: a book that was
+      opened but not advanced is not in progress.
+- [ ] T10 — Correct CWA's title for the Iain M. Banks book (`Excesión` ->
+      `Excession`) so it matches the device file at the source.

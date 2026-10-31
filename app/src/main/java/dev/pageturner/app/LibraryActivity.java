@@ -697,8 +697,11 @@ public class LibraryActivity extends Activity {
         if (progressEntries != null && !progressEntries.isEmpty()) {
             List<dev.pageturner.core.ProgressEntry> reading = new ArrayList<>();
             for (dev.pageturner.core.ProgressEntry entry : progressEntries) {
-                if (!isNoise(new BookEntry(entry.name, entry.path))) {
-                    reading.add(entry);
+                // 0% means opened and never advanced, which is not "in progress".
+                if (entry.percent > 0 || entry.finished) {
+                    if (!isNoise(new BookEntry(entry.name, entry.path))) {
+                        reading.add(entry);
+                    }
                 }
             }
             if (!reading.isEmpty()) {
@@ -931,7 +934,14 @@ public class LibraryActivity extends Activity {
             }
             final dev.pageturner.core.KindleStatus state = current;
             ui.post(() -> {
-                if (state != null && state.inBook && !state.book.equals(row.path)) {
+                // Opening the book that is already open just re-lays it out and
+                // flashes the screen, so treat it as a no-op.
+                if (state != null && state.inBook && state.book.equals(row.path)) {
+                    statusLabel.setText("Already open — " + state.title()
+                            + ", page " + state.page + " of " + state.pages);
+                    return;
+                }
+                if (state != null && state.inBook) {
                     new AlertDialog.Builder(this)
                             .setTitle("A book is already open")
                             .setMessage(state.title() + " — page " + state.page
