@@ -1,0 +1,110 @@
+# Feature: global Kindle control plugin + CWA catalogue bridge
+
+## Objective
+
+Turn the Kindle from a page-turn target into an addressable device: a global
+KOReader plugin that answers status queries, lists local books, and opens a
+book on request. The phone app then uses Calibre-Web-Automated as the
+catalogue and the Kindle as the executor.
+
+## Problem
+
+`pageturn.koplugin` is `is_doc_only = true` and handles four commands
+(`ping`, `ok`, `next`, `prev`). It exists only while a document is open, so
+nothing outside an open book is reachable, and its one-word replies carry no
+state. The phone is a blind remote.
+
+## Why
+
+- Search on the Kindle keyboard is the worst input surface the user owns.
+- The Kindle's local library and the CWA catalogue are two different truths;
+  nothing joins them.
+- CWA already handles delivery (OPDS + cwasync), so the missing piece is
+  discovery and control, not transport.
+
+## Scope
+
+In scope:
+
+- New global plugin `kindle/pageturnctl.koplugin` on UDP 9098.
+- Commands: `ping`, `status`, `list`, `open <path>`, `diag`, `help`.
+- JSON replies, defensive API use, never crash KOReader.
+- Protocol documentation.
+
+Out of scope:
+
+- EPUB push over WiFi (CWA owns delivery).
+- Phone UI work (separate task; needs the plugin verified first).
+- Changing `pageturn.koplugin` (port 9099 stays untouched to avoid regression).
+
+## Constraints
+
+- Cannot read the on-device KOReader source without USB; APIs must be probed
+  at runtime and failures reported rather than assumed.
+- `pageturn.koplugin` already works and was verified by the user. Zero
+  regression tolerance: separate plugin, separate port.
+- UDP only; no new dependencies on the device.
+- LAN-trusted threat model, same as the existing plugin: anyone on the LAN can
+  open a book. Acceptable, documented.
+
+## Tasks
+
+- [x] T1 — Create `pageturnctl.koplugin` (`main.lua`, `_meta.lua`) with the
+      UDP loop, menu entry, autostart setting on port 9098.
+- [x] T2 — Implement `status` returning JSON: book, page, pages, percent,
+      battery, frontlight, in_book.
+- [x] T3 — Implement `list` returning up to 20 recent books from KOReader's
+      reading history with basename + full path.
+- [x] T4 — Implement `open <path>` with an API cascade
+      (`switchDocument` → `openFile`) and a truthful error string.
+- [x] T5 — Implement `diag` returning which UI APIs are present, so the
+      cascade can be corrected from a distance.
+- [x] T6 — Document port 9098 and the command set in `docs/protocol.md`.
+- [ ] T7 — Install on the Kindle, verify each command over UDP from the laptop.
+
+## Acceptance criteria
+
+- `ping` replies `pong` while the Kindle sits in the file browser.
+- `status` returns valid JSON with battery and, when a book is open, page and
+  percent.
+- `list` returns at least one entry on a device with reading history.
+- `open <path>` opens the book and replies `ok`.
+- A malformed or unsupported command replies with an error and leaves KOReader
+  running.
+
+## Verification
+
+- `python3` UDP client from the laptop to `192.168.1.182:9098`.
+- Visual confirmation on the Kindle for `open`.
+- `pageturn.koplugin` on 9099 still replies `pong` afterwards (no regression).
+
+## Route
+
+Direct inline: single new plugin file plus docs, tightly coupled to on-device
+iteration. No 4-file mapping trigger; no multi-writer need.
+
+## Progress
+
+T1–T6 implemented. `luac5.1 -p` passes on both files (checked in an Alpine
+container on the lab, since WSL has no Lua toolchain and Docker Desktop is not
+running).
+
+T7 is blocked on the Kindle being attached over USB — the plugin cannot be
+installed over the network.
+
+Design notes worth keeping:
+
+- The socket lives at module level because a global plugin is instantiated by
+  both the file manager and the reader; the first to start owns the port and
+  the second skips binding silently.
+- `ReaderUI.instance` is the only source of reading state; when it is absent
+  `status` reports `in_book: false` rather than failing.
+- `diag` exists because the on-device KOReader source is unreadable without the
+  cable. It reports which of `openFile` / `switchDocument` / `readhistory`
+  actually exist, so the `open` cascade can be corrected from a reply.
+
+## Next step
+
+Attach the Kindle, install `kindle/pageturnctl.koplugin` into
+`koreader/plugins/`, then run the UDP checks for `ping`, `diag`, `status`,
+`list`, `open`. Confirm `pageturn.koplugin` still answers on 9099.
