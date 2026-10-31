@@ -258,3 +258,44 @@ Verified after: 17 series, zero duplicate or zero positions.
 Follow-up: the app still sorts by title/author/date. `/ingest/meta` now exposes
 series and position, so a series-order sort can be wired without more backend
 work.
+
+## Collision matrix — CWA ↔ KOReader (session A, 2026-11-02)
+
+Contract: `docs/cwa-integration-contract.md` (owner: session B, not edited here).
+
+| # | Failure mode | Fix | Touched | Verified |
+|---|---|---|---|---|
+| 1 | PageTurn and KOReader's OPDS plugin write the same book under different names → two files, two `.sdr` sidecars, two grid entries | `fetchBook` prefers the download's `Content-Disposition` filename (RFC 5987 `filename*=` decoded); caller name is only a fallback; destination pinned to `/documents/Calibre/` | `kindle/pageturn.koplugin/main.lua` (`dispositionFilename`, `safeFilename`, `fetchBook`); `docs/protocol.md` | Syntax-checked (`luac5.1 -p`) and reviewed. **Runtime unverified: Kindle off USB.** |
+| 2 | Two progress values (sidecar `percent_finished` vs CWA `position`) can disagree once KOSync is on; the `main.lua:479-480` comment ("OPDS publishes no per-book progress at all") is now false | **BLOCKED on D1.** Nothing implemented. The app must not compare both under any rule. | — | n/a |
+| 3 | `removeBook` claimed "a re-download starts clean", but CWA keys progress on a content-derived hash, so the old row reattaches and resumes mid-book | **BLOCKED on D2.** Interim: the misleading comment is corrected to state the ambiguity instead of asserting a guarantee. | `main.lua` (`removeBook` comment) | Comment review only; behaviour unchanged, so no runtime risk. |
+
+### D1 — progress authority (BLOCKING, raised to the user)
+
+Once KOSync is enabled the same book carries two independent positions: the
+sidecar `percent_finished` KOReader writes locally, and the CWA DB position that
+KOSync pushes and `/ingest/meta` serves. They can disagree, and whichever the
+phone displays can be wrong for the reader.
+
+The two coherent options:
+
+- **KOSync on, CWA DB is canonical** — the app reads `/ingest/meta` and stops
+  deriving progress from sidecars. Cross-device resume works; the app then
+  depends on a network value and shows a stale percentage when offline.
+- **KOSync off, sidecar is canonical** — the app keeps `progress`, which is
+  accurate on the device but invisible to CWA and to any other device.
+
+Not implemented either way.
+
+### D3 — KOSync auto-pull race (recommendation for session B)
+
+If KOSync pulls on open, a phone-issued `open` can be followed by a position
+jump, and the next `status` reports a page the app did not request. For
+phone-driven sessions: sync on close, or manual only.
+
+### Needs from session B
+
+- Enable **"Use server filenames"** in KOReader's OPDS plugin settings, and set
+  its download folder to `/documents/Calibre/`. Without that, collision 1 stays
+  open on the KOReader side no matter what the plugin does.
+- Confirm whether KOSync is on/off on the device (decides D1 and D2).
+- D3: prefer sync-on-close or manual while the phone drives sessions.
