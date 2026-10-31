@@ -368,3 +368,31 @@ plus the corrected `removeBook` comment.
 
 Still unverified: `fetch` end-to-end. Every syntax and code path is in place but
 no download has succeeded on the device, so "Download to Kindle" stays untested.
+
+### fetch verified on device (2026-11-02, plugin cwa10)
+
+```
+fetch https://books.saulhdz.dev/opds/download/52/epub/|fallback.epub
+-> ok: saved 2001_ Una odisea espacial - Arthur C. Clarke.epub    (1.1s)
+```
+
+The saved name is the server's `Content-Disposition`, not the caller's
+fallback, so collision 1 is verified end to end rather than reasoned about:
+`ls` shows exactly one copy of that book afterwards.
+
+What the server actually does, measured from the lab:
+
+- `/opds/download/<id>/epub/` returns **200 with the EPUB directly** — 593602
+  bytes, `Content-Type: application/epub+zip`,
+  `Content-Disposition: attachment; filename=...`. There is no 302.
+- Therefore the earlier "HTTP redirect not supported" was LuaSec rejecting the
+  `redirect=true` *option*, not a redirect in the response. Three builds chased
+  a redirect that does not exist.
+- With `redirect=false`, LuaSec's string-return mode yielded an empty body; a
+  local write sink fixed it. The sink must not close the handle, because
+  `ltn12.sink.file` does and the later close raises inside the pcall — which is
+  why the first builds answered nothing at all.
+
+Still unverified: the `rm` **success** path. Its error path is verified (missing
+file -> truthful error). A safe test needs a throwaway book staged over MTP,
+since the server dictates the filename and a fetch cannot create one.
