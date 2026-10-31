@@ -474,3 +474,37 @@ excludes `/documents/dictionaries/` and `/documents/downloads/`. Count went 80 â
 Not yet checked: `.part` leftovers from failed fetches and orphaned `.sdr`
 directories for books deleted before the sidecar wipe existed. `ls` filters to
 ebook extensions so it cannot see either; that needs an MTP listing.
+
+### Library collection on the Kindle (2026-11-02)
+
+Problem: browsing the library meant opening `documents/Calibre`, switching to
+grid, and scrolling a flat list of 80 files.
+
+KOReader v2026.07.1 has a Collections module with metadata support worth using:
+filter by `authors` / `series` / `language` / `keywords` and by status, collate
+by `authors` / `title` / `series` / `keywords`, and **connect folders** so
+membership stays automatic.
+
+Implemented by writing `koreader/settings/collection.lua` from the verified
+schema rather than inventing one:
+
+- `_read()` iterates each collection, takes `collection.settings`, and calls
+  `updateCollectionFromFolder()` when `settings.folders` exists.
+- `folders` is a map: `[path] = { scan_on_show = bool, subfolders = bool }`.
+- Book entries are keyed by file path and written **by KOReader**, so none were
+  hand-written here.
+
+```
+["Library"] = {
+    ["settings"] = {
+        ["folders"] = { ["/mnt/us/documents/Calibre"] = { ["scan_on_show"] = true } },
+        ["order"] = 1,
+    },
+}
+```
+
+Validated with `luac5.1 -p` before replacing the file, then read back.
+
+Not yet confirmed on the device: that KOReader populates the collection on start
+and lists ~76 books. Expect manual ordering until `collate` is set to `series`
+inside the collection, which is a two-tap change the user can make.
