@@ -79,3 +79,23 @@ there terminates KOReader (this happened; see the task doc).
 None. Anyone on the LAN can turn pages, open a book, or list the library, and
 there is no pairing. Acceptable for a reading device on a home network; do not
 expose port 9099 to the internet.
+
+## Datagram size (important when testing)
+
+`ls` over a full library is ~10 KB, which fragments into roughly eight UDP
+packets. Fragmented UDP is dropped by some paths — notably Windows' NAT for
+WSL — so a client behind one of those will see the request time out while the
+plugin is perfectly healthy.
+
+This cost several debugging cycles: small replies (a one-file directory) went
+through and library-sized ones did not, which looked exactly like a slow
+filesystem walk. Two variables were moving together.
+
+Rules of thumb:
+
+- Test the plugin from a host on the same LAN as the Kindle, not through WSL.
+- If a large reply times out while `ping` still answers, suspect the path, not
+  the plugin: `ping` afterwards proves the poll loop never blocked.
+- The plugin answers `ping` immediately even when a reply is being lost, so
+  responsiveness alone is not proof that a large command worked.
+
