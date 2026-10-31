@@ -60,6 +60,10 @@ public class LibraryActivity extends Activity {
     private static final String KEY_CF_SECRET = "cf_access_secret";
     private static final String KEY_SHOW_PATHS = "library_show_paths";
     private static final String KEY_GRID = "library_grid";
+    private static final String KEY_SORT = "library_sort";
+    private static final int SORT_TITLE = 0;
+    private static final int SORT_AUTHOR = 1;
+    private static final int SORT_DATE = 2;
 
     private static final int BG = 0xFF111111;
     private static final int CARD = 0xFF1C1C20;
@@ -78,6 +82,7 @@ public class LibraryActivity extends Activity {
     private String kindleHost;
     private boolean showPaths;
     private boolean gridMode;
+    private int sortMode;
     private CoverLoader coverLoader;
 
     /** Raw results, kept so the Paths toggle never triggers a network call. */
@@ -92,6 +97,7 @@ public class LibraryActivity extends Activity {
     private ListView listView;
     private GridView gridView;
     private Button pathsButton;
+    private Button sortButton;
     private Button viewButton;
     private TextView shelvesButton;
 
@@ -106,6 +112,7 @@ public class LibraryActivity extends Activity {
         kindleHost = prefs.getString(KEY_IP, null);
         showPaths = prefs.getBoolean(KEY_SHOW_PATHS, false);
         gridMode = prefs.getBoolean(KEY_GRID, true);
+        sortMode = prefs.getInt(KEY_SORT, SORT_TITLE);
         CwaClient.debugDir = new java.io.File(getCacheDir(), "opds-debug");
         createCoverLoader();
         setContentView(buildUi());
@@ -159,11 +166,11 @@ public class LibraryActivity extends Activity {
         settings.setOnClickListener(v -> showCwaSettings());
 
         shelvesButton = new TextView(this);
-        shelvesButton.setText("Shelves");
+        shelvesButton.setText("Browse");
         shelvesButton.setTextColor(HEADER);
         shelvesButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         shelvesButton.setPadding(dp(8), dp(8), dp(8), dp(8));
-        shelvesButton.setOnClickListener(v -> showShelves());
+        shelvesButton.setOnClickListener(v -> showBrowse());
 
         header.addView(shelvesButton);
         header.addView(settings);
@@ -208,8 +215,18 @@ public class LibraryActivity extends Activity {
         viewParams.leftMargin = dp(8);
         controls.addView(viewButton, viewParams);
 
+        sortButton = new Button(this);
+        sortButton.setAllCaps(false);
+        sortButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        sortButton.setOnClickListener(v -> showSortMenu());
+        LinearLayout.LayoutParams sortParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sortParams.leftMargin = dp(8);
+        controls.addView(sortButton, sortParams);
+
         root.addView(controls);
         updatePathsButton();
+        updateSortButton();
 
         statusLabel = new TextView(this);
         statusLabel.setTextColor(MUTED);
@@ -367,6 +384,73 @@ public class LibraryActivity extends Activity {
         }
     }
 
+    /** Browse entry point: authors, series, or CWA's own shelves. */
+    private void showBrowse() {
+        if (shelfBooks != null) {
+            shelfBooks = null;
+            shelfName = null;
+            updateShelvesButton();
+            statusLabel.setText("");
+            renderRows();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Browse")
+                .setItems(new String[]{"Authors", "Series", "Shelves"}, (dialog, which) -> {
+                    if (which == 0) {
+                        loadNavigation("author", "Authors");
+                    } else if (which == 1) {
+                        loadNavigation("series", "Series");
+                    } else {
+                        showShelves();
+                    }
+                })
+                .show();
+    }
+
+    /** Lists a CWA navigation feed, then opens the chosen branch. */
+    private void loadNavigation(String section, String label) {
+        final String url = prefs.getString(KEY_CWA_URL, "");
+        final String user = prefs.getString(KEY_CWA_USER, "");
+        final String pass = prefs.getString(KEY_CWA_PASS, "");
+        if (url.isEmpty()) {
+            Toast.makeText(this, "configure CWA first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        statusLabel.setText("loading " + label.toLowerCase() + "…");
+        net.execute(() -> {
+            List<CwaClient.CwaBook> items = null;
+            String error = null;
+            try {
+                items = CwaClient.fetchNavigation(url, section, user, pass);
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            final List<CwaClient.CwaBook> finalItems = items;
+            final String finalError = error;
+            ui.post(() -> {
+                if (finalItems == null) {
+                    statusLabel.setText(label.toLowerCase() + " unavailable: " + finalError);
+                    return;
+                }
+                if (finalItems.isEmpty()) {
+                    statusLabel.setText("no " + label.toLowerCase() + " in CWA");
+                    return;
+                }
+                String[] names = new String[finalItems.size()];
+                for (int i = 0; i < finalItems.size(); i++) {
+                    names[i] = finalItems.get(i).title;
+                }
+                statusLabel.setText("");
+                new AlertDialog.Builder(this)
+                        .setTitle(label)
+                        .setItems(names, (d, which) -> openShelf(finalItems.get(which)))
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+        });
+    }
+
     private void showShelves() {
         if (shelfBooks != null) {
             // Tapping again returns to the whole library.
@@ -448,7 +532,7 @@ public class LibraryActivity extends Activity {
 
     private void updateShelvesButton() {
         if (shelvesButton != null) {
-            shelvesButton.setText(shelfBooks == null ? "Shelves" : "All books");
+            shelvesButton.setText(shelfBooks == null ? "Browse" : "All books");
         }
     }
 
@@ -487,6 +571,52 @@ public class LibraryActivity extends Activity {
                 new java.util.Locale("es", "ES"));
         collator.setStrength(java.text.Collator.PRIMARY);
         return collator;
+    }
+
+    /** Shared ordering for every section, so all lists sort consistently. */
+    private int compare(String aTitle, String aAuthor, String aUpdated,
+                        String bTitle, String bAuthor, String bUpdated) {
+        switch (sortMode) {
+            case SORT_AUTHOR: {
+                int byAuthor = COLLATOR.compare(
+                        aAuthor == null ? "" : aAuthor, bAuthor == null ? "" : bAuthor);
+                return byAuthor != 0 ? byAuthor : COLLATOR.compare(aTitle, bTitle);
+            }
+            case SORT_DATE: {
+                // Newest first; entries without a date fall to the bottom.
+                int byDate = (bUpdated == null ? "" : bUpdated)
+                        .compareTo(aUpdated == null ? "" : aUpdated);
+                return byDate != 0 ? byDate : COLLATOR.compare(aTitle, bTitle);
+            }
+            default:
+                return COLLATOR.compare(aTitle, bTitle);
+        }
+    }
+
+    private void sortCatalog(List<CwaClient.CwaBook> books) {
+        books.sort((a, b) -> compare(a.title, a.author, a.updated,
+                b.title, b.author, b.updated));
+    }
+
+    private void updateSortButton() {
+        if (sortButton != null) {
+            sortButton.setText(sortMode == SORT_AUTHOR ? "Sort: Author"
+                    : sortMode == SORT_DATE ? "Sort: Date" : "Sort: Title");
+        }
+    }
+
+    private void showSortMenu() {
+        String[] options = {"Title", "Author", "Date added"};
+        new AlertDialog.Builder(this)
+                .setTitle("Sort by")
+                .setSingleChoiceItems(options, sortMode, (dialog, which) -> {
+                    sortMode = which;
+                    prefs.edit().putInt(KEY_SORT, sortMode).apply();
+                    updateSortButton();
+                    renderRows();
+                    dialog.dismiss();
+                })
+                .show();
     }
 
     private void updatePathsButton() {
@@ -672,7 +802,9 @@ public class LibraryActivity extends Activity {
 
         if (shelfBooks != null) {
             rows.add(Row.header("Shelf: " + shelfName + " (" + shelfBooks.size() + ")"));
-            for (CwaClient.CwaBook book : shelfBooks) {
+            List<CwaClient.CwaBook> shelfSorted = new ArrayList<>(shelfBooks);
+            sortCatalog(shelfSorted);
+            for (CwaClient.CwaBook book : shelfSorted) {
                 BookEntry onDevice = findInstalled(book);
                 boolean absent = installed != null && onDevice == null;
                 String subtitle;
@@ -735,7 +867,14 @@ public class LibraryActivity extends Activity {
                 titles.put(book.path, match != null && !match.title.isEmpty()
                         ? match.title : book.baseName());
             }
-            sorted.sort((a, b) -> COLLATOR.compare(titles.get(a.path), titles.get(b.path)));
+            sorted.sort((a, b) -> {
+                CwaClient.CwaBook ma = matches.get(a.path);
+                CwaClient.CwaBook mb = matches.get(b.path);
+                return compare(titles.get(a.path),
+                        ma == null ? "" : ma.author, ma == null ? "" : ma.updated,
+                        titles.get(b.path),
+                        mb == null ? "" : mb.author, mb == null ? "" : mb.updated);
+            });
             for (BookEntry book : sorted) {
                 CwaClient.CwaBook match = matches.get(book.path);
                 String author = match == null ? "" : match.author;
@@ -748,7 +887,7 @@ public class LibraryActivity extends Activity {
         if (catalogMissing != null && installed != null) {
             rows.add(Row.header("In CWA, not on the Kindle (" + catalogMissing.size() + ")"));
             List<CwaClient.CwaBook> missingSorted = new ArrayList<>(catalogMissing);
-            missingSorted.sort((a, b) -> COLLATOR.compare(a.title, b.title));
+            sortCatalog(missingSorted);
             for (CwaClient.CwaBook book : missingSorted) {
                 String subtitle = showPaths
                         ? book.href
@@ -763,7 +902,7 @@ public class LibraryActivity extends Activity {
             // can be claimed to be missing, so no badge.
             rows.add(Row.header("CWA catalogue (" + catalog.size() + ")"));
             List<CwaClient.CwaBook> allSorted = new ArrayList<>(catalog);
-            allSorted.sort((a, b) -> COLLATOR.compare(a.title, b.title));
+            sortCatalog(allSorted);
             for (CwaClient.CwaBook book : allSorted) {
                 String subtitle = showPaths ? book.href : book.author;
                 rows.add(Row.book(book.title, subtitle, book.href, false,
@@ -1033,10 +1172,14 @@ public class LibraryActivity extends Activity {
                 return header;
             }
 
+            LinearLayout outer = new LinearLayout(LibraryActivity.this);
+            outer.setPadding(pad, dp(3), pad, dp(3));
+
             LinearLayout box = new LinearLayout(LibraryActivity.this);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setBackgroundColor(CARD);
-            box.setPadding(pad, dp(10), pad, dp(10));
+            box.setBackground(roundedCard(CARD, 10));
+            box.setPadding(pad, dp(12), pad, dp(12));
+            outer.addView(box);
 
             TextView title = new TextView(LibraryActivity.this);
             title.setText(row.title);
@@ -1060,7 +1203,11 @@ public class LibraryActivity extends Activity {
                 }
                 box.addView(subtitle);
             }
-            return box;
+
+            if (row.percent >= 0) {
+                box.addView(progressBar(row.percent));
+            }
+            return outer;
         }
     }
 
@@ -1108,7 +1255,9 @@ public class LibraryActivity extends Activity {
             box.setOrientation(LinearLayout.VERTICAL);
 
             FrameLayout frame = new FrameLayout(LibraryActivity.this);
-            frame.setBackgroundColor(CARD);
+            frame.setBackground(roundedCard(CARD, 8));
+            // Clipping to the outline gives the cover the same rounded corners.
+            frame.setClipToOutline(true);
 
             ImageView image = new ImageView(LibraryActivity.this);
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -1197,6 +1346,37 @@ public class LibraryActivity extends Activity {
     }
 
     /** Width of one grid column, so covers can be sized to a portrait ratio. */
+    /** Rounded background used for cards and cover corners. */
+    @SuppressWarnings("deprecation")
+    private android.graphics.drawable.GradientDrawable roundedCard(int color, int radiusDp) {
+        android.graphics.drawable.GradientDrawable shape =
+                new android.graphics.drawable.GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radiusDp));
+        return shape;
+    }
+
+    /** Thin reading-progress bar for rows that report a percentage. */
+    private android.view.View progressBar(int percent) {
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+        params.topMargin = dp(6);
+        track.setLayoutParams(params);
+        track.setBackground(roundedCard(0xFF2A2A30, 2));
+
+        android.view.View filled = new android.view.View(this);
+        filled.setBackground(roundedCard(0xFF7FBF7F, 2));
+        int clamped = Math.max(0, Math.min(100, percent));
+        track.addView(filled, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, clamped / 100f));
+        android.view.View rest = new android.view.View(this);
+        track.addView(rest, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - clamped) / 100f));
+        return track;
+    }
+
     private int tileWidth() {
         int columns = 3;
         int horizontalPadding = dp(16) * 2;
@@ -1230,6 +1410,9 @@ public class LibraryActivity extends Activity {
         final boolean showBadge;
         /** KOReader marks this book finished. */
         final boolean finished;
+        /** Reading percentage for the progress bar, or -1 when not applicable. */
+        final int percent;
+        int percentOverride = -1;
 
         private Row(boolean isHeader, String title, String subtitle, String path,
                     boolean onDevice, String coverUrl, boolean showBadge,
@@ -1242,6 +1425,7 @@ public class LibraryActivity extends Activity {
             this.coverUrl = coverUrl == null ? "" : coverUrl;
             this.showBadge = showBadge;
             this.finished = finished;
+            this.percent = percentOverride >= 0 ? percentOverride : -1;
         }
 
         static Row header(String text) {
@@ -1256,6 +1440,19 @@ public class LibraryActivity extends Activity {
         static Row read(String title, String subtitle, String path, boolean onDevice,
                         String coverUrl) {
             return new Row(false, title, subtitle, path, onDevice, coverUrl, false, true);
+        }
+
+        static Row progress(String title, String subtitle, String path, int percent,
+                            String coverUrl) {
+            Row row = new Row(false, title, subtitle, path, true, coverUrl, false, false);
+            return row.withPercent(percent);
+        }
+
+        private Row withPercent(int value) {
+            Row copy = new Row(isHeader, title, subtitle, path, onDevice, coverUrl,
+                    showBadge, finished);
+            copy.percentOverride = value;
+            return copy;
         }
     }
 

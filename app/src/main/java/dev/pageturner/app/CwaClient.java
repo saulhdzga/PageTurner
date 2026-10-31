@@ -57,12 +57,19 @@ public final class CwaClient {
         public final String href;
         /** Cover image URL, or "" when the catalogue did not offer one. */
         public final String coverHref;
+        /** ISO-8601 <updated> value; sorts correctly as a plain string. */
+        public final String updated;
 
         CwaBook(String title, String author, String href, String coverHref) {
+            this(title, author, href, coverHref, "");
+        }
+
+        CwaBook(String title, String author, String href, String coverHref, String updated) {
             this.title = title == null ? "" : title;
             this.author = author == null ? "" : author;
             this.href = href == null ? "" : href;
             this.coverHref = coverHref == null ? "" : coverHref;
+            this.updated = updated == null ? "" : updated;
         }
 
         @Override
@@ -106,6 +113,17 @@ public final class CwaClient {
             // No magic shelves is not an error.
         }
         return shelves;
+    }
+
+    /**
+     * A navigation feed such as {@code /opds/author} or {@code /opds/series}.
+     * Each entry is a subsection the caller can open with {@link #fetchBooks}.
+     */
+    public static List<CwaBook> fetchNavigation(String baseUrl, String section,
+                                                String user, String password)
+            throws IOException {
+        String url = normalizeCatalogUrl(baseUrl) + "/" + section;
+        return fetchFeed(url, user, password).subsections;
     }
 
     /** Books on an arbitrary feed, descending navigation and following pages. */
@@ -253,6 +271,7 @@ public final class CwaClient {
             String href = null;
             String cover = null;
             String subsection = null;
+            String updated = null;
             boolean inEntry = false;
             boolean inAuthor = false;
 
@@ -268,6 +287,9 @@ public final class CwaClient {
                             href = null;
                             cover = null;
                             subsection = null;
+                            updated = null;
+                        } else if (inEntry && "updated".equals(name)) {
+                            updated = parser.nextText();
                         } else if (inEntry && "title".equals(name)) {
                             title = parser.nextText();
                         } else if (inEntry && "author".equals(name)) {
@@ -317,10 +339,11 @@ public final class CwaClient {
                             inEntry = false;
                             if (title != null && !title.isEmpty()) {
                                 if (href != null) {
-                                    feed.books.add(new CwaBook(title, author, href, cover));
+                                    feed.books.add(
+                                            new CwaBook(title, author, href, cover, updated));
                                 } else if (subsection != null) {
                                     feed.subsections.add(
-                                            new CwaBook(title, author, subsection, cover));
+                                            new CwaBook(title, author, subsection, cover, updated));
                                 }
                             }
                         }
