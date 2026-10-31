@@ -346,3 +346,25 @@ session B's status note claimed:
 - `ops/koreader/README.md` now records the configuration with the mechanism:
   `getFileName()` returns nil when `raw_names` is set, so
   `getLocalDownloadPath()` falls back to the server's `Content-Disposition`.
+
+### D2 and D3 resolved (2026-11-02)
+
+**D2 — accept resume.** `rm` deletes the book and its sidecar but leaves CWA's
+progress row, so a re-download continues where the reader left off. This follows
+from D1: CWA is canonical, so "delete frees space, it does not forget" is the
+coherent behaviour, and the plugin does not need a delete-from-CWA capability.
+The `removeBook` comment now states this rather than the old false guarantee.
+
+**D3 — auto-pull disabled at the prompt.** Read off the device rather than
+assumed: `cwasync.koplugin` gates a pull on `sync_forward` when the server is
+newer, and `sync_backward` when older. Defaults were PROMPT / DISABLE, so a jump
+was never silent — but a ConfirmBox still blocks the Kindle during a
+phone-driven session. Applied `sync_forward` 1 → 3 (DISABLE); `auto_sync` stays
+true so pushes keep CWA current. Written only after `luac5.1 -p` passed, then
+read back. Cross-device resume is now a manual menu action.
+
+Plugin installed as `2026-11-02-cwa8` (checksums match): server-filename policy
+plus the corrected `removeBook` comment.
+
+Still unverified: `fetch` end-to-end. Every syntax and code path is in place but
+no download has succeeded on the device, so "Download to Kindle" stays untested.
