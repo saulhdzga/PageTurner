@@ -56,6 +56,8 @@ public class LibraryActivity extends Activity {
     private static final String KEY_CWA_URL = "cwa_url";
     private static final String KEY_CWA_USER = "cwa_user";
     private static final String KEY_CWA_PASS = "cwa_pass";
+    private static final String KEY_CF_ID = "cf_access_id";
+    private static final String KEY_CF_SECRET = "cf_access_secret";
     private static final String KEY_SHOW_PATHS = "library_show_paths";
     private static final String KEY_GRID = "library_grid";
 
@@ -509,6 +511,21 @@ public class LibraryActivity extends Activity {
         box.addView(label("Password"));
         box.addView(pass);
 
+        EditText cfId = field("xxxx.access", prefs.getString(KEY_CF_ID, ""));
+        EditText cfSecret = field("cfast_...", prefs.getString(KEY_CF_SECRET, ""));
+        cfSecret.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(label("Access client ID"));
+        box.addView(cfId);
+        box.addView(label("Access client secret"));
+        box.addView(cfSecret);
+        TextView hint = new TextView(this);
+        hint.setText("Service token for the /ingest drop point. Uploads otherwise "
+                + "require the tailnet.");
+        hint.setTextColor(MUTED);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        box.addView(hint);
+
         new AlertDialog.Builder(this)
                 .setTitle("Calibre-Web-Automated")
                 .setView(box)
@@ -517,6 +534,8 @@ public class LibraryActivity extends Activity {
                             .putString(KEY_CWA_URL, url.getText().toString().trim())
                             .putString(KEY_CWA_USER, user.getText().toString().trim())
                             .putString(KEY_CWA_PASS, pass.getText().toString())
+                            .putString(KEY_CF_ID, cfId.getText().toString().trim())
+                            .putString(KEY_CF_SECRET, cfSecret.getText().toString().trim())
                             .apply();
                     reload();
                 })

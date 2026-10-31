@@ -35,6 +35,8 @@ public class UploadActivity extends Activity {
     private static final String KEY_CWA_URL = "cwa_url";
     private static final String KEY_CWA_USER = "cwa_user";
     private static final String KEY_CWA_PASS = "cwa_pass";
+    private static final String KEY_CF_ID = "cf_access_id";
+    private static final String KEY_CF_SECRET = "cf_access_secret";
 
     private static final int BG = 0xFF111111;
     private static final int TEXT = 0xFFEEEEEE;
@@ -135,10 +137,16 @@ public class UploadActivity extends Activity {
 
     private void upload() {
         final String url = prefs.getString(KEY_CWA_URL, "");
+        final String cfId = prefs.getString(KEY_CF_ID, "");
+        final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
         final String user = prefs.getString(KEY_CWA_USER, "");
         final String pass = prefs.getString(KEY_CWA_PASS, "");
         if (url.isEmpty()) {
             statusLabel.setText("Configure CWA in the library settings first");
+            return;
+        }
+        if (cfId.isEmpty() || cfSecret.isEmpty()) {
+            statusLabel.setText("Add the Cloudflare Access token in the library settings");
             return;
         }
         uploadButton.setEnabled(false);
@@ -154,7 +162,7 @@ public class UploadActivity extends Activity {
                     throw new IllegalStateException("file is empty");
                 }
                 ui.post(() -> statusLabel.setText("uploading " + data.length / 1024 + " KB…"));
-                message = CwaUploader.upload(url, user, pass, name, data);
+                message = CwaUploader.upload(url, cfId, cfSecret, name, data);
             } catch (Exception e) {
                 message = "failed: " + e.getMessage();
             }
