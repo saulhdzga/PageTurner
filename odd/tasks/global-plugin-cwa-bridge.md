@@ -60,7 +60,32 @@ Out of scope:
 - [x] T5 — Implement `diag` returning which UI APIs are present, so the
       cascade can be corrected from a distance.
 - [x] T6 — Document port 9098 and the command set in `docs/protocol.md`.
-- [ ] T7 — Install on the Kindle, verify each command over UDP from the laptop.
+- [x] T7 — Install on the Kindle, verify each command over UDP from the laptop.
+
+## Verification evidence (on device, 2026-10-31)
+
+```
+9098 ping   : pong
+9098 help   : ping diag status list open <path> help
+9098 diag   : {"ui":"yes","ui_name":"","ui_openFile":true,
+               "ui_switchDocument":false,"reader_instance":true,
+               "reader_switchDocument":true,"readhistory":true}
+9098 status : {"in_book":true,"book":"/mnt/us/documents/Calibre/Daniel Suárez - Daemon.epub",
+               "page":43,"pages":806,"percent":5,"battery":62,"light":-1}
+9098 list   : 4 entries
+9098 open   : ok:switchDocument  -> status confirmed the new book (page 1/920)
+9098 bogus  : error: unknown command
+9099 ping   : pong                (page-turner unaffected)
+```
+
+Open questions found during verification:
+
+- `light` reports `-1`. `getIntensity()` returns nil on this build, so the value
+  is honestly unknown rather than wrong. Needs the correct frontlight API.
+- History contains a duplicate: `Daniel Suárez - Daemon.epub` exists both in
+  `/mnt/us/documents/Calibre/` and `/mnt/us/documents/`. A stray copy outside
+  the CWA-synced folder.
+- `ui_name` is empty, so the file manager does not set `name`. Harmless.
 
 ## Acceptance criteria
 
