@@ -1038,6 +1038,14 @@ public class LibraryActivity extends Activity {
         if (name.equals("my clippings.txt") || name.equals("jailbroken.txt")) {
             return true;
         }
+        // Kindle dictionaries live under documents/dictionaries and in the
+        // Downloads store; they are books to the filesystem walk but not to a
+        // reader, and they were inflating the on-device count.
+        String path = entry.path.toLowerCase(Locale.ROOT);
+        if (path.contains("/documents/dictionaries/")
+                || path.contains("/documents/downloads/")) {
+            return true;
+        }
         return name.matches("[a-z]{3}_\\d{2}_\\d{2}\\.\\d{2}\\.\\d{2}_\\d{4}\\.txt");
     }
 

@@ -447,3 +447,30 @@ consistent data. The endpoint's >1.5 heuristic stays as a safety net.
 no recorded checksum, so it resolves to no book. It is inert, and deleting it
 would destroy a position for a book that might be re-imported with that hash
 later. Not worth the risk for one unreachable row.
+
+### Device cleanup (2026-11-02)
+
+Inventory first, delete second. `ls` plus the CWA title list showed **zero
+orphans inside `documents/Calibre/`** — every file there matches a library
+title, so no stale duplicates had accumulated.
+
+Removed, via the plugin's own `rm` so sidecars went with them:
+
+- `Oct_31_*.txt` screenshot logs (3 files, each with a stale `.sdr`)
+
+Kept deliberately:
+
+- `My Clippings.txt` — the reader's own highlights.
+- `documents/dictionaries/*.azw` and `documents/Downloads/Items01/*.azw` — Kindle
+  system and purchased dictionaries. They are not books, but deleting them would
+  remove working device features.
+- `JAILBROKEN.txt` — still undecided; see below.
+
+Fixed a false positive the cleanup exposed: those four dictionaries were counted
+as books, inflating "on device" by four and polluting title matching. The app now
+excludes `/documents/dictionaries/` and `/documents/downloads/`. Count went 80 →
+76, which is the honest number.
+
+Not yet checked: `.part` leftovers from failed fetches and orphaned `.sdr`
+directories for books deleted before the sidecar wipe existed. `ls` filters to
+ebook extensions so it cannot see either; that needs an MTP listing.
