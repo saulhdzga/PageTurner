@@ -191,3 +191,31 @@ be exception-proof and free of mutable external state.
 - `fetch`: failed with "HTTP redirect not supported" (LuaSec does not follow
   redirects). Fixed in cwa5 by resolving the chain with a null sink first,
   then downloading from the final URL. **Not yet installed or run.**
+
+## Library enrichment and cleanup (2026-11-01)
+
+- [x] T11 — Browse by author and series, plus sorting by title / author /
+      date added. Authors and series come from CWA's navigation feeds; date
+      uses each entry's `<updated>`, which is ISO-8601 and sorts as a string.
+      Every section sorts through one comparator so the lists agree.
+      Build-verified only: the phone was unavailable.
+- [x] T12 — Global title cleanup at the CWA level. `~/bin/cwa-clean-titles.py`
+      runs every 15 minutes via cron, reads the library with
+      `calibredb list --for-machine`, and rewrites any title still holding the
+      marker. Because it works on the database, it is independent of how a book
+      arrived. Verified by reintroducing the marker on one book: both the title
+      and the folder were renamed back.
+- [x] T13 — Visual pass: list rows are rounded cards, grid covers are clipped
+      to a rounded outline, and reading progress renders as a thin bar.
+      Build-verified only.
+- [x] T14 — Ingest-side cleanup in `cwa-ingest-api`: strips the marker from the
+      incoming file name and from the EPUB's `<dc:title>` before CWA imports it.
+      Names arrive with underscores, so separators are normalised to spaces
+      *before* the marker regex runs — "no_oficial" never matches a pattern
+      written for "no oficial".
+- [x] T15 — Uploaded 25 new EPUBs from the PC. Library went 85 -> 110, no
+      marker left in titles or paths, ingest folder drained.
+
+Note: the app's upload path and the cron sweeper overlap on purpose. The app
+cleans on the way in for immediate correctness; the sweeper is the safety net
+for anything that arrives by another route.
