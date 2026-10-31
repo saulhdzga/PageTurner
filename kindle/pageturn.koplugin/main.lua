@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-10-31-fast1"
+local PLUGIN_VERSION = "2026-11-01-cwa2"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -363,9 +363,7 @@ function PageTurn:walkDocuments(root, limit)
                         -- (covers, .sdr sidecars) is skipped without a stat,
                         -- which is what keeps this fast.
                         if EBOOK_EXTENSIONS[ext:lower()] then
-                            out[#out + 1] = string.format(
-                                '{"name":%s,"file":%s}',
-                                jsonStr(entry), jsonStr(path))
+                            out[#out + 1] = { name = entry, file = path }
                             if #out >= limit then
                                 break
                             end
@@ -466,6 +464,180 @@ function PageTurn:openBook(path)
     return false, "no open api"
 end
 
+-- ------------------------------------------------------- progress / files
+
+-- Reading progress lives in KOReader's sidecar, not in CWA: OPDS publishes no
+-- per-book progress at all. For "X.epub" the sidecar is "X.sdr/metadata.epub.lua"
+-- and holds ["percent_finished"].
+local function sidecarPercent(path)
+    local ext = path:match("%.([%w]+)$")
+    if not ext then
+        return nil
+    end
+    local dir = path:gsub("%.[%w]+$", "") .. ".sdr"
+    local meta = dir .. "/metadata." .. ext:lower() .. ".lua"
+    local file = io.open(meta, "r")
+    if not file then
+        return nil
+    end
+    local text = file:read("*a")
+    file:close()
+    if not text then
+        return nil
+    end
+    local value = text:match('%["percent_finished"%]%s*=%s*([%d%.]+)')
+    return value and tonumber(value) or nil
+end
+
+function PageTurn:progressJson(limit)
+    local books, err = self:listDocuments(DOCUMENTS_ROOT, limit)
+    if not books then
+        return nil, err
+    end
+    local parts = {}
+    for _, book in ipairs(books) do
+        local fraction = sidecarPercent(book.file)
+        if fraction then
+            parts[#parts + 1] = string.format(
+                '{"name":%s,"file":%s,"percent":%d}',
+                jsonStr(book.name), jsonStr(book.file),
+                math.floor(fraction * 100 + 0.5))
+        end
+    end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
+
+-- Recursively removes a sidecar directory: KOReader stores caches and settings
+-- in subdirectories inside it, so a flat loop leaves debris behind.
+local function removeTree(path)
+    local lfs = getLfs()
+    if not lfs then
+        return false
+    end
+    local ok, iter, dir_obj = pcall(lfs.dir, path)
+    if ok and type(iter) == "function" then
+        for entry in iter, dir_obj do
+            if entry ~= "." and entry ~= ".." then
+                local child = path .. "/" .. entry
+                if safeMode(lfs, child) == "directory" then
+                    removeTree(child)
+                else
+                    os.remove(child)
+                end
+            end
+        end
+    end
+    return lfs.rmdir(path)
+end
+
+local function removeSidecar(bookPath)
+    local lfs = getLfs()
+    if not lfs then
+        return false
+    end
+    local dir = bookPath:gsub("%.[%w]+$", "") .. ".sdr"
+    if safeMode(lfs, dir) ~= "directory" then
+        return false
+    end
+    return removeTree(dir)
+end
+
+-- Deleting the book wipes its sidecar as well, by request: the reading position
+-- goes with the file, so a re-download starts clean.
+function PageTurn:removeBook(path)
+    if type(path) ~= "string" or path == "" then
+        return false, "empty path"
+    end
+    if path:sub(1, 17) ~= "/mnt/us/documents" then
+        return false, "path outside /mnt/us/documents"
+    end
+    local ext = path:match("%.([%w]+)$")
+    if not ext or not EBOOK_EXTENSIONS[ext:lower()] then
+        return false, "not an ebook"
+    end
+    local ok, err = os.remove(path)
+    if not ok then
+        return false, tostring(err)
+    end
+    local wiped = removeSidecar(path)
+    return true, wiped and "removed with sidecar" or "removed, no sidecar"
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64(data)
+    return ((data:gsub(".", function(x)
+        local r, b = "", x:byte()
+        for i = 8, 1, -1 do
+            r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and "1" or "0")
+        end
+        return r
+    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)
+        if #x < 6 then return "" end
+        local c = 0
+        for i = 1, 6 do
+            c = c + (x:sub(i, i) == "1" and 2 ^ (6 - i) or 0)
+        end
+        return B64:sub(c + 1, c + 1)
+    end) .. ({ "", "==", "=" })[#data % 3 + 1])
+end
+
+-- The Kindle pulls from CWA itself: one hop, no multi-megabyte relay through
+-- the phone. Credentials come from cwasync's stored settings, which live in
+-- G_reader_settings, so no password is ever sent over the wire.
+function PageTurn:fetchBook(argument)
+    local url, filename = argument:match("^(.-)|(.+)$")
+    if not url or not filename then
+        return false, "expected url|filename"
+    end
+    if not url:match("^https?://") then
+        return false, "url must be http(s)"
+    end
+    if filename:match("[/\\]") then
+        return false, "filename must not contain a path"
+    end
+    local sync = G_reader_settings:readSetting("cwasync") or {}
+    if not (sync.username and sync.password) then
+        return false, "cwasync credentials not configured"
+    end
+    local ok_http, http = pcall(require, "socket.http")
+    local ok_ltn12, ltn12 = pcall(require, "ltn12")
+    if not (ok_http and ok_ltn12) then
+        return false, "http client unavailable"
+    end
+
+    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
+    local part = dest .. ".part"
+    local handle = io.open(part, "wb")
+    if not handle then
+        return false, "cannot write " .. part
+    end
+    local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
+    local ok, code = pcall(function()
+        return http.request{
+            url = url,
+            sink = ltn12.sink.file(handle),
+            headers = { ["Authorization"] = auth },
+            redirect = true,
+        }
+    end)
+    handle:close()
+    if not ok then
+        os.remove(part)
+        return false, "request failed: " .. tostring(code)
+    end
+    if code ~= 200 then
+        os.remove(part)
+        return false, "HTTP " .. tostring(code)
+    end
+    os.remove(dest)
+    local moved = os.rename(part, dest)
+    if not moved then
+        os.remove(part)
+        return false, "could not move into place"
+    end
+    return true, "saved " .. filename
+end
+
 function PageTurn:handleCommand(raw, host, port)
     local text = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
     local cmd, rest = text:match("^(%S+)%s*(.*)$")
@@ -491,8 +663,26 @@ function PageTurn:handleCommand(raw, host, port)
         if err or not books then
             self:reply("error: " .. tostring(err or "unknown"), host, port)
         else
-            self:reply("[" .. table.concat(books, ",") .. "]", host, port)
+            local parts = {}
+            for _, book in ipairs(books) do
+                parts[#parts + 1] = string.format(
+                    '{"name":%s,"file":%s}', jsonStr(book.name), jsonStr(book.file))
+            end
+            self:reply("[" .. table.concat(parts, ",") .. "]", host, port)
         end
+    elseif cmd == "progress" then
+        local json, err = self:progressJson(MAX_DOCUMENTS)
+        if not json then
+            self:reply("error: " .. tostring(err), host, port)
+        else
+            self:reply(json, host, port)
+        end
+    elseif cmd == "rm" then
+        local ok, detail = self:removeBook(rest)
+        self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
+    elseif cmd == "fetch" then
+        local ok, detail = self:fetchBook(rest)
+        self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
     elseif cmd == "open" then
         local ok, detail = self:openBook(rest)
         if ok then
@@ -501,7 +691,7 @@ function PageTurn:handleCommand(raw, host, port)
             self:reply("error: " .. detail, host, port)
         end
     elseif cmd == "help" then
-        self:reply("ping next prev ok status list ls [path] open <path> diag help", host, port)
+        self:reply("ping next prev ok status list ls [path] progress open <path> fetch <url>|file> rm <path> diag help", host, port)
     else
         self:reply("error: unknown command", host, port)
     end

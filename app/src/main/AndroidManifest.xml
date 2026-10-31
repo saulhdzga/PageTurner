@@ -29,5 +29,25 @@
             android:label="Library"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <!-- Receives an EPUB opened or shared from another app, so a book
+             downloaded on the phone can go straight into the CWA library. -->
+        <activity
+            android:name=".UploadActivity"
+            android:exported="true"
+            android:label="Add to CWA">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/epub+zip" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/epub+zip" />
+            </intent-filter>
+        </activity>
+
     </application>
 </manifest>

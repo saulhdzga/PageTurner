@@ -356,13 +356,32 @@ public class LibraryActivity extends Activity {
         if (title.isEmpty()) {
             return null;
         }
+        // Smallest extra text wins, so "Casa Capitular Dune" prefers
+        // "Casa Capitular Dune - Frank Herbert.epub" over anything looser.
+        BookEntry best = null;
+        int bestExtra = Integer.MAX_VALUE;
         for (BookEntry entry : installed) {
             String name = normalize(entry.baseName());
-            if (!name.isEmpty() && (name.contains(title) || title.contains(name))) {
-                return entry;
+            if (name.isEmpty() || !name.contains(title)) {
+                continue;
+            }
+            int extra = name.length() - title.length();
+            if (extra < bestExtra) {
+                bestExtra = extra;
+                best = entry;
             }
         }
-        return null;
+        return best;
+    }
+
+    /** Accent- and case-insensitive Spanish collation: "Última" sorts under U. */
+    private static final java.text.Collator COLLATOR = buildCollator();
+
+    private static java.text.Collator buildCollator() {
+        java.text.Collator collator = java.text.Collator.getInstance(
+                new java.util.Locale("es", "ES"));
+        collator.setStrength(java.text.Collator.PRIMARY);
+        return collator;
     }
 
     private void updatePathsButton() {
@@ -459,9 +478,21 @@ public class LibraryActivity extends Activity {
             }
 
             if (catalogue != null) {
+                // A catalogue title counts as installed only if some device file
+                // resolves to it as its best match. Checking the other direction
+                // made short titles ("Dune") claim the whole series.
+                java.util.Set<CwaClient.CwaBook> matched = new java.util.HashSet<>();
+                if (books != null) {
+                    for (BookEntry book : books) {
+                        CwaClient.CwaBook match = bestMatch(book, catalogue);
+                        if (match != null) {
+                            matched.add(match);
+                        }
+                    }
+                }
                 missing = new ArrayList<>();
                 for (CwaClient.CwaBook book : catalogue) {
-                    if (books == null || !isInstalled(book, books)) {
+                    if (books == null || !matched.contains(book)) {
                         missing.add(book);
                     }
                 }
@@ -533,23 +564,32 @@ public class LibraryActivity extends Activity {
 
         if (installed != null) {
             rows.add(Row.header("On the Kindle (" + installed.size() + ")"));
-            for (BookEntry book : installed) {
-                CwaClient.CwaBook match = matchFor(book, catalog);
-                // A matched book gets its catalogue title: the file name
-                // repeats the author, which the subtitle already shows.
-                String title = (match != null && !match.title.isEmpty())
-                        ? match.title
-                        : book.baseName();
+            // Sorted here rather than trusting feed order: Calibre orders by
+            // raw bytes, so accented titles land after 'z'.
+            List<BookEntry> sorted = new ArrayList<>(installed);
+            final java.util.Map<String, CwaClient.CwaBook> matches = new java.util.HashMap<>();
+            final java.util.Map<String, String> titles = new java.util.HashMap<>();
+            for (BookEntry book : sorted) {
+                CwaClient.CwaBook match = bestMatch(book, catalog);
+                matches.put(book.path, match);
+                titles.put(book.path, match != null && !match.title.isEmpty()
+                        ? match.title : book.baseName());
+            }
+            sorted.sort((a, b) -> COLLATOR.compare(titles.get(a.path), titles.get(b.path)));
+            for (BookEntry book : sorted) {
+                CwaClient.CwaBook match = matches.get(book.path);
                 String author = match == null ? "" : match.author;
                 String subtitle = showPaths ? book.path : author;
-                rows.add(Row.book(title, subtitle, book.path, true,
+                rows.add(Row.book(titles.get(book.path), subtitle, book.path, true,
                         match == null ? "" : match.coverHref, false));
             }
         }
 
         if (catalogMissing != null && installed != null) {
             rows.add(Row.header("In CWA, not on the Kindle (" + catalogMissing.size() + ")"));
-            for (CwaClient.CwaBook book : catalogMissing) {
+            List<CwaClient.CwaBook> missingSorted = new ArrayList<>(catalogMissing);
+            missingSorted.sort((a, b) -> COLLATOR.compare(a.title, b.title));
+            for (CwaClient.CwaBook book : missingSorted) {
                 String subtitle = showPaths
                         ? book.href
                         : (book.author.isEmpty()
@@ -562,7 +602,9 @@ public class LibraryActivity extends Activity {
             // Kindle unreachable: the catalogue is still useful, but nothing
             // can be claimed to be missing, so no badge.
             rows.add(Row.header("CWA catalogue (" + catalog.size() + ")"));
-            for (CwaClient.CwaBook book : catalog) {
+            List<CwaClient.CwaBook> allSorted = new ArrayList<>(catalog);
+            allSorted.sort((a, b) -> COLLATOR.compare(a.title, b.title));
+            for (CwaClient.CwaBook book : allSorted) {
                 String subtitle = showPaths ? book.href : book.author;
                 rows.add(Row.book(book.title, subtitle, book.href, false,
                         book.coverHref, false));
@@ -599,28 +641,14 @@ public class LibraryActivity extends Activity {
     }
 
     /**
-     * Normalised containment: the catalogue title should appear inside the
-     * device file name, or the other way round.
+     * Best catalogue entry for a device file: the <em>longest</em> title that
+     * matches, not the first.
+     *
+     * <p>First-match is wrong here. "Dune" is contained in the file names of the
+     * whole series, so returning the first match labelled seven different books
+     * as "Dune" with the same cover and author.
      */
-    static boolean isInstalled(CwaClient.CwaBook book, List<BookEntry> installed) {
-        String title = normalize(book.title);
-        if (title.isEmpty()) {
-            return false;
-        }
-        for (BookEntry entry : installed) {
-            String name = normalize(entry.baseName());
-            if (name.isEmpty()) {
-                continue;
-            }
-            if (name.contains(title) || title.contains(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Catalogue entry for an on-device book, or null when unmatched. */
-    static CwaClient.CwaBook matchFor(BookEntry entry, List<CwaClient.CwaBook> catalog) {
+    static CwaClient.CwaBook bestMatch(BookEntry entry, List<CwaClient.CwaBook> catalog) {
         if (catalog == null || catalog.isEmpty()) {
             return null;
         }
@@ -628,13 +656,19 @@ public class LibraryActivity extends Activity {
         if (name.isEmpty()) {
             return null;
         }
+        CwaClient.CwaBook best = null;
+        int bestLength = -1;
         for (CwaClient.CwaBook book : catalog) {
             String title = normalize(book.title);
-            if (!title.isEmpty() && (name.contains(title) || title.contains(name))) {
-                return book;
+            if (title.isEmpty()) {
+                continue;
+            }
+            if ((name.contains(title) || title.contains(name)) && title.length() > bestLength) {
+                bestLength = title.length();
+                best = book;
             }
         }
-        return null;
+        return best;
     }
 
     /**
@@ -786,10 +820,12 @@ public class LibraryActivity extends Activity {
                 subtitle.setText(row.subtitle);
                 subtitle.setTextColor(MUTED);
                 subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                if (row.showBadge) {
+                    // The list has no cover to overlay, so the marker rides
+                    // along with the subtitle instead of taking its own line.
+                    subtitle.setTextColor(BADGE);
+                }
                 box.addView(subtitle);
-            }
-            if (row.showBadge) {
-                box.addView(badgeView());
             }
             return box;
         }
@@ -831,7 +867,9 @@ public class LibraryActivity extends Activity {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             Row row = rows.get(position);
-            int coverHeight = dp(150);
+            // Covers are portrait. A fixed height made them look square, so the
+            // tile height follows the real column width at roughly 2:3.
+            int coverHeight = Math.round(tileWidth() * 1.5f);
 
             LinearLayout box = new LinearLayout(LibraryActivity.this);
             box.setOrientation(LinearLayout.VERTICAL);
@@ -854,31 +892,46 @@ public class LibraryActivity extends Activity {
             frame.addView(initial, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
 
+            // Overlay instead of an extra text line: a badge row changed the
+            // tile height and made the grid ragged.
+            if (row.showBadge) {
+                TextView banner = new TextView(LibraryActivity.this);
+                banner.setText("IN CWA");
+                banner.setTextColor(0xFFFFFFFF);
+                banner.setBackgroundColor(0xCC101010);
+                banner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+                banner.setTypeface(Typeface.DEFAULT_BOLD);
+                banner.setGravity(Gravity.CENTER);
+                banner.setPadding(0, dp(2), 0, dp(2));
+                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM);
+                frame.addView(banner, params);
+            }
+
             box.addView(frame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
 
+            // Fixed-height text block: a two-line title next to a one-line one
+            // used to make tiles differ in height, which shifted the row.
             TextView title = new TextView(LibraryActivity.this);
             title.setText(row.title);
             title.setTextColor(TEXT);
             title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            title.setMinLines(2);
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
             title.setPadding(0, dp(4), 0, 0);
             box.addView(title);
 
-            if (row.subtitle != null && !row.subtitle.isEmpty()) {
-                TextView subtitle = new TextView(LibraryActivity.this);
-                subtitle.setText(row.subtitle);
-                subtitle.setTextColor(MUTED);
-                subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-                subtitle.setMaxLines(1);
-                subtitle.setEllipsize(TextUtils.TruncateAt.END);
-                box.addView(subtitle);
-            }
-
-            if (row.showBadge) {
-                box.addView(badgeView());
-            }
+            TextView subtitle = new TextView(LibraryActivity.this);
+            subtitle.setText(row.subtitle == null ? "" : row.subtitle);
+            subtitle.setTextColor(MUTED);
+            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            subtitle.setSingleLine(true);
+            subtitle.setEllipsize(TextUtils.TruncateAt.END);
+            box.addView(subtitle);
 
             if (!row.coverUrl.isEmpty() && coverLoader != null) {
                 coverLoader.load(row.coverUrl, coverHeight, bitmap -> {
@@ -892,15 +945,14 @@ public class LibraryActivity extends Activity {
         }
     }
 
-    /** Small tag marking a catalogue book that is not on the device. */
-    private TextView badgeView() {
-        TextView badge = new TextView(this);
-        badge.setText("NOT ON KINDLE");
-        badge.setTextColor(BADGE);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setPadding(0, dp(2), 0, 0);
-        return badge;
+    /** Width of one grid column, so covers can be sized to a portrait ratio. */
+    private int tileWidth() {
+        int columns = 3;
+        int horizontalPadding = dp(16) * 2;
+        int spacing = dp(8) * (columns - 1);
+        int usable = getResources().getDisplayMetrics().widthPixels
+                - horizontalPadding - spacing;
+        return Math.max(dp(80), usable / columns);
     }
 
     private static String initialOf(String title) {
