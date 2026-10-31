@@ -29,6 +29,17 @@ local _ = require("gettext")
 local DEFAULT_PORT = 9098
 local POLL_INTERVAL = 0.1
 local MAX_HISTORY = 20
+local MAX_DOCUMENTS = 250
+local DOCUMENTS_ROOT = "/mnt/us/documents"
+
+-- KOReader opens all of these; anything else in the tree is cover art, sidecars
+-- or the plugin itself.
+local EBOOK_EXTENSIONS = {
+    epub = true, kepub = true, mobi = true, azw = true, azw3 = true,
+    pdf = true, fb2 = true, cbz = true, cbr = true, txt = true,
+    html = true, htm = true, djvu = true, rtf = true, docx = true,
+    xps = true, chm = true,
+}
 
 -- A global plugin is instantiated by both the file manager and the reader, but
 -- only one socket can own the port. The binding lives at module level and the
@@ -247,16 +258,58 @@ function PageTurnCtl:diagJson()
     local ui = self.ui
     local reader = getReader()
     local has_history = pcall(require, "readhistory")
+    local device = getDevice()
+    local has_frontlight = false
+    local intensity = "nil"
+    if device then
+        has_frontlight = try(function() return device:hasFrontlight() end, false) and true or false
+        intensity = tostring(try(function()
+            return device:getPowerDevice():getIntensity()
+        end, "nil"))
+    end
     return string.format(
         '{"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
-        '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s}',
+        '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
+        '"has_frontlight":%s,"intensity":%s}',
         jsonStr(ui and "yes" or "no"),
         jsonStr(ui and ui.name or ""),
         tostring(ui and ui.openFile ~= nil),
         tostring(ui and ui.switchDocument ~= nil),
         tostring(reader ~= nil),
         tostring(reader ~= nil and reader.switchDocument ~= nil),
-        tostring(has_history))
+        tostring(has_history),
+        tostring(has_frontlight),
+        intensity == "nil" and "null" or jsonStr(intensity))
+end
+
+-- Walks the documents tree rather than reading history: history only knows what
+-- was opened, which is exactly the wrong set for "what is installed".
+function PageTurnCtl:listDocuments(root, limit)
+    local out = {}
+    if type(root) ~= "string" or root == "" then
+        root = DOCUMENTS_ROOT
+    end
+    -- Only ever look under the user-visible tree.
+    if root:sub(1, 7) ~= "/mnt/us" then
+        return out, "path outside /mnt/us"
+    end
+    local handle = io.popen(string.format('find "%s" -type f 2>/dev/null', root))
+    if not handle then
+        return out, "find failed"
+    end
+    for line in handle:lines() do
+        local ext = line:match("%.([%w]+)$")
+        if ext and EBOOK_EXTENSIONS[ext:lower()] then
+            out[#out + 1] = string.format(
+                '{"name":%s,"file":%s}',
+                jsonStr(line:match("([^/]+)$") or line), jsonStr(line))
+            if #out >= limit then
+                break
+            end
+        end
+    end
+    handle:close()
+    return out
 end
 
 -- Tries the reader first, then the file manager. Returns ok plus the name of
@@ -305,6 +358,13 @@ function PageTurnCtl:handleCommand(raw, host, port)
         self:reply(self:statusJson(), host, port)
     elseif cmd == "list" then
         self:reply(self:listJson(), host, port)
+    elseif cmd == "ls" then
+        local books, err = self:listDocuments(rest, MAX_DOCUMENTS)
+        if err then
+            self:reply("error: " .. err, host, port)
+        else
+            self:reply("[" .. table.concat(books, ",") .. "]", host, port)
+        end
     elseif cmd == "open" then
         local ok, detail = self:openBook(rest)
         if ok then
@@ -313,7 +373,7 @@ function PageTurnCtl:handleCommand(raw, host, port)
             self:reply("error: " .. detail, host, port)
         end
     elseif cmd == "help" then
-        self:reply("ping diag status list open <path> help", host, port)
+        self:reply("ping diag status list ls [path] open <path> help", host, port)
     else
         self:reply("error: unknown command", host, port)
     end
