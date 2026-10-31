@@ -64,6 +64,7 @@ public class LibraryActivity extends Activity {
     private static final int SORT_TITLE = 0;
     private static final int SORT_AUTHOR = 1;
     private static final int SORT_DATE = 2;
+    private static final int SORT_SERIES = 3;
 
     private static final int BG = 0xFF111111;
     private static final int CARD = 0xFF1C1C20;
@@ -90,6 +91,8 @@ public class LibraryActivity extends Activity {
     private List<CwaClient.CwaBook> catalog;
     private List<CwaClient.CwaBook> catalogMissing;
     private List<dev.pageturner.core.ProgressEntry> progressEntries;
+    /** Series/index/pubdate by normalised title; empty when meta is unreachable. */
+    private java.util.Map<String, CwaClient.MetaEntry> metaByTitle = new java.util.HashMap<>();
 
     private TextView statusLabel;
     private LibraryAdapter adapter;
@@ -603,9 +606,28 @@ public class LibraryActivity extends Activity {
         return collator;
     }
 
-    /** Shared ordering for every section, so all lists sort consistently. */
+    /** Series/publication data for a title, or null when unknown. */
+    private CwaClient.MetaEntry metaFor(String title) {
+        return metaByTitle.get(normalize(title));
+    }
+
+    /**
+     * Shared ordering for every section, so all lists agree.
+     *
+     * <p>Series position and publication date come from CWA's database via
+     * /ingest/meta; OPDS exposes neither. When meta is unavailable the date
+     * falls back to the feed's &lt;updated&gt; value.
+     */
     private int compare(String aTitle, String aAuthor, String aUpdated,
                         String bTitle, String bAuthor, String bUpdated) {
+        CwaClient.MetaEntry ma = metaFor(aTitle);
+        CwaClient.MetaEntry mb = metaFor(bTitle);
+
+        String aSeries = ma == null ? "" : ma.series;
+        String bSeries = mb == null ? "" : mb.series;
+        String aDate = ma != null && !ma.pubdate.isEmpty() ? ma.pubdate : (aUpdated == null ? "" : aUpdated);
+        String bDate = mb != null && !mb.pubdate.isEmpty() ? mb.pubdate : (bUpdated == null ? "" : bUpdated);
+
         switch (sortMode) {
             case SORT_AUTHOR: {
                 int byAuthor = COLLATOR.compare(
@@ -613,10 +635,23 @@ public class LibraryActivity extends Activity {
                 return byAuthor != 0 ? byAuthor : COLLATOR.compare(aTitle, bTitle);
             }
             case SORT_DATE: {
-                // Newest first; entries without a date fall to the bottom.
-                int byDate = (bUpdated == null ? "" : bUpdated)
-                        .compareTo(aUpdated == null ? "" : aUpdated);
+                int byDate = bDate.compareTo(aDate);   // newest first
                 return byDate != 0 ? byDate : COLLATOR.compare(aTitle, bTitle);
+            }
+            case SORT_SERIES: {
+                boolean aHas = !aSeries.isEmpty();
+                boolean bHas = !bSeries.isEmpty();
+                if (aHas != bHas) {
+                    return aHas ? -1 : 1;              // series books first
+                }
+                int bySeries = COLLATOR.compare(aSeries, bSeries);
+                if (bySeries != 0) {
+                    return bySeries;
+                }
+                double ai = ma == null ? 0 : ma.seriesIndex;
+                double bi = mb == null ? 0 : mb.seriesIndex;
+                int byIndex = Double.compare(ai, bi);
+                return byIndex != 0 ? byIndex : COLLATOR.compare(aTitle, bTitle);
             }
             default:
                 return COLLATOR.compare(aTitle, bTitle);
@@ -630,17 +665,29 @@ public class LibraryActivity extends Activity {
 
     private void updateSortButton() {
         if (sortButton != null) {
-            sortButton.setText(sortMode == SORT_AUTHOR ? "Sort: Author"
-                    : sortMode == SORT_DATE ? "Sort: Date" : "Sort: Title");
+            // Bare mode name only: "Sort: Published" wraps onto two lines at a
+            // third of the screen width.
+            sortButton.setText(sortMode == SORT_AUTHOR ? "By Author"
+                    : sortMode == SORT_SERIES ? "By Series"
+                    : sortMode == SORT_DATE ? "By Date" : "By Title");
         }
     }
 
     private void showSortMenu() {
-        String[] options = {"Title", "Author", "Date added"};
+        // Menu order is not the constant order, so map explicitly: relying on
+        // the index made "Series" select the date sort and vice versa.
+        String[] options = {"Title", "Author", "Series", "Published"};
+        final int[] values = {SORT_TITLE, SORT_AUTHOR, SORT_SERIES, SORT_DATE};
+        int checked = 0;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == sortMode) {
+                checked = i;
+            }
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Sort by")
-                .setSingleChoiceItems(options, sortMode, (dialog, which) -> {
-                    sortMode = which;
+                .setSingleChoiceItems(options, checked, (dialog, which) -> {
+                    sortMode = values[which];
                     prefs.edit().putInt(KEY_SORT, sortMode).apply();
                     updateSortButton();
                     renderRows();
@@ -734,6 +781,8 @@ public class LibraryActivity extends Activity {
         final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
         final String cwaUser = prefs.getString(KEY_CWA_USER, "");
         final String cwaPass = prefs.getString(KEY_CWA_PASS, "");
+        final String cfId = prefs.getString(KEY_CF_ID, "");
+        final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
 
         net.execute(() -> {
             List<BookEntry> books = null;
@@ -757,6 +806,18 @@ public class LibraryActivity extends Activity {
                     progress = KindleClient.progress(host);
                 } catch (Exception ignored) {
                     // Progress is a nicety; never let it hide the library.
+                }
+            }
+            java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
+            if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
+                try {
+                    for (CwaClient.MetaEntry entry
+                            : CwaClient.fetchMeta(cwaUrl, cfId, cfSecret)) {
+                        meta.put(normalize(entry.title), entry);
+                    }
+                } catch (Exception ignored) {
+                    // Meta is an enhancement: without it, sorting falls back to
+                    // OPDS fields and the series option simply does nothing.
                 }
             }
             if (!cwaUrl.isEmpty()) {
@@ -794,6 +855,12 @@ public class LibraryActivity extends Activity {
             } else {
                 note.append("Kindle offline");
             }
+            // Only surface this when it is actionable: series sorting needs the
+            // metadata, so silently missing it would look like a broken sort.
+            if (meta.isEmpty() && catalogue != null
+                    && cfId != null && !cfId.isEmpty()) {
+                note.append(" · no series metadata");
+            }
             if (catalogue != null) {
                 note.append(" · ").append(catalogue.size()).append(" in catalogue");
             } else if (catalogError != null) {
@@ -809,12 +876,14 @@ public class LibraryActivity extends Activity {
             final List<CwaClient.CwaBook> finalCatalogue = catalogue;
             final List<CwaClient.CwaBook> finalMissing = missing;
             final List<dev.pageturner.core.ProgressEntry> finalProgress = progress;
+            final java.util.Map<String, CwaClient.MetaEntry> finalMeta = meta;
             final String finalNote = note.toString();
             ui.post(() -> {
                 installed = finalBooks;
                 catalog = finalCatalogue;
                 catalogMissing = finalMissing;
                 progressEntries = finalProgress;
+                metaByTitle = finalMeta;
                 statusLabel.setText(finalNote);
                 renderRows();
             });

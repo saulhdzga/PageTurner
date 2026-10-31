@@ -131,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             conn = sqlite3.connect("file:%s?mode=ro" % LIBRARY_DB, uri=True)
             rows = conn.execute(
                 """
-                SELECT b.id, b.title, b.series_index, s.name,
+                SELECT b.id, b.title, b.series_index, s.name, b.pubdate,
                        (SELECT group_concat(a.name, ' & ')
                           FROM authors a
                           JOIN books_authors_link l ON l.author = a.id
@@ -147,7 +147,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": str(exc)[:160]})
         payload = [
             {"id": r[0], "title": r[1], "series_index": r[2],
-             "series": r[3] or "", "authors": r[4] or ""}
+             "series": r[3] or "", "pubdate": (r[4] or "")[:10],
+             "authors": r[5] or ""}
             for r in rows
         ]
         self._json(200, {"books": payload, "count": len(payload)})

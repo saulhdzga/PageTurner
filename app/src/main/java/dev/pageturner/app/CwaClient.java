@@ -3,6 +3,8 @@ package dev.pageturner.app;
 import android.util.Base64;
 import android.util.Xml;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.io.BufferedInputStream;
@@ -76,6 +78,70 @@ public final class CwaClient {
         public String toString() {
             return author.isEmpty() ? title : title + " — " + author;
         }
+    }
+
+    /** Series and publication data, which OPDS does not expose. */
+    public static final class MetaEntry {
+        public final String title;
+        public final String authors;
+        public final String series;
+        public final String pubdate;
+        public final double seriesIndex;
+
+        MetaEntry(String title, String authors, String series, String pubdate,
+                  double seriesIndex) {
+            this.title = title == null ? "" : title;
+            this.authors = authors == null ? "" : authors;
+            this.series = series == null ? "" : series;
+            this.pubdate = pubdate == null ? "" : pubdate;
+            this.seriesIndex = seriesIndex;
+        }
+    }
+
+    /**
+     * Series and publication dates from CWA's own database, via the ingest
+     * service. Authenticated with the same Access service token as uploads.
+     */
+    public static List<MetaEntry> fetchMeta(String baseUrl, String clientId, String secret)
+            throws IOException {
+        String url = normalizeBase(baseUrl) + "/ingest/meta";
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(TIMEOUT_MS);
+        connection.setReadTimeout(TIMEOUT_MS);
+        connection.setRequestProperty("CF-Access-Client-Id", clientId);
+        connection.setRequestProperty("CF-Access-Client-Secret", secret);
+        try {
+            int code = connection.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("meta HTTP " + code);
+            }
+            String body;
+            try (InputStream in = connection.getInputStream()) {
+                body = new String(readAll(in), StandardCharsets.UTF_8);
+            }
+            List<MetaEntry> out = new ArrayList<>();
+            JSONArray books = new JSONObject(body).optJSONArray("books");
+            for (int i = 0; books != null && i < books.length(); i++) {
+                JSONObject b = books.getJSONObject(i);
+                out.add(new MetaEntry(
+                        b.optString("title"),
+                        b.optString("authors"),
+                        b.optString("series"),
+                        b.optString("pubdate"),
+                        b.optDouble("series_index", 0)));
+            }
+            return out;
+        } catch (org.json.JSONException e) {
+            throw new IOException("unparsable meta", e);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    /** Base URL without the OPDS suffix, for non-OPDS endpoints. */
+    public static String normalizeBase(String baseUrl) throws IOException {
+        String url = normalizeCatalogUrl(baseUrl);
+        return url.endsWith("/opds") ? url.substring(0, url.length() - 5) : url;
     }
 
     /** One feed, undecided: either books or further navigation. */
