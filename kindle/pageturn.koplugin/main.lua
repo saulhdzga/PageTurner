@@ -278,6 +278,23 @@ function PageTurn:listJson()
     return "[" .. table.concat(parts, ",") .. "]"
 end
 
+-- KOReader ships its own lfs binding and uses it for the file browser. Shelling
+-- out to `find` is wrong here: it blocks the UI thread and io.popen does not
+-- reliably work inside a plugin, which is why the first `ls` raised instead of
+-- replying.
+local lfsModule = nil
+local function getLfs()
+    if lfsModule ~= nil then
+        return lfsModule or nil
+    end
+    local ok, module = pcall(require, "libs/libkoreader-lfs")
+    if not ok then
+        ok, module = pcall(require, "lfs")
+    end
+    lfsModule = (ok and module) or false
+    return lfsModule or nil
+end
+
 -- Walks the documents tree rather than reading history: history only knows what
 -- was opened, which is exactly the wrong set for "what is installed".
 function PageTurn:listDocuments(root, limit)
@@ -288,22 +305,39 @@ function PageTurn:listDocuments(root, limit)
     if root:sub(1, 7) ~= "/mnt/us" then
         return out, "path outside /mnt/us"
     end
-    local handle = io.popen(string.format('find "%s" -type f 2>/dev/null', root))
-    if not handle then
-        return out, "find failed"
+    local lfs = getLfs()
+    if not lfs then
+        return out, "no filesystem api"
     end
-    for line in handle:lines() do
-        local ext = line:match("%.([%w]+)$")
-        if ext and EBOOK_EXTENSIONS[ext:lower()] then
-            out[#out + 1] = string.format(
-                '{"name":%s,"file":%s}',
-                jsonStr(line:match("([^/]+)$") or line), jsonStr(line))
-            if #out >= limit then
-                break
+    -- Iterative walk: an explicit stack keeps deep trees off the Lua call stack.
+    local stack = { root }
+    while #stack > 0 and #out < limit do
+        local dir = table.remove(stack)
+        local ok, iter, dir_obj = pcall(lfs.dir, dir)
+        if ok and iter then
+            for entry in iter, dir_obj do
+                if entry ~= "." and entry ~= ".." then
+                    local path = dir .. "/" .. entry
+                    local attr = lfs.attr(path)
+                    if attr then
+                        if attr.mode == "directory" then
+                            stack[#stack + 1] = path
+                        elseif attr.mode == "file" then
+                            local ext = path:match("%.([%w]+)$")
+                            if ext and EBOOK_EXTENSIONS[ext:lower()] then
+                                out[#out + 1] = string.format(
+                                    '{"name":%s,"file":%s}',
+                                    jsonStr(entry), jsonStr(path))
+                                if #out >= limit then
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end
-    handle:close()
     return out
 end
 
