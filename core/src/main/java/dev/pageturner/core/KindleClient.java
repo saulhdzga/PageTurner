@@ -107,7 +107,8 @@ public final class KindleClient {
                 entries.add(new ProgressEntry(
                         item.optString("name"),
                         item.optString("file"),
-                        item.optInt("percent", 0)));
+                        item.optInt("percent", 0),
+                        item.optBoolean("finished", false)));
             }
         } catch (JSONException e) {
             throw new IOException("unparsable progress: " + truncate(raw), e);

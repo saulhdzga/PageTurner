@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa3"
+local PLUGIN_VERSION = "2026-11-01-cwa4"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -472,21 +472,29 @@ end
 local function sidecarPercent(path)
     local ext = path:match("%.([%w]+)$")
     if not ext then
-        return nil
+        return nil, false
     end
     local dir = path:gsub("%.[%w]+$", "") .. ".sdr"
     local meta = dir .. "/metadata." .. ext:lower() .. ".lua"
     local file = io.open(meta, "r")
     if not file then
-        return nil
+        return nil, false
     end
     local text = file:read("*a")
     file:close()
     if not text then
-        return nil
+        return nil, false
     end
     local value = text:match('%["percent_finished"%]%s*=%s*([%d%.]+)')
-    return value and tonumber(value) or nil
+    local fraction = value and tonumber(value) or nil
+    -- KOReader flags a finished book either by summary status or by reaching
+    -- the end; treat both as read.
+    local status = text:match('%["status"%]%s*=%s*"([%w_]+)"')
+    local finished = (status == "complete") or (fraction ~= nil and fraction >= 0.99)
+    if fraction == nil and not finished then
+        return nil, false
+    end
+    return fraction or 1, finished
 end
 
 function PageTurn:progressJson(limit)
@@ -496,12 +504,12 @@ function PageTurn:progressJson(limit)
     end
     local parts = {}
     for _, book in ipairs(books) do
-        local fraction = sidecarPercent(book.file)
+        local fraction, finished = sidecarPercent(book.file)
         if fraction then
             parts[#parts + 1] = string.format(
-                '{"name":%s,"file":%s,"percent":%d}',
+                '{"name":%s,"file":%s,"percent":%d,"finished":%s}',
                 jsonStr(book.name), jsonStr(book.file),
-                math.floor(fraction * 100 + 0.5))
+                math.floor(fraction * 100 + 0.5), tostring(finished))
         end
     end
     return "[" .. table.concat(parts, ",") .. "]"

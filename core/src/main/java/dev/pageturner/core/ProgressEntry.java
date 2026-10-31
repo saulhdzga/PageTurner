@@ -11,11 +11,14 @@ public final class ProgressEntry {
     public final String name;
     public final String path;
     public final int percent;
+    /** KOReader recorded the book as finished. */
+    public final boolean finished;
 
-    public ProgressEntry(String name, String path, int percent) {
+    public ProgressEntry(String name, String path, int percent, boolean finished) {
         this.name = name == null ? "" : name;
         this.path = path == null ? "" : path;
         this.percent = percent;
+        this.finished = finished;
     }
 
     public String baseName() {

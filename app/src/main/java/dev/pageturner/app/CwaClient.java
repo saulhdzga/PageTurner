@@ -89,11 +89,23 @@ public final class CwaClient {
                 user, password);
     }
 
-    /** The shelves navigation feed at {@code /opds/shelfindex}. */
+    /**
+     * Shelves, including magic shelves.
+     *
+     * <p>Magic shelves are where CWA keeps its own read/unread views, so this is
+     * also how the catalogue's read state becomes visible to the app.
+     */
     public static List<CwaBook> fetchShelves(String baseUrl, String user, String password)
             throws IOException {
-        String url = normalizeCatalogUrl(baseUrl) + "/shelfindex";
-        return fetchFeed(url, user, password).subsections;
+        String base = normalizeCatalogUrl(baseUrl);
+        List<CwaBook> shelves = new ArrayList<>(
+                fetchFeed(base + "/shelfindex", user, password).subsections);
+        try {
+            shelves.addAll(fetchFeed(base + "/magicshelfindex", user, password).subsections);
+        } catch (IOException ignored) {
+            // No magic shelves is not an error.
+        }
+        return shelves;
     }
 
     /** Books on an arbitrary feed, descending navigation and following pages. */

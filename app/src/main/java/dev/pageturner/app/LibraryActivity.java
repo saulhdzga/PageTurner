@@ -1025,6 +1025,10 @@ public class LibraryActivity extends Activity {
                     // along with the subtitle instead of taking its own line.
                     subtitle.setTextColor(BADGE);
                 }
+                if (row.finished) {
+                    subtitle.setText(subtitle.getText() + " · read");
+                    subtitle.setTextColor(0xFF7FBF7F);
+                }
                 box.addView(subtitle);
             }
             return box;
@@ -1094,6 +1098,24 @@ public class LibraryActivity extends Activity {
 
             // Overlay instead of an extra text line: a badge row changed the
             // tile height and made the grid ragged.
+            if (row.finished) {
+                TextView read = new TextView(LibraryActivity.this);
+                read.setText("READ");
+                read.setTextColor(0xFF101010);
+                read.setBackgroundColor(0xFF7FBF7F);
+                read.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+                read.setTypeface(Typeface.DEFAULT_BOLD);
+                read.setGravity(Gravity.CENTER);
+                read.setPadding(dp(4), dp(2), dp(4), dp(2));
+                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP | Gravity.START);
+                params.topMargin = dp(4);
+                params.leftMargin = dp(4);
+                frame.addView(read, params);
+            }
+
             if (row.showBadge) {
                 TextView banner = new TextView(LibraryActivity.this);
                 banner.setText("IN CWA");
@@ -1177,9 +1199,12 @@ public class LibraryActivity extends Activity {
         final String coverUrl;
         /** Only true when we actually know the book is absent from the device. */
         final boolean showBadge;
+        /** KOReader marks this book finished. */
+        final boolean finished;
 
         private Row(boolean isHeader, String title, String subtitle, String path,
-                    boolean onDevice, String coverUrl, boolean showBadge) {
+                    boolean onDevice, String coverUrl, boolean showBadge,
+                    boolean finished) {
             this.isHeader = isHeader;
             this.title = title;
             this.subtitle = subtitle;
@@ -1187,15 +1212,21 @@ public class LibraryActivity extends Activity {
             this.onDevice = onDevice;
             this.coverUrl = coverUrl == null ? "" : coverUrl;
             this.showBadge = showBadge;
+            this.finished = finished;
         }
 
         static Row header(String text) {
-            return new Row(true, text, "", "", false, "", false);
+            return new Row(true, text, "", "", false, "", false, false);
         }
 
         static Row book(String title, String subtitle, String path, boolean onDevice,
                         String coverUrl, boolean showBadge) {
-            return new Row(false, title, subtitle, path, onDevice, coverUrl, showBadge);
+            return new Row(false, title, subtitle, path, onDevice, coverUrl, showBadge, false);
+        }
+
+        static Row read(String title, String subtitle, String path, boolean onDevice,
+                        String coverUrl) {
+            return new Row(false, title, subtitle, path, onDevice, coverUrl, false, true);
         }
     }
 
