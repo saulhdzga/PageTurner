@@ -204,6 +204,17 @@ public class MainActivity extends Activity {
         modeParams.leftMargin = dp(8);
         controls.addView(modeButton, modeParams);
 
+        Button libraryButton = new Button(this);
+        libraryButton.setText("Library");
+        libraryButton.setAllCaps(false);
+        libraryButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        libraryButton.setOnClickListener(v ->
+                startActivity(new android.content.Intent(this, LibraryActivity.class)));
+        LinearLayout.LayoutParams libParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        libParams.leftMargin = dp(8);
+        controls.addView(libraryButton, libParams);
+
         root.addView(controls);
 
         mediaLabel = new TextView(this);

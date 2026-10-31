@@ -23,5 +23,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".LibraryActivity"
+            android:exported="false"
+            android:label="Library"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
     </application>
 </manifest>
