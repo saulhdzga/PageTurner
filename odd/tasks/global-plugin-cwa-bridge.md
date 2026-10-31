@@ -219,3 +219,20 @@ be exception-proof and free of mutable external state.
 Note: the app's upload path and the cron sweeper overlap on purpose. The app
 cleans on the way in for immediate correctness; the sweeper is the safety net
 for anything that arrives by another route.
+
+## App fixes after first on-device run (2026-11-01)
+
+- Fixed a launch crash in LibraryActivity: the Paths button was removed from
+  the crowded control row but `updatePathsButton()` still called setText on the
+  null field. The toggle moved into the header's overflow menu.
+- Control row reduced to three buttons; four wrapped their labels onto two
+  lines.
+- "In progress" is list-only: GridView cannot render section headers, so the
+  section silently merged into "On the Kindle" there. Finished books are also
+  excluded now — 100% is done, not in progress.
+- Progress bars never drew: `Row.percent` was final and assigned before the
+  override. Made assignable.
+- Author/series browsing needed real drill-down: `/opds/author` is a letter
+  index, so the client now walks navigation feeds until it finds books instead
+  of descending blindly. Verified: Browse > Authors > A > Kevin J. Anderson
+  > 5 books.

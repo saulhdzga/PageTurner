@@ -159,11 +159,11 @@ public class LibraryActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView settings = new TextView(this);
-        settings.setText("CWA settings");
+        settings.setText("\u22ee");
         settings.setTextColor(HEADER);
-        settings.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        settings.setPadding(dp(8), dp(8), 0, dp(8));
-        settings.setOnClickListener(v -> showCwaSettings());
+        settings.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        settings.setPadding(dp(10), dp(4), 0, dp(6));
+        settings.setOnClickListener(v -> showOverflowMenu());
 
         shelvesButton = new TextView(this);
         shelvesButton.setText("Browse");
@@ -187,20 +187,6 @@ public class LibraryActivity extends Activity {
         refresh.setOnClickListener(v -> reload());
         controls.addView(refresh, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        pathsButton = new Button(this);
-        pathsButton.setAllCaps(false);
-        pathsButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        pathsButton.setOnClickListener(v -> {
-            showPaths = !showPaths;
-            prefs.edit().putBoolean(KEY_SHOW_PATHS, showPaths).apply();
-            updatePathsButton();
-            renderRows();
-        });
-        LinearLayout.LayoutParams pathsParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pathsParams.leftMargin = dp(8);
-        controls.addView(pathsButton, pathsParams);
 
         viewButton = new Button(this);
         viewButton.setAllCaps(false);
@@ -384,6 +370,22 @@ public class LibraryActivity extends Activity {
         }
     }
 
+    /** Overflow: display toggles and configuration, out of the button row. */
+    private void showOverflowMenu() {
+        String pathsLabel = showPaths ? "Hide file paths" : "Show file paths";
+        new AlertDialog.Builder(this)
+                .setItems(new String[]{pathsLabel, "CWA settings"}, (dialog, which) -> {
+                    if (which == 0) {
+                        showPaths = !showPaths;
+                        prefs.edit().putBoolean(KEY_SHOW_PATHS, showPaths).apply();
+                        renderRows();
+                    } else {
+                        showCwaSettings();
+                    }
+                })
+                .show();
+    }
+
     /** Browse entry point: authors, series, or CWA's own shelves. */
     private void showBrowse() {
         if (shelfBooks != null) {
@@ -503,29 +505,57 @@ public class LibraryActivity extends Activity {
     }
 
     private void openShelf(CwaClient.CwaBook shelf) {
+        openNode(shelf.href, shelf.title);
+    }
+
+    /**
+     * Fetches a feed and, while it only offers more navigation, keeps asking.
+     * CWA nests author and series indexes by letter before listing names.
+     */
+    private void openNode(String url, String label) {
         final String user = prefs.getString(KEY_CWA_USER, "");
         final String pass = prefs.getString(KEY_CWA_PASS, "");
-        statusLabel.setText("loading " + shelf.title + "…");
+        statusLabel.setText("loading " + label + "…");
         net.execute(() -> {
-            List<CwaClient.CwaBook> books = null;
+            CwaClient.Node node = null;
             String error = null;
             try {
-                books = CwaClient.fetchBooks(shelf.href, user, pass);
+                node = CwaClient.fetchNode(url, user, pass);
             } catch (Exception e) {
                 error = e.getMessage();
             }
-            final List<CwaClient.CwaBook> finalBooks = books;
+            final CwaClient.Node finalNode = node;
             final String finalError = error;
             ui.post(() -> {
-                if (finalBooks == null) {
-                    statusLabel.setText("shelf unavailable: " + finalError);
+                if (finalNode == null) {
+                    statusLabel.setText("unavailable: " + finalError);
                     return;
                 }
-                shelfBooks = finalBooks;
-                shelfName = shelf.title;
-                updateShelvesButton();
-                statusLabel.setText("Shelf: " + shelf.title + " · " + finalBooks.size() + " books");
-                renderRows();
+                if (!finalNode.books.isEmpty()) {
+                    shelfBooks = finalNode.books;
+                    shelfName = label;
+                    updateShelvesButton();
+                    statusLabel.setText(label + " · " + finalNode.books.size() + " books");
+                    renderRows();
+                    return;
+                }
+                if (finalNode.subsections.isEmpty()) {
+                    statusLabel.setText(label + " is empty");
+                    return;
+                }
+                String[] names = new String[finalNode.subsections.size()];
+                for (int i = 0; i < names.length; i++) {
+                    names[i] = finalNode.subsections.get(i).title;
+                }
+                statusLabel.setText("");
+                new AlertDialog.Builder(this)
+                        .setTitle(label)
+                        .setItems(names, (d, which) -> {
+                            CwaClient.CwaBook child = finalNode.subsections.get(which);
+                            openNode(child.href, child.title);
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
             });
         });
     }
@@ -620,7 +650,7 @@ public class LibraryActivity extends Activity {
     }
 
     private void updatePathsButton() {
-        pathsButton.setText(showPaths ? "Paths: On" : "Paths: Off");
+        // No dedicated button any more: the toggle lives in the overflow menu.
     }
 
     private void showCwaSettings() {
@@ -826,11 +856,13 @@ public class LibraryActivity extends Activity {
             return;
         }
 
-        if (progressEntries != null && !progressEntries.isEmpty()) {
+        // Grid mode has no room for section headers, so the progress shelf is
+        // list-only; in the grid each row still shows its own bar and marker.
+        if (!gridMode && progressEntries != null && !progressEntries.isEmpty()) {
             List<dev.pageturner.core.ProgressEntry> reading = new ArrayList<>();
             for (dev.pageturner.core.ProgressEntry entry : progressEntries) {
-                // 0% means opened and never advanced, which is not "in progress".
-                if (entry.percent > 0 || entry.finished) {
+                // 0% means opened and never advanced; finished means done.
+                if (entry.percent > 0 && !entry.finished) {
                     if (!isNoise(new BookEntry(entry.name, entry.path))) {
                         reading.add(entry);
                     }
@@ -1411,8 +1443,7 @@ public class LibraryActivity extends Activity {
         /** KOReader marks this book finished. */
         final boolean finished;
         /** Reading percentage for the progress bar, or -1 when not applicable. */
-        final int percent;
-        int percentOverride = -1;
+        int percent;
 
         private Row(boolean isHeader, String title, String subtitle, String path,
                     boolean onDevice, String coverUrl, boolean showBadge,
@@ -1425,7 +1456,7 @@ public class LibraryActivity extends Activity {
             this.coverUrl = coverUrl == null ? "" : coverUrl;
             this.showBadge = showBadge;
             this.finished = finished;
-            this.percent = percentOverride >= 0 ? percentOverride : -1;
+            this.percent = -1;
         }
 
         static Row header(String text) {
@@ -1449,10 +1480,8 @@ public class LibraryActivity extends Activity {
         }
 
         private Row withPercent(int value) {
-            Row copy = new Row(isHeader, title, subtitle, path, onDevice, coverUrl,
-                    showBadge, finished);
-            copy.percentOverride = value;
-            return copy;
+            this.percent = value;
+            return this;
         }
     }
 

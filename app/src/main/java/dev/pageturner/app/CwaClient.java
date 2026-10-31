@@ -78,6 +78,27 @@ public final class CwaClient {
         }
     }
 
+    /** One feed, undecided: either books or further navigation. */
+    public static final class Node {
+        public final List<CwaBook> books;
+        public final List<CwaBook> subsections;
+
+        Node(List<CwaBook> books, List<CwaBook> subsections) {
+            this.books = books;
+            this.subsections = subsections;
+        }
+    }
+
+    /**
+     * Fetches one feed without deciding what it is. Author and series indexes
+     * are navigation feeds whose entries are letter buckets, so a caller that
+     * wants names has to drill, not descend blindly.
+     */
+    public static Node fetchNode(String url, String user, String password) throws IOException {
+        Feed feed = fetchFeed(url, user, password);
+        return new Node(feed.books, feed.subsections);
+    }
+
     /** A parsed feed: its books, its navigation links, and its next page. */
     static final class Feed {
         final List<CwaBook> books = new ArrayList<>();
