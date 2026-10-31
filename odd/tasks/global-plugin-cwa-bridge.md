@@ -396,3 +396,27 @@ What the server actually does, measured from the lab:
 Still unverified: the `rm` **success** path. Its error path is verified (missing
 file -> truthful error). A safe test needs a throwaway book staged over MTP,
 since the server dictates the filename and a fetch cannot create one.
+
+### rm success path verified (2026-11-02, plugin cwa10)
+
+Staged over MTP, then exercised over UDP with KOReader running:
+
+```
+1. ls       -> ['__rmtest.epub']
+2. progress -> [('__rmtest.epub', 42)]     sidecar readable
+3. rm       -> ok: removed with sidecar
+4. ls       -> []
+5. progress -> []                          sidecar gone as well
+```
+
+Step 5 is the one that matters: it proves the `.sdr` was wiped, not just the
+book. `removeSidecar` reports "with sidecar" only when `lfs.rmdir` succeeded,
+which requires the directory to have been emptied and removed.
+
+This closes the mechanics of D2: deletion frees space and forgets the device's
+reading position. CWA's progress row is deliberately left alone, so a
+re-download still resumes (accepted behaviour, D2).
+
+With this, every plugin command has been exercised on the device at least
+once: ping, next, prev, ok, status, list, ls, progress, fetch, rm, open, diag,
+help.
