@@ -641,12 +641,16 @@ public class LibraryActivity extends Activity {
     }
 
     /**
-     * Best catalogue entry for a device file: the <em>longest</em> title that
-     * matches, not the first.
+     * Best catalogue entry for a device file: the most specific match.
      *
-     * <p>First-match is wrong here. "Dune" is contained in the file names of the
-     * whole series, so returning the first match labelled seven different books
-     * as "Dune" with the same cover and author.
+     * <p>First-match was wrong: "Dune" is contained in every Dune-series file
+     * name, so seven books rendered as "Dune". Exact containment runs first and
+     * the longest title wins.
+     *
+     * <p>A one-character tolerance then applies per name segment, because the
+     * device file and the catalogue can legitimately spell a title differently
+     * ("Excession" vs "Excesión" — a doubled s). It is deliberately narrow:
+     * segments under six characters are never fuzzy-matched.
      */
     static CwaClient.CwaBook bestMatch(BookEntry entry, List<CwaClient.CwaBook> catalog) {
         if (catalog == null || catalog.isEmpty()) {
@@ -668,7 +672,65 @@ public class LibraryActivity extends Activity {
                 best = book;
             }
         }
+        if (best != null) {
+            return best;
+        }
+        // Fallback only, and deliberately conservative: whole name segments,
+        // at least eight characters, one edit. Without these limits a one-edit
+        // rule can merge genuinely distinct titles ("Rama I" / "Rama II").
+        for (CwaClient.CwaBook book : catalog) {
+            String title = normalize(book.title);
+            if (title.isEmpty() || title.length() < 8) {
+                continue;
+            }
+            for (String segment : segments(entry.baseName())) {
+                String part = normalize(segment);
+                if (part.length() >= 8 && withinOneEdit(part, title)) {
+                    if (title.length() > bestLength) {
+                        bestLength = title.length();
+                        best = book;
+                    }
+                }
+            }
+        }
         return best;
+    }
+
+    /** "Author - Title" gives us the pieces worth comparing on their own. */
+    private static String[] segments(String baseName) {
+        return (baseName == null ? "" : baseName).split("\\s+-\\s+");
+    }
+
+    /** Levenshtein distance of at most one, without building a matrix. */
+    static boolean withinOneEdit(String a, String b) {
+        int la = a.length();
+        int lb = b.length();
+        if (Math.abs(la - lb) > 1) {
+            return false;
+        }
+        int i = 0;
+        int j = 0;
+        boolean skipped = false;
+        while (i < la && j < lb) {
+            if (a.charAt(i) == b.charAt(j)) {
+                i++;
+                j++;
+                continue;
+            }
+            if (skipped) {
+                return false;
+            }
+            skipped = true;
+            if (la > lb) {
+                i++;
+            } else if (lb > la) {
+                j++;
+            } else {
+                i++;
+                j++;
+            }
+        }
+        return true;
     }
 
     /**

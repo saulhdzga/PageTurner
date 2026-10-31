@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa2"
+local PLUGIN_VERSION = "2026-11-01-cwa3"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -581,6 +581,34 @@ local function base64(data)
     end) .. ({ "", "==", "=" })[#data % 3 + 1])
 end
 
+-- LuaSocket's socket.http cannot speak HTTPS; that needs ssl.https. Picking the
+-- wrong one fails at request time, not at load time.
+local function httpClientFor(url)
+    if url:match("^https://") then
+        local ok, module = pcall(require, "ssl.https")
+        if ok then
+            return module
+        end
+        return nil, "ssl.https unavailable"
+    end
+    local ok, module = pcall(require, "socket.http")
+    if ok then
+        return module
+    end
+    return nil, "socket.http unavailable"
+end
+
+-- A failed request can hand back an entire body as its error value. Replying
+-- with that overflows the datagram, the send raises, and the client sees
+-- silence instead of the error it was owed.
+local function clip(value, limit)
+    local text = tostring(value or "")
+    if #text > (limit or 100) then
+        return text:sub(1, limit or 100) .. "..."
+    end
+    return text
+end
+
 -- The Kindle pulls from CWA itself: one hop, no multi-megabyte relay through
 -- the phone. Credentials come from cwasync's stored settings, which live in
 -- G_reader_settings, so no password is ever sent over the wire.
@@ -599,10 +627,13 @@ function PageTurn:fetchBook(argument)
     if not (sync.username and sync.password) then
         return false, "cwasync credentials not configured"
     end
-    local ok_http, http = pcall(require, "socket.http")
+    local client, clientErr = httpClientFor(url)
+    if not client then
+        return false, clientErr
+    end
     local ok_ltn12, ltn12 = pcall(require, "ltn12")
-    if not (ok_http and ok_ltn12) then
-        return false, "http client unavailable"
+    if not ok_ltn12 then
+        return false, "ltn12 unavailable"
     end
 
     local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
@@ -612,22 +643,24 @@ function PageTurn:fetchBook(argument)
         return false, "cannot write " .. part
     end
     local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
-    local ok, code = pcall(function()
-        return http.request{
-            url = url,
-            sink = ltn12.sink.file(handle),
-            headers = { ["Authorization"] = auth },
-            redirect = true,
-        }
-    end)
+
+    -- pcall returns every value the call produced, so capture body and status
+    -- separately: reading only the first gave the body where the code belongs.
+    local ok, body, code = pcall(client.request, {
+        url = url,
+        sink = ltn12.sink.file(handle),
+        headers = { ["Authorization"] = auth },
+        redirect = true,
+        timeout = 60,
+    })
     handle:close()
     if not ok then
         os.remove(part)
-        return false, "request failed: " .. tostring(code)
+        return false, "request failed: " .. clip(body, 90)
     end
-    if code ~= 200 then
+    if tonumber(code) ~= 200 then
         os.remove(part)
-        return false, "HTTP " .. tostring(code)
+        return false, "HTTP " .. clip(code, 40)
     end
     os.remove(dest)
     local moved = os.rename(part, dest)
