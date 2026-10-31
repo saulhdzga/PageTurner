@@ -82,6 +82,7 @@ public class LibraryActivity extends Activity {
     private List<BookEntry> installed;
     private List<CwaClient.CwaBook> catalog;
     private List<CwaClient.CwaBook> catalogMissing;
+    private List<dev.pageturner.core.ProgressEntry> progressEntries;
 
     private TextView statusLabel;
     private LibraryAdapter adapter;
@@ -220,6 +221,10 @@ public class LibraryActivity extends Activity {
         listView.setAdapter(adapter);
         listView.setOnItemClickListener((parent, view, position, id) ->
                 handleRow(adapter.getItem(position)));
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            showActions(adapter.getItem(position));
+            return true;
+        });
 
         gridView = new GridView(this);
         gridView.setNumColumns(3);
@@ -230,6 +235,10 @@ public class LibraryActivity extends Activity {
         gridView.setAdapter(gridAdapter);
         gridView.setOnItemClickListener((parent, view, position, id) ->
                 handleRow(gridAdapter.getItem(position)));
+        gridView.setOnItemLongClickListener((parent, view, position, id) -> {
+            showActions(gridAdapter.getItem(position));
+            return true;
+        });
 
         root.addView(listView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -238,6 +247,100 @@ public class LibraryActivity extends Activity {
 
         updateViewMode();
         return root;
+    }
+
+    /** Long-press menu: what can be done to this row. */
+    private void showActions(Row row) {
+        if (row == null || row.isHeader) {
+            return;
+        }
+        if (!row.onDevice) {
+            // Only one thing a catalogue-only book can do, so ask directly
+            // instead of showing a one-item menu.
+            confirmDownload(row);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(row.title)
+                .setItems(new String[]{"Open", "Delete from Kindle"}, (dialog, which) -> {
+                    if (which == 0) {
+                        openOnKindle(row);
+                    } else {
+                        confirmDelete(row);
+                    }
+                })
+                .show();
+    }
+
+    private void confirmDownload(Row row) {
+        final String filename = safeFileName(row.title) + ".epub";
+        new AlertDialog.Builder(this)
+                .setTitle("Download to Kindle")
+                .setMessage(row.title + "\n\nSaved as \"" + filename + "\".\n\n"
+                        + "The Kindle pulls it from CWA directly, over its own connection.")
+                .setPositiveButton("Download", (d, w) -> doFetch(row.path, filename, row.title))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doFetch(String url, String filename, String title) {
+        statusLabel.setText("downloading " + filename + "…");
+        net.execute(() -> {
+            String message;
+            try {
+                KindleClient.fetch(kindleHost, url, filename);
+                message = "downloaded " + filename;
+            } catch (Exception e) {
+                message = "download failed: " + e.getMessage();
+            }
+            final String finalMessage = message;
+            ui.post(() -> {
+                statusLabel.setText(finalMessage);
+                Toast.makeText(this, finalMessage, Toast.LENGTH_LONG).show();
+                reload();
+            });
+        });
+    }
+
+    private void confirmDelete(Row row) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete from Kindle")
+                .setMessage(row.title + "\n\nRemoves the file and its reading position from the "
+                        + "device. The copy in CWA is untouched and it can be downloaded again.")
+                .setPositiveButton("Delete", (d, w) -> doDelete(row.path, row.title))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doDelete(String path, String title) {
+        statusLabel.setText("deleting " + title + "…");
+        net.execute(() -> {
+            String message;
+            try {
+                KindleClient.remove(kindleHost, path);
+                message = "deleted " + title;
+            } catch (Exception e) {
+                message = "delete failed: " + e.getMessage();
+            }
+            final String finalMessage = message;
+            ui.post(() -> {
+                statusLabel.setText(finalMessage);
+                Toast.makeText(this, finalMessage, Toast.LENGTH_LONG).show();
+                reload();
+            });
+        });
+    }
+
+    /** Filename-safe title: the plugin rejects path separators. */
+    static String safeFileName(String title) {
+        String cleaned = (title == null ? "" : title)
+                .replaceAll("[\\\\/:*?\"<>|]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (cleaned.length() > 90) {
+            cleaned = cleaned.substring(0, 90).trim();
+        }
+        return cleaned.isEmpty() ? "book" : cleaned;
     }
 
     private void handleRow(Row row) {
@@ -469,6 +572,14 @@ public class LibraryActivity extends Activity {
                     kindleError = e.getMessage();
                 }
             }
+            List<dev.pageturner.core.ProgressEntry> progress = null;
+            if (host != null) {
+                try {
+                    progress = KindleClient.progress(host);
+                } catch (Exception ignored) {
+                    // Progress is a nicety; never let it hide the library.
+                }
+            }
             if (!cwaUrl.isEmpty()) {
                 try {
                     catalogue = CwaClient.fetchCatalog(cwaUrl, cwaUser, cwaPass);
@@ -518,11 +629,13 @@ public class LibraryActivity extends Activity {
             final List<BookEntry> finalBooks = books;
             final List<CwaClient.CwaBook> finalCatalogue = catalogue;
             final List<CwaClient.CwaBook> finalMissing = missing;
+            final List<dev.pageturner.core.ProgressEntry> finalProgress = progress;
             final String finalNote = note.toString();
             ui.post(() -> {
                 installed = finalBooks;
                 catalog = finalCatalogue;
                 catalogMissing = finalMissing;
+                progressEntries = finalProgress;
                 statusLabel.setText(finalNote);
                 renderRows();
             });
@@ -560,6 +673,31 @@ public class LibraryActivity extends Activity {
                 gridAdapter.setRows(rows);
             }
             return;
+        }
+
+        if (progressEntries != null && !progressEntries.isEmpty()) {
+            List<dev.pageturner.core.ProgressEntry> reading = new ArrayList<>();
+            for (dev.pageturner.core.ProgressEntry entry : progressEntries) {
+                if (!isNoise(new BookEntry(entry.name, entry.path))) {
+                    reading.add(entry);
+                }
+            }
+            if (!reading.isEmpty()) {
+                reading.sort((a, b) -> Integer.compare(b.percent, a.percent));
+                rows.add(Row.header("In progress (" + reading.size() + ")"));
+                for (dev.pageturner.core.ProgressEntry entry : reading) {
+                    BookEntry deviceEntry = new BookEntry(entry.name, entry.path);
+                    CwaClient.CwaBook match = bestMatch(deviceEntry, catalog);
+                    String title = match != null && !match.title.isEmpty()
+                            ? match.title : deviceEntry.baseName();
+                    String subtitle = showPaths
+                            ? entry.path
+                            : entry.percent + "%"
+                                + (match == null || match.author.isEmpty() ? "" : " · " + match.author);
+                    rows.add(Row.book(title, subtitle, entry.path, true,
+                            match == null ? "" : match.coverHref, false));
+                }
+            }
         }
 
         if (installed != null) {

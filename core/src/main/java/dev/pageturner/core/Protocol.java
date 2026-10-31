@@ -27,6 +27,9 @@ public final class Protocol {
     public static final String CMD_LS = "ls";
     public static final String CMD_OPEN = "open";
     public static final String CMD_DIAG = "diag";
+    public static final String CMD_PROGRESS = "progress";
+    public static final String CMD_FETCH = "fetch";
+    public static final String CMD_RM = "rm";
 
     public static final String REPLY_PONG = "pong";
     public static final String REPLY_OK = "ok";

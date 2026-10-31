@@ -22,6 +22,8 @@ public final class KindleClient {
     private static final int TIMEOUT_MS = 6000;
     /** Switching documents makes KOReader parse and lay out the book. */
     private static final int OPEN_TIMEOUT_MS = 15000;
+    /** The device is downloading the file itself over its own connection. */
+    private static final int FETCH_TIMEOUT_MS = 90000;
 
     private KindleClient() {
     }
@@ -55,6 +57,62 @@ public final class KindleClient {
             throw new IOException(reply);
         }
         return reply;
+    }
+
+    /**
+     * Asks the Kindle to pull a book from CWA.
+     *
+     * <p>The device does the download, using the credentials it already stores
+     * for cwasync, so the file never passes through the phone.
+     *
+     * @return the plugin's reply, e.g. {@code ok: saved x.epub}
+     */
+    public static String fetch(String host, String url, String filename) throws IOException {
+        if (url == null || !url.startsWith("http")) {
+            throw new IOException("bad url");
+        }
+        if (filename == null || filename.trim().isEmpty()) {
+            throw new IOException("bad filename");
+        }
+        String reply = Protocol.request(host,
+                Protocol.CMD_FETCH + " " + url + "|" + filename.trim(),
+                FETCH_TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
+        if (reply.startsWith("error")) {
+            throw new IOException(reply);
+        }
+        return reply;
+    }
+
+    /** Deletes a book from the device. The CWA copy is untouched. */
+    public static String remove(String host, String path) throws IOException {
+        if (path == null || path.trim().isEmpty()) {
+            throw new IOException("empty path");
+        }
+        String reply = Protocol.request(host, Protocol.CMD_RM + " " + path.trim(),
+                TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
+        if (reply.startsWith("error")) {
+            throw new IOException(reply);
+        }
+        return reply;
+    }
+
+    /** Reading progress, read from the device's sidecar files. */
+    public static List<ProgressEntry> progress(String host) throws IOException {
+        String raw = request(host, Protocol.CMD_PROGRESS);
+        List<ProgressEntry> entries = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject item = array.getJSONObject(i);
+                entries.add(new ProgressEntry(
+                        item.optString("name"),
+                        item.optString("file"),
+                        item.optInt("percent", 0)));
+            }
+        } catch (JSONException e) {
+            throw new IOException("unparsable progress: " + truncate(raw), e);
+        }
+        return entries;
     }
 
     private static String request(String host, String command) throws IOException {
