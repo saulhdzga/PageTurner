@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa12"
+local PLUGIN_VERSION = "2026-11-01-cwa14"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -257,6 +257,73 @@ local function notifyUserActivity()
         return false
     end
     return true
+end
+
+-- Text of the page currently on screen, plus the xpointers of its visible span.
+--
+-- Document:getPageText(pageno) is the PDF/DjVu path: it opens a page tile and
+-- returns nothing for a crengine EPUB. A rolling document exposes text through
+-- a screen-space selection instead, which is also exactly what we want to
+-- compare against: the words the reader is looking at, not the words the file
+-- contains somewhere.
+function PageTurn:pageTextJson()
+    local reader = getReader()
+    if not (reader and reader.document) then
+        return nil, "no document"
+    end
+    local document = reader.document
+    local state = self:readingState()
+
+    local text = nil
+    local from, to = "", ""
+
+    -- Preferred: the span between this page's start xpointer and the next one.
+    -- That is the document's own idea of where the page begins and ends, so it
+    -- does not depend on screen geometry or on how much of the view a header or
+    -- footer occupies. No third argument: for xpointers the third parameter is
+    -- draw_selection (the opposite polarity of getTextFromPositions).
+    if document.getPageXPointer and document.getTextFromXPointers then
+        local ok, result = pcall(function()
+            local before = document:getPageXPointer(state.page)
+            local after = document:getPageXPointer(state.page + 1)
+            if not (before and after) then
+                return nil
+            end
+            return {
+                text = document:getTextFromXPointers(before, after),
+                from = before,
+                to = after,
+            }
+        end)
+        if ok and result then
+            text, from, to = result.text, result.from, result.to
+        end
+    end
+
+    -- Fallback, and the only way to read the last page (it has no "next page
+    -- start"): select the visible rectangle. getPageText() is NOT usable here,
+    -- it is the PDF/DjVu tile path and returns nothing for a crengine EPUB.
+    if text == nil then
+        local view = reader.view
+        local area = view and (view.dimen or view.dim)
+        if not (area and document.getTextFromPositions) then
+            return nil, "text api missing"
+        end
+        local selected = try(function()
+            -- true = do not draw the selection: this is a read, not a highlight.
+            return document:getTextFromPositions({ x = 0, y = 0 }, { x = area.w, y = area.h }, true)
+        end, nil)
+        if not selected then
+            return nil, "text selection failed"
+        end
+        text = selected.text or ""
+        from = selected.pos0 or ""
+        to = selected.pos1 or ""
+    end
+
+    return string.format(
+        '{"page":%d,"pages":%d,"chars":%d,"pos0":%s,"pos1":%s,"text":%s}',
+        state.page, state.pages, #text, jsonStr(from), jsonStr(to), jsonStr(text))
 end
 
 -- Page turns used to live in a document-only plugin, where self.ui was the
@@ -829,6 +896,13 @@ function PageTurn:handleCommand(raw, host, port)
         self:reply(self:diagJson(), host, port)
     elseif cmd == "status" then
         self:reply(self:statusJson(), host, port)
+    elseif cmd == "text" then
+        local json, err = self:pageTextJson()
+        if json then
+            self:reply(json, host, port)
+        else
+            self:reply("error: " .. tostring(err), host, port)
+        end
     elseif cmd == "list" then
         self:reply(self:listJson(), host, port)
     elseif cmd == "ls" then
@@ -868,7 +942,7 @@ function PageTurn:handleCommand(raw, host, port)
             self:reply("error: " .. detail, host, port)
         end
     elseif cmd == "help" then
-        self:reply("ping next prev ok status list ls [path] progress open <path> fetch <url>|file> rm <path> diag help", host, port)
+        self:reply("ping next prev ok status text list ls [path] progress open <path> fetch <url>|file> rm <path> diag help", host, port)
     else
         self:reply("error: unknown command", host, port)
     end

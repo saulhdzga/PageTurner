@@ -12,6 +12,7 @@ Default port **9099**.
 | `prev` | `ok` / `error: no document` | go back one page |
 | `ok` | `ok` | no-op, connectivity check |
 | `status` | JSON | reading state, battery, frontlight |
+| `text` | JSON | the text of the page on screen, for read-along |
 | `list` | JSON | up to 20 recent books (reading history) |
 | `ls [path]` | JSON | installed documents under `/mnt/us` |
 | `open <path>` | `ok:<api>` / `error: <reason>` | open a book by absolute path |
@@ -34,6 +35,29 @@ collecting `pong` replies.
 
 `in_book` is false and `book` empty when nothing is open. `battery` and `light`
 are `-1` when the device cannot report them.
+
+## `text`
+
+```json
+{"page":138,"pages":773,"chars":1109,
+ "pos0":"/body/DocFragment[18]/body/h2/text().0",
+ "pos1":"/body/DocFragment[18]/body/p[5]/text().0",
+ "text":"Capítulo 11: La voz ..."}
+```
+
+The words the reader is looking at, for audio that follows the page. Two
+details matter and both were measured on the device, not assumed:
+
+- `Document:getPageText(pageno)` is the PDF/DjVu path; it opens a page tile and
+  returns nothing for a crengine EPUB. A rolling document is read through its
+  page xpointers instead: the span from `getPageXPointer(page)` to
+  `getPageXPointer(page + 1)`.
+- The last page has no next-page xpointer, so it falls back to a screen-space
+  selection over the view's `dimen`. Note the opposite polarity of the two APIs:
+  `getTextFromPositions(..., true)` means *do not* draw the selection, while
+  `getTextFromXPointers(..., true)` means *do* draw it.
+
+Control characters are replaced with spaces, so the reply is single-line JSON.
 
 ## Progress authority (decision D1)
 
