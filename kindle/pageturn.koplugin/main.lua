@@ -7,38 +7,124 @@ local socket = require("socket")
 local _ = require("gettext")
 
 --[[
-    Remote page turning over UDP.
+    Remote control over UDP, global scope.
 
-    Commands (plain text datagrams):
-      ping   -> replies "pong" (used to verify the right device is listening)
-      next   -> next page
-      prev   -> previous page
-      ok     -> replies "ok" without turning
+    One listener for the whole session: page turns while a book is open, and
+    library answers when none is. Being global rather than document-scoped
+    means the socket binds once at startup instead of on every document open,
+    which removes the "address already in use" failure the old document-only
+    plugin had to work around.
 
-    Default port 9099.
+    Commands (plain text datagrams, default port 9099):
+
+      ping                -> "pong"
+      next / prev         -> "ok", or "error: no document"
+      ok                  -> "ok" (no-op, kept for compatibility)
+      status              -> JSON: reading state, battery, frontlight
+      list                -> JSON array of recent books (reading history)
+      ls [path]           -> JSON array of installed documents
+      open <path>         -> "ok:<api>" or "error: <reason>"
+      diag                -> JSON describing which UI APIs exist
+      help                -> command summary
+
+    Every handler is pcall-wrapped and the scheduled tick never raises: an
+    error inside a UIManager task takes the whole application down.
 ]]
 
 local DEFAULT_PORT = 9099
 local POLL_INTERVAL = 0.1
+local MAX_HISTORY = 20
+local MAX_DOCUMENTS = 200
+local DOCUMENTS_ROOT = "/mnt/us/documents"
+
+-- Bumped on every change so `diag` can prove which build is actually loaded.
+local PLUGIN_VERSION = "2026-11-01-cwa12"
+
+-- KOReader opens all of these; anything else in the tree is cover art,
+-- sidecars or the plugin itself.
+local EBOOK_EXTENSIONS = {
+    epub = true, kepub = true, mobi = true, azw = true, azw3 = true,
+    pdf = true, fb2 = true, cbz = true, cbr = true, txt = true,
+    html = true, htm = true, djvu = true, rtf = true, docx = true,
+    xps = true, chm = true,
+}
+
+-- A global plugin is instantiated by both the file manager and the reader, but
+-- only one socket can own the port. The binding lives at module level and the
+-- first instance to start keeps it.
+local shared = {
+    udp = nil,
+    running = false,
+    owner = nil,
+}
+
+-- Scheduled on UIManager, so it must never raise. Assigned below.
+local pollTick
+
+local function esc(value)
+    local s = tostring(value or "")
+    s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("[%c]", " ")
+    return s
+end
+
+local function jsonStr(value)
+    return '"' .. esc(value) .. '"'
+end
+
+-- Runs fn, returning default if it raises. Keeps a single bad KOReader API
+-- from killing the listener mid-command.
+local function try(fn, default)
+    local ok, result = pcall(fn)
+    if ok then
+        return result
+    end
+    logger.warn("PageTurn: probe failed:", result)
+    return default
+end
+
+local Device = nil
+local function getDevice()
+    if not Device then
+        local ok, module = pcall(require, "device")
+        if ok then
+            Device = module
+        end
+    end
+    return Device
+end
+
+-- The reader is a separate UI from the file manager; when a book is open its
+-- instance is the one holding the document state.
+local function getReader()
+    local ok, instance = pcall(function()
+        return require("apps/reader/readerui").instance
+    end)
+    if ok then
+        return instance
+    end
+    return nil
+end
 
 local PageTurn = WidgetContainer:extend{
     name = "pageturn",
-    is_doc_only = true,
+    is_doc_only = false,
 }
 
 function PageTurn:init()
     self.port = G_reader_settings:readSetting("pageturn_port") or DEFAULT_PORT
-    self.running = false
-    self.udp = nil
-    self.poll = function() self:onPoll() end
-    self.ui.menu:registerToMainMenu(self)
+    -- The menu may not exist yet depending on which UI is constructing us.
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
     if G_reader_settings:isTrue("pageturn_autostart") then
         self:start()
     end
 end
 
 function PageTurn:start()
-    if self.running then return end
+    if shared.running then
+        return
+    end
     local udp = socket.udp4()
     if not udp then
         UIManager:show(InfoMessage:new{ text = _("PageTurn: could not create UDP socket") })
@@ -47,79 +133,748 @@ function PageTurn:start()
     local ok, err = udp:setsockname("*", self.port)
     if not ok then
         udp:close()
-        UIManager:show(InfoMessage:new{
-            text = string.format(_("PageTurn: cannot bind UDP %d (%s)"), self.port, tostring(err)),
-        })
-        logger.warn("PageTurn: bind failed", err)
+        -- The reader instance may race the file manager for the port; that is
+        -- expected and harmless because the winner keeps serving.
+        logger.info("PageTurn: bind skipped", err)
         return
     end
     udp:settimeout(0)
-    self.udp = udp
-    self.running = true
-    UIManager:scheduleIn(POLL_INTERVAL, self.poll)
-    UIManager:show(InfoMessage:new{
-        text = string.format(_("PageTurn listening on UDP %d"), self.port),
-        timeout = 2,
-    })
+    shared.udp = udp
+    shared.running = true
+    shared.owner = self
+    UIManager:scheduleIn(POLL_INTERVAL, pollTick)
     logger.info("PageTurn: listening on UDP", self.port)
 end
 
 function PageTurn:stop()
-    if not self.running then return end
-    self.running = false
-    UIManager:unschedule(self.poll)
-    if self.udp then
-        self.udp:close()
-        self.udp = nil
+    if shared.owner ~= self then
+        return
     end
+    shared.running = false
+    UIManager:unschedule(pollTick)
+    if shared.udp then
+        shared.udp:close()
+        shared.udp = nil
+    end
+    shared.owner = nil
     logger.info("PageTurn: stopped")
 end
 
-function PageTurn:onPoll()
-    if not self.running or not self.udp then return end
-    -- Drain everything queued, then reschedule.
-    while true do
-        local data, host, port = self.udp:receivefrom()
-        if not data then break end
-        self:handleCommand(data, host, port)
+pollTick = function()
+    local ok, err = pcall(function()
+        local owner = shared.owner
+        if not shared.running or not shared.udp or not owner then
+            return
+        end
+        while true do
+            local data, host, port = shared.udp:receivefrom()
+            if not data then
+                break
+            end
+            local handled, herr = pcall(function()
+                owner:handleCommand(data, host, port)
+            end)
+            if not handled then
+                logger.warn("PageTurn: command failed", herr)
+            end
+        end
+    end)
+    if not ok then
+        logger.warn("PageTurn: poll failed", err)
     end
-    UIManager:scheduleIn(POLL_INTERVAL, self.poll)
+    -- Single scheduling point, re-checked after every tick: the owner can go
+    -- away between ticks and that must stop the loop, not crash it.
+    if shared.running and shared.udp and shared.owner then
+        UIManager:scheduleIn(POLL_INTERVAL, pollTick)
+    end
 end
 
-function PageTurn:reply(msg, host, port)
-    if host and port and self.udp then
-        self.udp:sendto(msg, host, port)
+function PageTurn:reply(message, host, port)
+    if not (host and port and shared.udp) then
+        return
     end
+    local text = tostring(message or "")
+    -- A reply larger than the path allows fails to send, and the client then
+    -- sees silence instead of the error it was owed.
+    if #text > 60000 then
+        text = text:sub(1, 60000) .. "..."
+    end
+    local ok, err = pcall(shared.udp.sendto, shared.udp, text, host, port)
+    if not ok then
+        logger.warn("PageTurn: reply failed", err)
+    end
+end
+
+-- ---------------------------------------------------------------- reading
+
+function PageTurn:readingState()
+    local state = {
+        in_book = false,
+        book = "",
+        page = 0,
+        pages = 0,
+        percent = 0,
+    }
+    local reader = getReader()
+    if not (reader and reader.document) then
+        return state
+    end
+    state.in_book = true
+    state.book = try(function() return reader.document.file end, "") or ""
+    state.page = try(function() return reader:getCurrentPage() end, 0) or 0
+    state.pages = try(function() return reader.document:getPageCount() end, 0) or 0
+    if state.pages > 0 then
+        state.percent = math.floor(state.page * 100 / state.pages)
+    end
+    return state
+end
+
+-- KOReader's idle timers (AutoSuspend above all) advance on evdev input only.
+-- A page turn arrives on a UDP socket, so nothing tells the reader the user is
+-- still there and the device suspends mid-book. Firing InputEvent through the
+-- event hook is exactly how KOReader itself reports non-touch activity:
+-- UIManager:handleInput dispatches it before every real batch of events
+-- ("some plugins (*cough* AutoSuspend *cough*) rely on it"), and its own
+-- httpinspector returns Event:new("InputEvent") for the same reason, spelled
+-- out as "reset any standby/suspend timer".
+--
+-- Subscribers only refresh timestamps (AutoSuspend, AutoDim, AutoTurn), so
+-- this is side-effect free for the UI: it does not move the page or open
+-- anything.
+local function hasInputHook()
+    local hook = UIManager.event_hook
+    return type(hook) == "table" and type(hook.execute) == "function"
+end
+
+local function notifyUserActivity()
+    if not hasInputHook() then
+        return false
+    end
+    local hook = UIManager.event_hook
+    local ok, err = pcall(hook.execute, hook, "InputEvent")
+    if not ok then
+        logger.warn("PageTurn: InputEvent hook failed", err)
+        return false
+    end
+    return true
+end
+
+-- Page turns used to live in a document-only plugin, where self.ui was the
+-- reader. As a global plugin the reader has to be resolved explicitly.
+function PageTurn:turn(delta, host, port)
+    local reader = getReader()
+    if not (reader and reader.document) then
+        self:reply("error: no document", host, port)
+        return
+    end
+    local ok, err = pcall(function()
+        reader:handleEvent(Event:new("GotoViewRel", delta))
+    end)
+    if ok then
+        -- A turn that happened is user activity, same as a tap. Only a
+        -- successful turn counts: a failed one is not evidence of a reader.
+        notifyUserActivity()
+        self:reply("ok", host, port)
+    else
+        self:reply("error: " .. tostring(err), host, port)
+    end
+end
+
+-- ---------------------------------------------------------------- commands
+
+function PageTurn:statusJson()
+    local state = self:readingState()
+    local battery = -1
+    local light = -1
+    local device = getDevice()
+    if device then
+        battery = try(function() return device:getPowerDevice():getCapacity() end, -1) or -1
+        light = try(function()
+            if device:hasFrontlight() then
+                return device:getPowerDevice():getIntensity()
+            end
+            return -1
+        end, -1) or -1
+    end
+    return string.format(
+        '{"in_book":%s,"book":%s,"page":%d,"pages":%d,"percent":%d,"battery":%d,"light":%d}',
+        tostring(state.in_book), jsonStr(state.book), state.page, state.pages,
+        state.percent, battery, light)
+end
+
+function PageTurn:listJson()
+    local parts = {}
+    local ok, history = pcall(require, "readhistory")
+    if ok and history then
+        local entries = history.hist
+        if type(entries) ~= "table" and history.getHist then
+            entries = try(function() return history:getHist() end, nil)
+        end
+        if type(entries) == "table" then
+            for i = 1, math.min(#entries, MAX_HISTORY) do
+                local entry = entries[i]
+                if type(entry) == "table" and entry.file then
+                    local name = entry.file:match("([^/]+)$") or entry.file
+                    parts[#parts + 1] = string.format(
+                        '{"name":%s,"file":%s}', jsonStr(name), jsonStr(entry.file))
+                end
+            end
+        end
+    end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
+
+-- KOReader ships its own lfs binding and uses it for the file browser. Shelling
+-- out to `find` is wrong here: it blocks the UI thread and io.popen does not
+-- reliably work inside a plugin, which is why the first `ls` raised instead of
+-- replying.
+local lfsModule = nil
+local function getLfs()
+    if lfsModule ~= nil then
+        return lfsModule or nil
+    end
+    local ok, module = pcall(require, "libs/libkoreader-lfs")
+    if not ok then
+        ok, module = pcall(require, "lfs")
+    end
+    lfsModule = (ok and module) or false
+    return lfsModule or nil
+end
+
+-- lfs exposes the same call as both attr() and attributes() depending on
+-- version, and the bundled binding may omit one. Calling a nil function here
+-- raised, the pcall in the poll loop swallowed it, and the client saw silence
+-- instead of an error.
+--
+-- Asking for "mode" only is deliberate: on the Kindle's userstore each stat
+-- costs tens of milliseconds, and statting every entry in a library-sized tree
+-- turned `ls` into a 45-second call.
+local function safeMode(lfs, path)
+    local fn = lfs.attr or lfs.attributes
+    if type(fn) ~= "function" then
+        return nil
+    end
+    local ok, mode = pcall(fn, path, "mode")
+    if ok then
+        return mode
+    end
+    return nil
+end
+
+-- Reports which lfs calls the bundled binding actually exposes.
+local function lfsApiName()
+    local lfs = getLfs()
+    if not lfs then
+        return "none"
+    end
+    local parts = {}
+    parts[#parts + 1] = type(lfs.dir) == "function" and "dir" or "no-dir"
+    if type(lfs.attr) == "function" then
+        parts[#parts + 1] = "attr"
+    end
+    if type(lfs.attributes) == "function" then
+        parts[#parts + 1] = "attributes"
+    end
+    return table.concat(parts, "+")
+end
+
+local MAX_DEPTH = 4
+
+function PageTurn:walkDocuments(root, limit)
+    local out = {}
+    local lfs = getLfs()
+    if not lfs then
+        return out, "no filesystem api"
+    end
+    if type(lfs.dir) ~= "function" then
+        return out, "filesystem api has no dir()"
+    end
+    -- Iterative walk with an explicit stack, so deep trees stay off the Lua
+    -- call stack and depth can be bounded.
+    local stack = { { path = root, depth = 0 } }
+    while #stack > 0 and #out < limit do
+        local item = table.remove(stack)
+        local dir, depth = item.path, item.depth
+        local ok, iter, dir_obj = pcall(lfs.dir, dir)
+        if ok and type(iter) == "function" then
+            for entry in iter, dir_obj do
+                if entry ~= "." and entry ~= ".." then
+                    local path = dir .. "/" .. entry
+                    local ext = path:match("%.([%w]+)$")
+                    if ext then
+                        -- A known extension classifies the entry. Anything else
+                        -- (covers, .sdr sidecars) is skipped without a stat,
+                        -- which is what keeps this fast.
+                        if EBOOK_EXTENSIONS[ext:lower()] then
+                            out[#out + 1] = { name = entry, file = path }
+                            if #out >= limit then
+                                break
+                            end
+                        end
+                    elseif depth < MAX_DEPTH then
+                        -- No extension: the only case that can be a directory,
+                        -- so the only case worth a stat.
+                        if safeMode(lfs, path) == "directory" then
+                            stack[#stack + 1] = { path = path, depth = depth + 1 }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- Walks the documents tree rather than reading history: history only knows what
+-- was opened, which is exactly the wrong set for "what is installed".
+-- Always returns a reason on failure so the caller can reply instead of
+-- leaving the client waiting.
+function PageTurn:listDocuments(root, limit)
+    if type(root) ~= "string" or root == "" then
+        root = DOCUMENTS_ROOT
+    end
+    if root:sub(1, 7) ~= "/mnt/us" then
+        return nil, "path outside /mnt/us"
+    end
+    local ok, out, err = pcall(function()
+        return self:walkDocuments(root, limit)
+    end)
+    if not ok then
+        return nil, "walk raised: " .. tostring(out)
+    end
+    return out, err
+end
+
+function PageTurn:diagJson()
+    local ui = self.ui
+    local reader = getReader()
+    local has_history = pcall(require, "readhistory")
+    local device = getDevice()
+    local has_frontlight = false
+    local intensity = "nil"
+    if device then
+        has_frontlight = try(function() return device:hasFrontlight() end, false) and true or false
+        intensity = tostring(try(function()
+            return device:getPowerDevice():getIntensity()
+        end, "nil"))
+    end
+    -- The inputs AutoSuspend actually consults before it suspends. Without
+    -- these, "it did not sleep when it should have" is unanswerable from a
+    -- distance: a charging device, a paused auto-suspend, or no subscriber on
+    -- the hook all produce the same symptom.
+    local can_suspend = false
+    local charging = false
+    if device then
+        can_suspend = try(function() return device:canSuspend() end, false) and true or false
+        charging = try(function()
+            local power = device:getPowerDevice()
+            return power:isCharging() and not power:isCharged()
+        end, false) and true or false
+    end
+    local share = try(function() return require("pluginshare") end, nil)
+    local pause_auto_suspend = (share and share.pause_auto_suspend == true)
+    local keepalive = (share and share.keepalive == true)
+    local subscribers = 0
+    if hasInputHook() and type(UIManager.event_hook.InputEvent) == "table" then
+        subscribers = #UIManager.event_hook.InputEvent
+    end
+    local suspend_timeout = tonumber(try(function()
+        return G_reader_settings:readSetting("auto_suspend_timeout_seconds")
+    end, -1)) or -1
+    return string.format(
+        '{"version":%s,"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
+        '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
+        '"input_hook":%s,"input_hook_subs":%d,"can_suspend":%s,"charging":%s,' ..
+        '"suspend_timeout":%d,"pause_auto_suspend":%s,"keepalive":%s,' ..
+        '"has_frontlight":%s,"intensity":%s,"lfs":%s}',
+        jsonStr(PLUGIN_VERSION),
+        jsonStr(ui and "yes" or "no"),
+        jsonStr(ui and ui.name or ""),
+        tostring(ui and ui.openFile ~= nil),
+        tostring(ui and ui.switchDocument ~= nil),
+        tostring(reader ~= nil),
+        tostring(reader ~= nil and reader.switchDocument ~= nil),
+        tostring(has_history),
+        tostring(hasInputHook()),
+        subscribers,
+        tostring(can_suspend),
+        tostring(charging),
+        suspend_timeout,
+        tostring(pause_auto_suspend),
+        tostring(keepalive),
+        tostring(has_frontlight),
+        intensity == "nil" and "null" or jsonStr(intensity),
+        jsonStr(lfsApiName()))
+end
+
+-- Tries the reader first, then the file manager. Returns ok plus the name of
+-- the API that worked, so failures can be diagnosed from the reply alone.
+function PageTurn:openBook(path)
+    if type(path) ~= "string" or path == "" then
+        return false, "empty path"
+    end
+    local reader = getReader()
+    if reader and reader.document and reader.switchDocument then
+        local ok, err = pcall(function() reader:switchDocument(path) end)
+        if ok then
+            return true, "switchDocument"
+        end
+        return false, tostring(err)
+    end
+    local ui = self.ui
+    if ui and ui.openFile then
+        local ok, err = pcall(function() ui:openFile(path) end)
+        if ok then
+            return true, "openFile"
+        end
+        return false, tostring(err)
+    end
+    if ui and ui.switchDocument then
+        local ok, err = pcall(function() ui:switchDocument(path) end)
+        if ok then
+            return true, "switchDocument(ui)"
+        end
+        return false, tostring(err)
+    end
+    return false, "no open api"
+end
+
+-- ------------------------------------------------------- progress / files
+
+-- Reading progress lives in KOReader's sidecar, not in CWA: OPDS publishes no
+-- per-book progress at all. For "X.epub" the sidecar is "X.sdr/metadata.epub.lua"
+-- and holds ["percent_finished"].
+local function sidecarPercent(path)
+    local ext = path:match("%.([%w]+)$")
+    if not ext then
+        return nil, false
+    end
+    local dir = path:gsub("%.[%w]+$", "") .. ".sdr"
+    local meta = dir .. "/metadata." .. ext:lower() .. ".lua"
+    local file = io.open(meta, "r")
+    if not file then
+        return nil, false
+    end
+    local text = file:read("*a")
+    file:close()
+    if not text then
+        return nil, false
+    end
+    local value = text:match('%["percent_finished"%]%s*=%s*([%d%.]+)')
+    local fraction = value and tonumber(value) or nil
+    -- KOReader flags a finished book either by summary status or by reaching
+    -- the end; treat both as read.
+    local status = text:match('%["status"%]%s*=%s*"([%w_]+)"')
+    local finished = (status == "complete") or (fraction ~= nil and fraction >= 0.99)
+    if fraction == nil and not finished then
+        return nil, false
+    end
+    return fraction or 1, finished
+end
+
+function PageTurn:progressJson(limit)
+    local books, err = self:listDocuments(DOCUMENTS_ROOT, limit)
+    if not books then
+        return nil, err
+    end
+    local parts = {}
+    for _, book in ipairs(books) do
+        local fraction, finished = sidecarPercent(book.file)
+        if fraction then
+            parts[#parts + 1] = string.format(
+                '{"name":%s,"file":%s,"percent":%d,"finished":%s}',
+                jsonStr(book.name), jsonStr(book.file),
+                math.floor(fraction * 100 + 0.5), tostring(finished))
+        end
+    end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
+
+-- Recursively removes a sidecar directory: KOReader stores caches and settings
+-- in subdirectories inside it, so a flat loop leaves debris behind.
+local function removeTree(path)
+    local lfs = getLfs()
+    if not lfs then
+        return false
+    end
+    local ok, iter, dir_obj = pcall(lfs.dir, path)
+    if ok and type(iter) == "function" then
+        for entry in iter, dir_obj do
+            if entry ~= "." and entry ~= ".." then
+                local child = path .. "/" .. entry
+                if safeMode(lfs, child) == "directory" then
+                    removeTree(child)
+                else
+                    os.remove(child)
+                end
+            end
+        end
+    end
+    return lfs.rmdir(path)
+end
+
+local function removeSidecar(bookPath)
+    local lfs = getLfs()
+    if not lfs then
+        return false
+    end
+    local dir = bookPath:gsub("%.[%w]+$", "") .. ".sdr"
+    if safeMode(lfs, dir) ~= "directory" then
+        return false
+    end
+    return removeTree(dir)
+end
+
+-- Deleting the book wipes its sidecar as well. A re-download then RESUMES
+-- where the book left off rather than starting at page one: CWA is the progress
+-- authority (D1) and keys progress on a content-derived hash, so the same file
+-- reattaches the existing row. That is intended (D2) - deleting frees space, it
+-- does not forget.
+function PageTurn:removeBook(path)
+    if type(path) ~= "string" or path == "" then
+        return false, "empty path"
+    end
+    if path:sub(1, 17) ~= "/mnt/us/documents" then
+        return false, "path outside /mnt/us/documents"
+    end
+    local ext = path:match("%.([%w]+)$")
+    if not ext or not EBOOK_EXTENSIONS[ext:lower()] then
+        return false, "not an ebook"
+    end
+    local ok, err = os.remove(path)
+    if not ok then
+        return false, tostring(err)
+    end
+    local wiped = removeSidecar(path)
+    return true, wiped and "removed with sidecar" or "removed, no sidecar"
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64(data)
+    return ((data:gsub(".", function(x)
+        local r, b = "", x:byte()
+        for i = 8, 1, -1 do
+            r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and "1" or "0")
+        end
+        return r
+    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)
+        if #x < 6 then return "" end
+        local c = 0
+        for i = 1, 6 do
+            c = c + (x:sub(i, i) == "1" and 2 ^ (6 - i) or 0)
+        end
+        return B64:sub(c + 1, c + 1)
+    end) .. ({ "", "==", "=" })[#data % 3 + 1])
+end
+
+-- LuaSocket's socket.http cannot speak HTTPS; that needs ssl.https. Picking the
+-- wrong one fails at request time, not at load time.
+local function httpClientFor(url)
+    if url:match("^https://") then
+        local ok, module = pcall(require, "ssl.https")
+        if ok then
+            return module
+        end
+        return nil, "ssl.https unavailable"
+    end
+    local ok, module = pcall(require, "socket.http")
+    if ok then
+        return module
+    end
+    return nil, "socket.http unavailable"
+end
+
+-- A failed request can hand back an entire body as its error value. Replying
+-- with that overflows the datagram, the send raises, and the client sees
+-- silence instead of the error it was owed.
+local function clip(value, limit)
+    local text = tostring(value or "")
+    if #text > (limit or 100) then
+        return text:sub(1, limit or 100) .. "..."
+    end
+    return text
+end
+
+-- Canonical naming: both PageTurn and KOReader's OPDS plugin write into
+-- /documents/Calibre/, so they must agree on the file name or the same book
+-- lands twice with two sidecars. The server's name wins; a caller-supplied name
+-- is only a fallback for servers that send no Content-Disposition.
+local function dispositionFilename(headers)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local raw = headers["content-disposition"] or headers["Content-Disposition"]
+    if type(raw) ~= "string" then
+        return nil
+    end
+    -- RFC 5987 form first: filename*=UTF-8''name%20with%20escapes
+    local encoded = raw:match("filename%*=%s*[Uu][Tt][Ff]%-8''([^;]+)")
+    if encoded then
+        return (encoded:gsub("%%(%x%x)", function(hex)
+            return string.char(tonumber(hex, 16))
+        end))
+    end
+    local plain = raw:match('filename%s*=%s*"([^"]+)"') or raw:match("filename%s*=%s*([^;]+)")
+    if plain then
+        return plain:gsub("^%s+", ""):gsub("%s+$", "")
+    end
+    return nil
+end
+
+local function safeFilename(name)
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    name = name:match("([^/\\]+)$") or name
+    local ext = name:match("%.([%w]+)$")
+    if not ext or not EBOOK_EXTENSIONS[ext:lower()] then
+        return nil
+    end
+    return name
+end
+
+-- The Kindle pulls from CWA itself: one hop, no multi-megabyte relay through
+-- the phone. Credentials come from cwasync's stored settings, which live in
+-- G_reader_settings, so no password is ever sent over the wire.
+function PageTurn:fetchBook(argument)
+    local url, filename = argument:match("^(.-)|(.+)$")
+    if not url or not filename then
+        return false, "expected url|filename"
+    end
+    if not url:match("^https?://") then
+        return false, "url must be http(s)"
+    end
+    if filename:match("[/\\]") then
+        return false, "filename must not contain a path"
+    end
+    local sync = G_reader_settings:readSetting("cwasync") or {}
+    if not (sync.username and sync.password) then
+        return false, "cwasync credentials not configured"
+    end
+    local client, clientErr = httpClientFor(url)
+    if not client then
+        return false, clientErr
+    end
+    local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
+
+    local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
+    local part = dest .. ".part"
+
+    -- CWA answers with the EPUB directly (200, Content-Disposition), not a 302.
+    -- Its string-return mode came back empty through LuaSec, so the body is
+    -- streamed into a file instead. The sink must NOT close the handle:
+    -- ltn12.sink.file closes it, and the later close then raised "attempt to use
+    -- a closed file" inside the pcall, which is why earlier builds replied
+    -- nothing at all.
+    local handle = io.open(part, "wb")
+    if not handle then
+        return false, "cannot write " .. part
+    end
+    local function file_sink(chunk)
+        if chunk then
+            handle:write(chunk)
+        end
+        return 1
+    end
+
+    logger.info("PageTurn: fetch", url)
+    local ok, _, code, headers = pcall(client.request, {
+        url = url,
+        sink = file_sink,
+        headers = { ["Authorization"] = auth },
+        redirect = false,
+        timeout = 90,
+    })
+    handle:close()
+    if not ok then
+        os.remove(part)
+        return false, "request failed: " .. clip(code, 90)
+    end
+    if tonumber(code) ~= 200 then
+        os.remove(part)
+        return false, "HTTP " .. clip(code, 40)
+    end
+
+    local serverName = safeFilename(dispositionFilename(headers))
+    local finalName = serverName or filename
+    local finalDest = DOCUMENTS_ROOT .. "/Calibre/" .. finalName
+    local finalPart = finalDest .. ".part"
+    if finalPart ~= part then
+        os.rename(part, finalPart)
+    end
+    os.remove(finalDest)
+    local moved = os.rename(finalPart, finalDest)
+    if not moved then
+        os.remove(finalPart)
+        return false, "could not move into place"
+    end
+    return true, "saved " .. finalName
 end
 
 function PageTurn:handleCommand(raw, host, port)
-    local cmd = tostring(raw):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    local text = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
+    local cmd, rest = text:match("^(%S+)%s*(.*)$")
+    cmd = (cmd or ""):lower()
     logger.dbg("PageTurn: command", cmd, "from", host, port)
 
     if cmd == "ping" then
         self:reply("pong", host, port)
+    elseif cmd == "next" then
+        self:turn(1, host, port)
+    elseif cmd == "prev" then
+        self:turn(-1, host, port)
     elseif cmd == "ok" then
         self:reply("ok", host, port)
-    elseif cmd == "next" then
-        self.ui:handleEvent(Event:new("GotoViewRel", 1))
-        self:reply("ok", host, port)
-    elseif cmd == "prev" then
-        self.ui:handleEvent(Event:new("GotoViewRel", -1))
-        self:reply("ok", host, port)
+    elseif cmd == "diag" then
+        self:reply(self:diagJson(), host, port)
+    elseif cmd == "status" then
+        self:reply(self:statusJson(), host, port)
+    elseif cmd == "list" then
+        self:reply(self:listJson(), host, port)
+    elseif cmd == "ls" then
+        local books, err = self:listDocuments(rest, MAX_DOCUMENTS)
+        if err or not books then
+            self:reply("error: " .. tostring(err or "unknown"), host, port)
+        else
+            local parts = {}
+            for _, book in ipairs(books) do
+                parts[#parts + 1] = string.format(
+                    '{"name":%s,"file":%s}', jsonStr(book.name), jsonStr(book.file))
+            end
+            self:reply("[" .. table.concat(parts, ",") .. "]", host, port)
+        end
+    elseif cmd == "progress" then
+        local json, err = self:progressJson(MAX_DOCUMENTS)
+        if not json then
+            self:reply("error: " .. tostring(err), host, port)
+        else
+            self:reply(json, host, port)
+        end
+    elseif cmd == "rm" then
+        local ok, detail = self:removeBook(rest)
+        self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
+    elseif cmd == "fetch" then
+        local ok, success, detail = pcall(function() return self:fetchBook(rest) end)
+        if not ok then
+            self:reply("error: fetch raised: " .. clip(success, 120), host, port)
+        else
+            self:reply(success and ("ok: " .. detail) or ("error: " .. detail), host, port)
+        end
+    elseif cmd == "open" then
+        local ok, detail = self:openBook(rest)
+        if ok then
+            self:reply("ok:" .. detail, host, port)
+        else
+            self:reply("error: " .. detail, host, port)
+        end
+    elseif cmd == "help" then
+        self:reply("ping next prev ok status list ls [path] progress open <path> fetch <url>|file> rm <path> diag help", host, port)
     else
-        self:reply("unknown", host, port)
+        self:reply("error: unknown command", host, port)
     end
 end
 
--- Doc-only plugins are re-instantiated per document; release the port on exit
--- or the next bind fails with "address already in use".
-function PageTurn:onCloseDocument()
-    self:stop()
-end
-
-function PageTurn:onCloseWidget()
-    self:stop()
-end
+-- ---------------------------------------------------------------- menu
 
 function PageTurn:addToMainMenu(menu_items)
     menu_items.pageturn = {
@@ -128,10 +883,10 @@ function PageTurn:addToMainMenu(menu_items)
         sub_item_table = {
             {
                 text_func = function()
-                    return self.running and _("Stop listening") or _("Start listening")
+                    return shared.running and _("Stop listening") or _("Start listening")
                 end,
                 callback = function()
-                    if self.running then
+                    if shared.running then
                         self:stop()
                     else
                         self:start()
@@ -147,47 +902,56 @@ function PageTurn:addToMainMenu(menu_items)
                     local InputDialog = require("ui/widget/inputdialog")
                     local dialog
                     dialog = InputDialog:new{
-                        title = _("PageTurn UDP port"),
+                        title = _("UDP port"),
                         input = tostring(self.port),
                         input_type = "number",
-                        buttons = {{
+                        buttons = {
                             {
-                                text = _("Cancel"),
-                                id = "close",
-                                callback = function() UIManager:close(dialog) end,
+                                {
+                                    text = _("Cancel"),
+                                    callback = function() UIManager:close(dialog) end,
+                                },
+                                {
+                                    text = _("OK"),
+                                    callback = function()
+                                        local value = tonumber(dialog:getInputText())
+                                        if value and value > 0 and value < 65536 then
+                                            self.port = value
+                                            G_reader_settings:saveSetting("pageturn_port", value)
+                                            self:stop()
+                                            self:start()
+                                        end
+                                        UIManager:close(dialog)
+                                    end,
+                                },
                             },
-                            {
-                                text = _("Save"),
-                                callback = function()
-                                    local n = tonumber(dialog:getInputText())
-                                    if n and n > 0 and n < 65536 then
-                                        local was_running = self.running
-                                        if was_running then self:stop() end
-                                        self.port = n
-                                        G_reader_settings:saveSetting("pageturn_port", n)
-                                        if was_running then self:start() end
-                                    end
-                                    UIManager:close(dialog)
-                                    if touchmenu_instance then touchmenu_instance:updateItems() end
-                                end,
-                            },
-                        }},
+                        },
                     }
                     UIManager:show(dialog)
                     dialog:onShowKeyboard()
+                    if touchmenu_instance then
+                        touchmenu_instance:updateItems()
+                    end
                 end,
             },
             {
-                text = _("Start automatically with a document"),
+                text = _("Start automatically"),
                 checked_func = function()
                     return G_reader_settings:isTrue("pageturn_autostart")
                 end,
                 callback = function()
                     G_reader_settings:flipNilOrFalse("pageturn_autostart")
+                    if G_reader_settings:isTrue("pageturn_autostart") then
+                        self:start()
+                    end
                 end,
             },
         },
     }
 end
+
+-- Deliberately no onCloseWidget handler. This plugin is global: closing the
+-- file manager to open a book is normal and must not drop the listener. The
+-- socket dies with the process, and the menu Stop entry is the explicit exit.
 
 return PageTurn
