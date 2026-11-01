@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-02-cwa10"
+local PLUGIN_VERSION = "2026-11-01-cwa11"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -229,6 +229,36 @@ function PageTurn:readingState()
     return state
 end
 
+-- KOReader's idle timers (AutoSuspend above all) advance on evdev input only.
+-- A page turn arrives on a UDP socket, so nothing tells the reader the user is
+-- still there and the device suspends mid-book. Firing InputEvent through the
+-- event hook is exactly how KOReader itself reports non-touch activity:
+-- UIManager:handleInput dispatches it before every real batch of events
+-- ("some plugins (*cough* AutoSuspend *cough*) rely on it"), and its own
+-- httpinspector returns Event:new("InputEvent") for the same reason, spelled
+-- out as "reset any standby/suspend timer".
+--
+-- Subscribers only refresh timestamps (AutoSuspend, AutoDim, AutoTurn), so
+-- this is side-effect free for the UI: it does not move the page or open
+-- anything.
+local function hasInputHook()
+    local hook = UIManager.event_hook
+    return type(hook) == "table" and type(hook.execute) == "function"
+end
+
+local function notifyUserActivity()
+    if not hasInputHook() then
+        return false
+    end
+    local hook = UIManager.event_hook
+    local ok, err = pcall(hook.execute, hook, "InputEvent")
+    if not ok then
+        logger.warn("PageTurn: InputEvent hook failed", err)
+        return false
+    end
+    return true
+end
+
 -- Page turns used to live in a document-only plugin, where self.ui was the
 -- reader. As a global plugin the reader has to be resolved explicitly.
 function PageTurn:turn(delta, host, port)
@@ -241,6 +271,9 @@ function PageTurn:turn(delta, host, port)
         reader:handleEvent(Event:new("GotoViewRel", delta))
     end)
     if ok then
+        -- A turn that happened is user activity, same as a tap. Only a
+        -- successful turn counts: a failed one is not evidence of a reader.
+        notifyUserActivity()
         self:reply("ok", host, port)
     else
         self:reply("error: " .. tostring(err), host, port)
@@ -428,7 +461,7 @@ function PageTurn:diagJson()
     return string.format(
         '{"version":%s,"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
         '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
-        '"has_frontlight":%s,"intensity":%s,"lfs":%s}',
+        '"input_hook":%s,"has_frontlight":%s,"intensity":%s,"lfs":%s}',
         jsonStr(PLUGIN_VERSION),
         jsonStr(ui and "yes" or "no"),
         jsonStr(ui and ui.name or ""),
@@ -437,6 +470,7 @@ function PageTurn:diagJson()
         tostring(reader ~= nil),
         tostring(reader ~= nil and reader.switchDocument ~= nil),
         tostring(has_history),
+        tostring(hasInputHook()),
         tostring(has_frontlight),
         intensity == "nil" and "null" or jsonStr(intensity),
         jsonStr(lfsApiName()))

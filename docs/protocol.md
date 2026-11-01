@@ -88,6 +88,28 @@ Replies `ok:<api>` naming the API that worked (`switchDocument` or `openFile`),
 so a failure can be diagnosed from the reply without a cable. Paths are
 absolute and must already exist on the device; delivery is CWA's job.
 
+## Idle and sleep
+
+A page turn arrives on a UDP socket, so KOReader's idle timers never see it.
+`next` and `prev` therefore fire `InputEvent` on `UIManager.event_hook` after a
+successful turn. That is the same signal `UIManager:handleInput` dispatches
+before every real input batch, and what its own `httpinspector` returns for the
+same reason ("reset any standby/suspend timer"), so `AutoSuspend` — and
+`AutoDim` / `AutoTurn` when installed — treat the turn as user activity and
+restart their timers. Without it the device suspends mid-book on the configured
+timeout, 15 minutes by default.
+
+Deliberately not covered: `status`, `list`, `ls`, `ping` and friends. Those are
+telemetry, and a phone polling them must not hold the device awake all night.
+Only a command that means someone is actually reading resets the timer, and only
+when it succeeded: a `next` with no document open is not evidence of a reader.
+
+The hook is probed, not assumed. `diag` reports `"input_hook":true|false`, so a
+KOReader build without it degrades to the old behaviour instead of raising.
+
+Once the screensaver is up nothing can be done from the plugin: KOReader is
+suspended and the listener with it. The fix is to never get there.
+
 ## Server side
 
 `kindle/pageturn.koplugin/` — a single global plugin (`is_doc_only = false`).
