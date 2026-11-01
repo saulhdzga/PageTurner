@@ -9,7 +9,7 @@ import pytest
 
 
 def test_language_picks_the_default_voice():
-    assert generate.resolve_voice(None, "es") == ("es_ES-davefx-medium", None)
+    assert generate.resolve_voice(None, "es") == ("es_MX-claude-high", None)
     assert generate.resolve_voice(None, "en") == ("en_US-lessac-medium", None)
 
 
@@ -36,3 +36,27 @@ def test_unknown_language_with_an_explicit_voice_is_allowed():
         "en_US-lessac-medium",
         None,
     )
+
+
+def test_edge_engine_uses_edge_defaults():
+    assert generate.resolve_voice(None, "es", "edge") == ("es-MX-JorgeNeural", None)
+
+
+def test_piper_voice_rejected_by_the_edge_engine():
+    # The two engines name voices differently; failing here beats failing inside
+    # the synth step with a message about a missing file or a websocket.
+    with pytest.raises(SystemExit) as excinfo:
+        generate.resolve_voice("es_MX-claude-high", "es", "edge")
+    assert "--engine piper" in str(excinfo.value)
+
+
+def test_edge_voice_rejected_by_the_piper_engine():
+    with pytest.raises(SystemExit) as excinfo:
+        generate.resolve_voice("es-MX-JorgeNeural", "es", "piper")
+    assert "--engine edge" in str(excinfo.value)
+
+
+def test_edge_voice_language_warning():
+    voice, warning = generate.resolve_voice("en-US-AndrewNeural", "es", "edge")
+    assert voice == "en-US-AndrewNeural"
+    assert warning is not None

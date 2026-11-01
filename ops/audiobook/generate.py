@@ -16,6 +16,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,23 @@ LANGUAGE_VOICES = {
     "es": "es_MX-claude-high",
 }
 
+# Edge needs no model files but does need network access while synthesizing, and
+# its voices are named like es-MX-JorgeNeural. It sounds markedly more natural
+# than any Piper voice tried, at the cost of an unofficial endpoint that can
+# rate-limit or break without notice.
+EDGE_LANGUAGE_VOICES = {
+    "en": "en-US-AndrewNeural",
+    "es": "es-MX-JorgeNeural",
+}
+
+VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES}
+
+# Edge always answers with 24 kHz mono MP3. Decoding straight to that rate keeps
+# the WAV headers, the per-chapter splice and the timeline in agreement without a
+# resampling step whose rounding would show up in the alignment.
+EDGE_SAMPLE_RATE = 24000
+EDGE_RETRIES = 3
+
 # AAC needs a fixed frame size, so the encoder pads the last frame and the
 # muxer may keep the priming samples. The decoded file can therefore be a few
 # dozen milliseconds longer than the sum of the inputs; we do not compensate,
@@ -55,27 +73,50 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(f"error: {message}")
 
 
-def resolve_voice(requested: str | None, language: str) -> tuple[str, str | None]:
+def _voice_language(name: str) -> str:
+    """Primary language subtag: es_MX-x and es-MX-x both give 'es'."""
+    return re.split(r"[-_]", name, maxsplit=1)[0].lower()
+
+
+def resolve_voice(
+    requested: str | None, language: str, engine: str = "piper"
+) -> tuple[str, str | None]:
     """Pick the voice for a book, returning (voice, warning or None).
 
-    An explicit --voice always wins: only the caller knows if a book is meant
-    to be read in a language its metadata does not declare.
+    An explicit --voice always wins: only the caller knows if a book is meant to
+    be read in a language its metadata does not declare. The engine is part of
+    the choice, though: Piper names use '_' and Edge names use '-', and handing
+    one engine the other's name fails deep inside the synth step with a useless
+    message, so it is rejected here.
     """
+    table = VOICE_TABLES[engine]
+
     if requested:
-        expected = requested.split("_", 1)[0].lower()
-        if language in LANGUAGE_VOICES and expected != language:
+        looks_piper = "_" in requested
+        if engine == "piper" and not looks_piper:
+            _fail(
+                f"{requested!r} looks like an Edge voice (names use '-'); "
+                "use --engine edge, or pass a Piper voice such as es_ES-davefx-medium"
+            )
+        if engine == "edge" and looks_piper:
+            _fail(
+                f"{requested!r} looks like a Piper voice (names use '_'); "
+                "use --engine piper, or pass an Edge voice such as es-MX-JorgeNeural"
+            )
+        expected = _voice_language(requested)
+        if language in table and expected != language:
             return requested, (
                 f"book language is {language!r} but voice {requested!r} speaks "
                 f"{expected!r}; the narration will mispronounce the text"
             )
         return requested, None
 
-    voice = LANGUAGE_VOICES.get(language)
+    voice = table.get(language)
     if voice is None:
-        known = ", ".join(sorted(LANGUAGE_VOICES))
+        known = ", ".join(sorted(table))
         _fail(
-            f"book language {language!r} has no default voice; pass --voice. "
-            f"Languages with a default: {known}"
+            f"book language {language!r} has no default {engine} voice; pass "
+            f"--voice. Languages with a default: {known}"
         )
     return voice, None
 
@@ -132,6 +173,72 @@ def _synthesize(job: tuple[str, str, str]) -> str:
 def _frames(path: Path) -> tuple[int, int]:
     with wave.open(str(path), "rb") as handle:
         return handle.getnframes(), handle.getframerate()
+
+
+async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
+    """One sentence through Edge, then decoded to the canonical WAV.
+
+    Edge answers with MP3, so ffmpeg has to run per sentence; that is the price
+    of keeping the timings exact. The .part discipline is the same as the Piper
+    path: a half-written file must never be mistaken for a finished one.
+    """
+    import asyncio
+
+    import edge_tts
+
+    target = Path(wav_path)
+    partial = target.with_suffix(target.suffix + ".part")
+    mp3 = target.with_suffix(".mp3.part")
+
+    async with semaphore:
+        last: BaseException | None = None
+        for attempt in range(EDGE_RETRIES):
+            try:
+                await edge_tts.Communicate(text, voice).save(str(mp3))
+                process = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3),
+                    "-ar", str(EDGE_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le",
+                    # The .part suffix hides the container from ffmpeg, so name
+                    # it explicitly: without this it refuses to open the output.
+                    "-f", "wav", str(partial),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await process.communicate()
+                if process.returncode != 0:
+                    raise RuntimeError(err.decode("utf-8", "replace")[-200:])
+                if not partial.is_file() or partial.stat().st_size == 0:
+                    raise RuntimeError("ffmpeg produced no audio")
+                os.replace(partial, target)
+                mp3.unlink(missing_ok=True)
+                return
+            except BaseException as exc:  # retried, then re-raised by name
+                last = exc
+                mp3.unlink(missing_ok=True)
+                partial.unlink(missing_ok=True)
+                if attempt + 1 < EDGE_RETRIES:
+                    await asyncio.sleep(2 ** attempt)
+        raise RuntimeError(f"edge synthesis failed for {text[:70]!r}: {last}")
+
+
+def _edge_synthesize_all(jobs: list[tuple[str, str]], voice: str, concurrency: int) -> None:
+    import asyncio
+
+    total = len(jobs)
+    done = {"n": 0}
+
+    async def run() -> None:
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+
+        async def one(text: str, path: str) -> None:
+            await _edge_unit(text, path, voice, semaphore)
+            done["n"] += 1
+            if done["n"] % 25 == 0 or done["n"] == total:
+                _log(f"    {done['n']}/{total}")
+
+        await asyncio.gather(*[one(text, path) for text, path in jobs])
+
+    asyncio.run(run())
 
 
 def _concat_wavs(paths: list[Path], target: Path) -> None:
@@ -247,6 +354,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="worker processes; each loads its own copy of the voice (default 1)",
     )
     parser.add_argument(
+        "--engine",
+        choices=sorted(VOICE_TABLES),
+        default="piper",
+        help="synthesis engine (default piper; edge needs network access)",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="reuse WAVs already in --out from an interrupted run",
@@ -259,7 +372,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _check_source(work: Path, source_sha: str, voice: str, resume: bool) -> None:
+def _check_source(
+    work: Path, source_sha: str, voice: str, engine: str, resume: bool
+) -> None:
     """Refuse to resume a work directory that belongs to another book or voice."""
     manifest_path = work / "source.json"
     if manifest_path.is_file():
@@ -270,17 +385,20 @@ def _check_source(work: Path, source_sha: str, voice: str, resume: bool) -> None
         same = (
             recorded.get("source_sha256") == source_sha
             and recorded.get("voice") == voice
+            and recorded.get("engine", "piper") == engine
         )
         if not same and resume:
             _fail(
                 f"{work} was built from a different source or voice "
                 f"(recorded {recorded.get('source_sha256', '?')[:12]} / "
-                f"{recorded.get('voice', '?')}). Use a fresh --out directory "
+                f"{recorded.get('voice', '?')}/{recorded.get('engine', 'piper')}). "
+                "Use a fresh --out directory "
                 "or drop --resume."
             )
     work.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(
-        json.dumps({"source_sha256": source_sha, "voice": voice}, indent=2) + "\n",
+        json.dumps({"source_sha256": source_sha, "voice": voice, "engine": engine}, indent=2)
+        + "\n",
         encoding="utf-8",
     )
 
@@ -299,25 +417,27 @@ def main(argv: list[str] | None = None) -> int:
     except epub_text.EpubError as exc:
         _fail(str(exc))
 
-    voice, voice_warning = resolve_voice(args.voice, book["language"])
+    voice, voice_warning = resolve_voice(args.voice, book["language"], args.engine)
     if voice_warning:
         _log(f"warning: {voice_warning}")
     if args.voice is None:
         _log(f"==> no --voice given; language {book['language']!r} -> {voice}")
 
-    model_path = Path(args.data_dir) / f"{voice}.onnx"
-    if not model_path.is_file():
-        _fail(
-            f"voice {voice!r} not found at {model_path}. "
-            "Build the image with the voice baked in, or pass --data-dir."
-        )
+    model_path: Path | None = None
+    if args.engine == "piper":
+        model_path = Path(args.data_dir) / f"{voice}.onnx"
+        if not model_path.is_file():
+            _fail(
+                f"voice {voice!r} not found at {model_path}. "
+                "Build the image with the voice baked in, or pass --data-dir."
+            )
 
     out_dir = Path(args.out)
     work = out_dir / "work"
     work.mkdir(parents=True, exist_ok=True)
 
     source_sha = _sha256(epub_path)
-    _check_source(work, source_sha, voice, args.resume)
+    _check_source(work, source_sha, voice, args.engine, args.resume)
 
     chapters = book["chapters"]
     units: list[dict] = []
@@ -331,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _log(
         f"==> {book['title']!r}: {len(chapters)} chapters, {len(units)} sentences, "
-        f"voice {voice}"
+        f"voice {voice} ({args.engine})"
     )
 
     # Per-chapter plan: the chapter WAV plus the sentence WAVs it is built from.
@@ -356,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     # --resume: a chapter with its WAV and all sentence WAVs present is done.
     # The sentence WAVs are the source of the timings, so both are required;
     # reusing a chapter WAV alone would leave nothing to count frames from.
-    pending_jobs: list[tuple[str, str, str]] = []
+    pending: list[tuple[str, str]] = []
     for item in plan:
         complete = item["wav"].is_file() and all(p.is_file() for p in item["unit_paths"])
         if args.resume and complete:
@@ -365,11 +485,16 @@ def main(argv: list[str] | None = None) -> int:
         for unit, unit_path in zip(item["units"], item["unit_paths"]):
             if args.resume and unit_path.is_file():
                 continue
-            pending_jobs.append((unit["text"], str(unit_path), str(model_path)))
+            pending.append((unit["text"], str(unit_path)))
 
-    if pending_jobs:
-        _log(f"==> synthesizing {len(pending_jobs)} sentences with {args.jobs} job(s)")
-        if args.jobs > 1 and len(pending_jobs) > 1:
+    if pending:
+        _log(f"==> synthesizing {len(pending)} sentences with {args.jobs} job(s)")
+        if args.engine == "edge":
+            _edge_synthesize_all(pending, voice, args.jobs)
+            pending_jobs = []
+        else:
+            pending_jobs = [(text, path, str(model_path)) for text, path in pending]
+        if args.engine == "piper" and args.jobs > 1 and len(pending_jobs) > 1:
             # spawn, not fork: forking a process that already imported
             # onnxruntime duplicates its thread pool state and hangs or crashes.
             context = multiprocessing.get_context("spawn")
@@ -377,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
                 for done, _ in enumerate(pool.map(_synthesize, pending_jobs, chunksize=4), 1):
                     if done % 25 == 0 or done == len(pending_jobs):
                         _log(f"    {done}/{len(pending_jobs)}")
-        else:
+        elif pending_jobs:
             for done, job in enumerate(pending_jobs, 1):
                 _synthesize(job)
                 if done % 25 == 0 or done == len(pending_jobs):
@@ -455,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             "language": book["language"],
             "source_sha256": source_sha,
         },
-        "voice": {"name": voice, "sample_rate": sample_rate},
+        "voice": {"name": voice, "engine": args.engine, "sample_rate": sample_rate},
         "audio": {"file": AUDIO_FILE, "duration": duration},
         "chapters": chapter_entries,
         "units": [

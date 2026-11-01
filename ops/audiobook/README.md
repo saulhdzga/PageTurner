@@ -136,6 +136,22 @@ measured on the source PCM and is not adjusted for that.
 - `book.language` is the primary subtag of the EPUB `dc:language`, and is what
   selected `voice.name` when `--voice` was not given.
 
+## Engines
+
+`--engine piper` (default) synthesizes locally from an ONNX voice baked into the
+image. `--engine edge` uses Microsoft's neural voices through the unofficial
+`edge-tts` endpoint: no model files, clearly more natural narration, but it
+needs outbound network while synthesizing, can rate-limit, and is not covered by
+any contract. Failures are retried three times with backoff and then abort
+naming the sentence; they are never replaced with silence. `--jobs` also bounds
+concurrent Edge requests.
+
+Voice names differ per engine and are validated accordingly: Piper uses
+`es_ES-davefx-medium` (underscore), Edge uses `es-MX-JorgeNeural` (hyphen).
+Passing one engine's name to the other is rejected before any work starts.
+`alignment.json` records which engine produced a book, and `--resume` refuses a
+work directory built by a different one.
+
 ## Getting artefacts onto the phone
 
 The read-along player reads both files from the app's own directory, so nothing
