@@ -38,7 +38,7 @@ local MAX_DOCUMENTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa11"
+local PLUGIN_VERSION = "2026-11-01-cwa12"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -458,10 +458,35 @@ function PageTurn:diagJson()
             return device:getPowerDevice():getIntensity()
         end, "nil"))
     end
+    -- The inputs AutoSuspend actually consults before it suspends. Without
+    -- these, "it did not sleep when it should have" is unanswerable from a
+    -- distance: a charging device, a paused auto-suspend, or no subscriber on
+    -- the hook all produce the same symptom.
+    local can_suspend = false
+    local charging = false
+    if device then
+        can_suspend = try(function() return device:canSuspend() end, false) and true or false
+        charging = try(function()
+            local power = device:getPowerDevice()
+            return power:isCharging() and not power:isCharged()
+        end, false) and true or false
+    end
+    local share = try(function() return require("pluginshare") end, nil)
+    local pause_auto_suspend = (share and share.pause_auto_suspend == true)
+    local keepalive = (share and share.keepalive == true)
+    local subscribers = 0
+    if hasInputHook() and type(UIManager.event_hook.InputEvent) == "table" then
+        subscribers = #UIManager.event_hook.InputEvent
+    end
+    local suspend_timeout = tonumber(try(function()
+        return G_reader_settings:readSetting("auto_suspend_timeout_seconds")
+    end, -1)) or -1
     return string.format(
         '{"version":%s,"ui":%s,"ui_name":%s,"ui_openFile":%s,"ui_switchDocument":%s,' ..
         '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
-        '"input_hook":%s,"has_frontlight":%s,"intensity":%s,"lfs":%s}',
+        '"input_hook":%s,"input_hook_subs":%d,"can_suspend":%s,"charging":%s,' ..
+        '"suspend_timeout":%d,"pause_auto_suspend":%s,"keepalive":%s,' ..
+        '"has_frontlight":%s,"intensity":%s,"lfs":%s}',
         jsonStr(PLUGIN_VERSION),
         jsonStr(ui and "yes" or "no"),
         jsonStr(ui and ui.name or ""),
@@ -471,6 +496,12 @@ function PageTurn:diagJson()
         tostring(reader ~= nil and reader.switchDocument ~= nil),
         tostring(has_history),
         tostring(hasInputHook()),
+        subscribers,
+        tostring(can_suspend),
+        tostring(charging),
+        suspend_timeout,
+        tostring(pause_auto_suspend),
+        tostring(keepalive),
         tostring(has_frontlight),
         intensity == "nil" and "null" or jsonStr(intensity),
         jsonStr(lfsApiName()))

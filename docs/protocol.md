@@ -105,7 +105,16 @@ Only a command that means someone is actually reading resets the timer, and only
 when it succeeded: a `next` with no document open is not evidence of a reader.
 
 The hook is probed, not assumed. `diag` reports `"input_hook":true|false`, so a
-KOReader build without it degrades to the old behaviour instead of raising.
+KOReader build without it degrades to the old behaviour instead of raising. It
+also reports the state `AutoSuspend` consults before it suspends — `charging`,
+`can_suspend`, `suspend_timeout`, `pause_auto_suspend`, `keepalive` and the
+number of `InputEvent` subscribers — because every one of those produces the
+same symptom ("it did not sleep when it should have") and none is visible from
+the protocol otherwise.
+
+A charging device never auto-suspends: `AutoSuspend:_schedule` re-arms the full
+timeout on every check while `isCharging() and not isCharged()`, so a Kindle on
+USB proves nothing about sleep behavior in either direction.
 
 Once the screensaver is up nothing can be done from the plugin: KOReader is
 suspended and the listener with it. The fix is to never get there.
