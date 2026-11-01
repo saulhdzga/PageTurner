@@ -85,12 +85,47 @@ public final class PageMatcher {
     }
 
     /**
+     * Where a rendered page sits inside the sentence stream.
+     *
+     * <p>{@link #firstFraction} is how far into {@code firstUnit} the page
+     * begins. It exists because a page break usually lands mid-sentence: the
+     * unit containing the first character is already partly spoken, so a seek
+     * to that unit's start would replay the part the listener already heard.
+     * Scaling the unit's duration by this fraction lands close to the right
+     * word without needing word-level timings.
+     */
+    public static final class Range {
+        public final int firstUnit;
+        public final int lastUnit;
+        /** Offset into {@code firstUnit} where the page starts, in {@code [0, 1)}. */
+        public final double firstFraction;
+
+        Range(int firstUnit, int lastUnit, double firstFraction) {
+            this.firstUnit = firstUnit;
+            this.lastUnit = lastUnit;
+            this.firstFraction = firstFraction;
+        }
+    }
+
+    /**
      * Finds the unit range covered by a rendered page.
      *
      * @return {@code {firstUnit, lastUnit}}, or {@code null} when no prefix of
      *         the page appears in the audiobook text
      */
     public int[] locate(String pageText) {
+        Range range = locateRange(pageText);
+        return range == null ? null : new int[]{range.firstUnit, range.lastUnit};
+    }
+
+    /**
+     * Finds the unit range covered by a rendered page, including the position
+     * of the page's first character inside its first unit.
+     *
+     * @return the range, or {@code null} when no prefix of the page appears in
+     *         the audiobook text
+     */
+    public Range locateRange(String pageText) {
         String page = compact(pageText);
         if (page.isEmpty() || stream.isEmpty()) {
             return null;
@@ -126,7 +161,19 @@ public final class PageMatcher {
                 last = i;
             }
         }
-        return new int[]{first, last};
+
+        // Empty units carry no audio and are skipped by unitAt, so a unit with
+        // zero length can only be reported as the fraction origin: 0.
+        int span = ends[first] - starts[first];
+        double fraction = span <= 0 ? 0.0
+                : (double) (at - starts[first]) / (double) span;
+        if (fraction < 0.0) {
+            fraction = 0.0;
+        } else if (fraction >= 1.0) {
+            // A page cannot start past the end of the unit that contains it.
+            fraction = 0.999999;
+        }
+        return new Range(first, last, fraction);
     }
 
     /**
