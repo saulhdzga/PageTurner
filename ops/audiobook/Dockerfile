@@ -5,7 +5,7 @@ ENV VOICE_DIR=/voices
 # One voice per supported language; generate.py picks from the EPUB metadata.
 # Two medium voices cost ~130 MB in the image and save narrating a Spanish
 # book with an English phonemizer.
-ENV VOICE_NAMES="en_US-lessac-medium es_ES-davefx-medium"
+ENV VOICE_NAMES="en_US-lessac-medium es_ES-davefx-medium es_MX-claude-high"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

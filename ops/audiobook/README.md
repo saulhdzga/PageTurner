@@ -81,7 +81,8 @@ generate.py --epub PATH --out DIR --voice NAME [--jobs N] [--resume] [--data-dir
 The voice is chosen from the EPUB metadata, not from a fixed default: a
 Spanish book narrated by an English phonemizer is not an accent problem, it is
 gibberish. `LANGUAGE_VOICES` maps `dc:language` primary subtags to voices (the
-image currently carries `en` and `es`). Passing `--voice` explicitly always
+image currently carries `en_US-lessac-medium`, `es_MX-claude-high` and
+`es_ES-davefx-medium`). Passing `--voice` explicitly always
 wins and only logs a warning when the language disagrees; a book whose
 metadata has no usable language fails with a message asking for `--voice`.
 
@@ -134,6 +135,25 @@ measured on the source PCM and is not adjusted for that.
 - `book.source_sha256` is the SHA-256 of the EPUB file that produced the run.
 - `book.language` is the primary subtag of the EPUB `dc:language`, and is what
   selected `voice.name` when `--voice` was not given.
+
+## Getting artefacts onto the phone
+
+The read-along player reads both files from the app's own directory, so nothing
+on the lab has to be reachable from the phone (the lab's firewall blocks
+inbound anyway):
+
+```
+DIR=/sdcard/Android/data/dev.pageturner.app/files/audiobooks/<slug>
+adb push audio.m4b "$DIR/audio.m4b"
+adb push alignment.json "$DIR/alignment.json"
+```
+
+`<slug>` is derived from the name of the EPUB **as it sits on the Kindle**:
+basename without `.epub`, lowercased, every run of non-alphanumeric characters
+collapsed to one `-`, ends trimmed. `Daniel Suárez - Daemon.epub` becomes
+`daniel-su-rez-daemon` (the `á` is not `[a-z0-9]`, hence the two hyphens). The
+app computes the same slug from the path the plugin reports for the open book,
+so the two must stay in step.
 
 ## Failure behaviour
 

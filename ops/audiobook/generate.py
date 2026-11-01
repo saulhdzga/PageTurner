@@ -36,7 +36,9 @@ DEFAULT_DATA_DIR = "/voices"
 # already says which language it is, so the default comes from there.
 LANGUAGE_VOICES = {
     "en": "en_US-lessac-medium",
-    "es": "es_ES-davefx-medium",
+    # Chosen by ear over es_ES-davefx-medium and es_AR-daniela-high: the
+    # high-quality model is the difference between "a voice" and "a narrator".
+    "es": "es_MX-claude-high",
 }
 
 # AAC needs a fixed frame size, so the encoder pads the last frame and the
