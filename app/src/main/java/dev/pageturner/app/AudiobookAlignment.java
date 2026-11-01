@@ -28,6 +28,8 @@ final class AudiobookAlignment {
     final String title;
     final String audioName;
     final List<Unit> units;
+    /** Narration rate of the source audio, for the speed control's label. */
+    final int wordsPerMinute;
 
     static final class Unit {
         final int index;
@@ -55,6 +57,7 @@ final class AudiobookAlignment {
         this.title = title;
         this.audioName = audioName;
         this.units = units;
+        this.wordsPerMinute = countWordsPerMinute(units);
     }
 
     static AudiobookAlignment load(File file) throws IOException {
@@ -122,6 +125,35 @@ final class AudiobookAlignment {
             }
         }
         return found;
+    }
+
+    /**
+     * Words per minute of the narration itself, ignoring any playback rate.
+     *
+     * <p>Only used to tell the listener how fast the book is being read, so a
+     * whitespace split over the unit texts is accurate enough; the alignment
+     * carries no word-level timings to do better.
+     */
+    private static int countWordsPerMinute(List<Unit> units) {
+        int words = 0;
+        for (Unit unit : units) {
+            if (unit.text == null) {
+                continue;
+            }
+            String text = unit.text.trim();
+            if (text.isEmpty()) {
+                continue;
+            }
+            words += text.split("\\s+").length;
+        }
+        if (units.isEmpty() || words == 0) {
+            return 0;
+        }
+        double minutes = (units.get(units.size() - 1).end - units.get(0).start) / 60.0;
+        if (minutes <= 0) {
+            return 0;
+        }
+        return (int) Math.round(words / minutes);
     }
 
     private static String read(File file) throws IOException {
