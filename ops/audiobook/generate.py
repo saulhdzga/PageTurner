@@ -110,11 +110,20 @@ def _synthesize(job: tuple[str, str, str]) -> str:
     partial = target.with_suffix(target.suffix + ".part")
     try:
         with wave.open(str(partial), "wb") as handle:
+            # Piper sets the WAV format from the first audio chunk it produces.
+            # A unit that phonemizes to nothing produces no chunk at all, and
+            # wave then refuses to close a file whose format was never set
+            # ("# channels not specified"). Declaring the format up front turns
+            # that into a legal zero-frame WAV, which the timeline already
+            # models as start == end. A real book hit this on a separator line.
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(int(voice.config.sample_rate))
             voice.synthesize_wav(text, handle)
         os.replace(partial, target)
-    except BaseException:
+    except BaseException as exc:
         partial.unlink(missing_ok=True)
-        raise
+        raise RuntimeError(f"synthesis failed for {text[:70]!r}: {exc}") from exc
     return wav_path
 
 
