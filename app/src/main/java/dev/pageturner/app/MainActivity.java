@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
     private LinearLayout deviceList;
     private LinearLayout mainArea;
     private Button modeButton;
+    private Button readAlongButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -216,6 +217,19 @@ public class MainActivity extends Activity {
         controls.addView(libraryButton, libParams);
 
         root.addView(controls);
+
+        LinearLayout readAlongRow = new LinearLayout(this);
+        readAlongRow.setPadding(pad, 0, pad, dp(6));
+
+        readAlongButton = new Button(this);
+        readAlongButton.setText("Read along");
+        readAlongButton.setAllCaps(false);
+        readAlongButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        readAlongButton.setOnClickListener(v -> openReadAlong());
+        readAlongRow.addView(readAlongButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(readAlongRow);
 
         mediaLabel = new TextView(this);
         mediaLabel.setTextColor(MUTED);
@@ -372,6 +386,7 @@ public class MainActivity extends Activity {
     private void refreshDeviceUi() {
         deviceLabel.setText(target == null ? "no device" : target);
         boolean ready = target != null;
+        readAlongButton.setEnabled(ready);
         setEnabledRecursive(mainArea, ready);
         if (mainArea != null) {
             mainArea.setAlpha(ready ? 1f : 0.35f);
@@ -444,6 +459,14 @@ public class MainActivity extends Activity {
         target = ip;
         prefs.edit().putString(KEY_IP, ip).apply();
         refreshDeviceUi();
+    }
+
+    private void openReadAlong() {
+        if (target == null) {
+            return;
+        }
+        startActivity(new android.content.Intent(this, ReadAlongActivity.class)
+                .putExtra(ReadAlongActivity.EXTRA_HOST, target));
     }
 
     private void turn(String command) {

@@ -23,6 +23,7 @@ public final class Protocol {
     public static final String CMD_NEXT = "next";
     public static final String CMD_PREV = "prev";
     public static final String CMD_STATUS = "status";
+    public static final String CMD_TEXT = "text";
     public static final String CMD_LIST = "list";
     public static final String CMD_LS = "ls";
     public static final String CMD_OPEN = "open";
