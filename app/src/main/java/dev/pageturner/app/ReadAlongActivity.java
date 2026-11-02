@@ -3,15 +3,15 @@ package dev.pageturner.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Color;
-import android.graphics.Typeface;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -64,13 +64,6 @@ public class ReadAlongActivity extends Activity {
     private static final String KEY_TOUCH_MODE = "touch_mode";
     private static final int SWIPE_THRESHOLD_DP = 56;
 
-    private static final int BG = 0xFF111111;
-    private static final int CARD = 0xFF1C1C20;
-    private static final int TEXT = 0xFFEEEEEE;
-    private static final int MUTED = 0xFF888888;
-    private static final int ACCENT = 0xFF2D4A6B;
-    private static final int ERROR = 0xFFD98A8A;
-
     private static final long POLL_MS = 500;
     /**
      * Page re-reads are much slower than position polls: one costs a network
@@ -111,17 +104,22 @@ public class ReadAlongActivity extends Activity {
     private boolean released;
 
     private TextView bookLabel;
-    private TextView pageLabel;
+    /** Page, rate and current words per minute, collapsed into one quiet line. */
+    private TextView metaLabel;
+    /** Visible rate control: cycling speed is a per-session action, not a hidden one. */
+    private Button rateButton;
     private TextView sentenceLabel;
     private TextView statusLabel;
     private Button playButton;
-    private Button speedButton;
     private LinearLayout turnArea;
-    private Button modeButton;
-    private Button deleteButton;
+    private TextView modeButton;
+    private TextView deleteButton;
     private LinearLayout downloadArea;
     private Button downloadButton;
     private ProgressBar downloadBar;
+    private View downloadCard;
+    /** Page part of {@link #metaLabel}; empty while no page is known. */
+    private String pageText = "";
     private boolean touchMode;
 
     /** Current book's slug under {@code audiobooks/}, also its download URL. */
@@ -146,7 +144,7 @@ public class ReadAlongActivity extends Activity {
         touchMode = prefs.getBoolean(KEY_TOUCH_MODE, false);
         setContentView(buildUi());
         renderTurnArea();
-        updateSpeedButton();
+        updateMeta();
         playButton.setEnabled(false);
         if (host == null) {
             fail("No Kindle selected. Scan for one on the main screen first.");
@@ -174,103 +172,103 @@ public class ReadAlongActivity extends Activity {
     // ---------------------------------------------------------------- UI
 
     private View buildUi() {
-        int pad = dp(16);
+        int pad = Ui.dp(this, Ui.PAD);
+        // Landscape leaves ~336 dp of height on a 20:9 phone, which is not
+        // enough for the portrait rhythm. The chrome tightens up there so the
+        // sentence card keeps some room and nothing is pushed off-screen.
+        boolean landscape = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        int headerTop = Ui.dp(this, landscape ? 12 : 20);
+        int turnHeight = Ui.dp(this, landscape ? 96 : 120);
+        int playHeight = Ui.dp(this, landscape ? 52 : 56);
+        int playBottom = Ui.dp(this, landscape ? 12 : 20);
+        int statusBottom = Ui.dp(this, landscape ? 8 : Ui.GAP);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+        root.setBackgroundColor(Ui.BG);
 
+        // Header: the screen title and the device it drives. Mode and delete
+        // moved onto the book row as micro text so they stop competing with
+        // playback for attention.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(pad, dp(12), pad, dp(4));
+        header.setPadding(pad, headerTop, pad, 0);
+        header.addView(Ui.display(this, "Read along"), new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(Ui.pill(this, host == null ? "no device" : host));
 
-        TextView title = new TextView(this);
-        title.setText("Read along");
-        title.setTextColor(TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(title, new LinearLayout.LayoutParams(0,
+        root.addView(header);
+
+        LinearLayout bookRow = new LinearLayout(this);
+        bookRow.setOrientation(LinearLayout.HORIZONTAL);
+        bookRow.setGravity(Gravity.CENTER_VERTICAL);
+        bookRow.setPadding(pad, Ui.dp(this, 4), pad, 0);
+
+        bookLabel = Ui.title(this, "");
+        bookLabel.setMaxLines(1);
+        bookLabel.setEllipsize(TextUtils.TruncateAt.END);
+        bookRow.addView(bookLabel, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView hostLabel = new TextView(this);
-        hostLabel.setText(host == null ? "no device" : host);
-        hostLabel.setTextColor(MUTED);
-        hostLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        header.addView(hostLabel);
+        modeButton = Ui.textButton(this, "");
+        modeButton.setOnClickListener(v -> toggleMode());
+        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeParams.leftMargin = Ui.dp(this, 4);
+        bookRow.addView(modeButton, modeParams);
 
-        deleteButton = new Button(this);
-        deleteButton.setText("Delete");
-        deleteButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        deleteButton.setAllCaps(false);
-        deleteButton.setTextColor(MUTED);
-        deleteButton.setBackgroundColor(Color.TRANSPARENT);
+        deleteButton = Ui.textButton(this, "Delete");
+        // Destructive, so it carries the error colour even at micro size.
+        deleteButton.setTextColor(Ui.ERROR);
         // Only meaningful once a local copy exists; shown by begin().
         deleteButton.setVisibility(View.GONE);
         deleteButton.setOnClickListener(v -> confirmDelete());
         LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        deleteParams.setMargins(dp(8), 0, 0, 0);
-        header.addView(deleteButton, deleteParams);
+        deleteParams.leftMargin = Ui.dp(this, 4);
+        bookRow.addView(deleteButton, deleteParams);
 
-        modeButton = new Button(this);
-        modeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        modeButton.setAllCaps(false);
-        modeButton.setTextColor(MUTED);
-        modeButton.setBackgroundColor(Color.TRANSPARENT);
-        modeButton.setOnClickListener(v -> toggleMode());
-        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        modeParams.setMargins(dp(8), 0, 0, 0);
-        header.addView(modeButton, modeParams);
+        root.addView(bookRow);
 
-        root.addView(header);
+        // Informational only: page and current pace. The rate control is a
+        // visible chip beside Play, so nothing on this line is tappable and the
+        // reader never has to discover a control by spotting an underline.
+        metaLabel = Ui.micro(this, "");
+        metaLabel.setPadding(pad, 0, pad, Ui.dp(this, 6));
+        root.addView(metaLabel);
 
-        bookLabel = new TextView(this);
-        bookLabel.setTextColor(TEXT);
-        bookLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        bookLabel.setPadding(pad, 0, pad, dp(2));
-        root.addView(bookLabel);
-
-        pageLabel = new TextView(this);
-        pageLabel.setTextColor(MUTED);
-        pageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        pageLabel.setPadding(pad, 0, pad, dp(8));
-        root.addView(pageLabel);
+        // The sentence is the hero: a full-height card with the reading text
+        // at body size, well inside the edges, so the eye lands there first.
+        LinearLayout sentenceCard = Ui.card(this, 18);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cardParams.setMargins(pad, 0, pad, Ui.dp(this, Ui.GAP));
+        root.addView(sentenceCard, cardParams);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(CARD);
-        LinearLayout.LayoutParams scrollParams =
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        scrollParams.setMargins(pad, 0, pad, dp(8));
-        root.addView(scroll, scrollParams);
-
-        sentenceLabel = new TextView(this);
-        sentenceLabel.setTextColor(TEXT);
-        sentenceLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        sentenceLabel.setLineSpacing(dp(4), 1f);
-        sentenceLabel.setPadding(dp(16), dp(16), dp(16), dp(16));
+        scroll.setFillViewport(true);
+        sentenceLabel = Ui.hero(this, "");
+        sentenceLabel.setPadding(Ui.dp(this, 20), Ui.dp(this, 20),
+                Ui.dp(this, 20), Ui.dp(this, 20));
         scroll.addView(sentenceLabel, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sentenceCard.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        statusLabel = new TextView(this);
-        statusLabel.setTextColor(MUTED);
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        statusLabel.setPadding(pad, 0, pad, dp(6));
+        statusLabel = Ui.body(this, "");
+        statusLabel.setTextColor(Ui.MUTED);
+        statusLabel.setPadding(pad, 0, pad, statusBottom);
         root.addView(statusLabel);
 
-        // Shown only when the audiobook is not on this phone: one action button
-        // (Download, then Retry after a failure) and the transfer bar.
+        // Shown only when the audiobook is not on this phone: one primary
+        // action (Download, then Retry after a failure) and the transfer bar.
         downloadArea = new LinearLayout(this);
         downloadArea.setOrientation(LinearLayout.VERTICAL);
         downloadArea.setVisibility(View.GONE);
 
-        downloadButton = new Button(this);
-        downloadButton.setAllCaps(false);
-        downloadButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        downloadButton.setTextColor(TEXT);
-        downloadButton.setBackgroundColor(ACCENT);
-        downloadButton.setText("Download");
+        downloadButton = Ui.primaryButton(this, "Download");
         downloadButton.setOnClickListener(v -> {
             if (pending != null) {
                 startDownload();
@@ -280,28 +278,35 @@ public class ReadAlongActivity extends Activity {
             }
         });
         downloadArea.addView(downloadButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52)));
+
+        // The bar sits on its own card rather than floating on BG: it is a
+        // progress readout, not a stray line, and the card gives it an edge.
+        LinearLayout barCard = Ui.card(this, 18);
+        barCard.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
+                Ui.dp(this, 16), Ui.dp(this, 16));
+        barCard.setVisibility(View.GONE);
+        downloadCard = barCard;
 
         downloadBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         downloadBar.setMax(100);
         downloadBar.setVisibility(View.GONE);
+        // The platform bar takes the theme's teal accent; tint it to the app's
+        // amber and give the track the same hairline colour as the borders.
+        downloadBar.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
+        downloadBar.setProgressBackgroundTintList(ColorStateList.valueOf(Ui.BORDER));
+        barCard.addView(downloadBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        barParams.setMargins(0, dp(6), 0, 0);
-        downloadArea.addView(downloadBar, barParams);
+        barParams.topMargin = Ui.dp(this, Ui.GAP);
+        downloadArea.addView(barCard, barParams);
 
         LinearLayout.LayoutParams areaParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        areaParams.setMargins(pad, 0, pad, dp(8));
+        areaParams.setMargins(pad, 0, pad, Ui.dp(this, Ui.GAP));
         root.addView(downloadArea, areaParams);
-
-        playButton = new Button(this);
-        playButton.setText("Play");
-        playButton.setAllCaps(false);
-        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        playButton.setTextColor(TEXT);
-        playButton.setBackgroundColor(ACCENT);
-        playButton.setOnClickListener(v -> togglePlay());
 
         // Same two interaction modes as the main screen, sharing its pref:
         // big buttons, or one swipe pad (drag left = next, drag right = prev,
@@ -310,30 +315,32 @@ public class ReadAlongActivity extends Activity {
         turnArea = new LinearLayout(this);
         turnArea.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams turnParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(120));
-        turnParams.setMargins(pad, 0, pad, dp(8));
+                ViewGroup.LayoutParams.MATCH_PARENT, turnHeight);
+        turnParams.setMargins(pad, 0, pad, Ui.dp(this, Ui.GAP));
         root.addView(turnArea, turnParams);
 
-        speedButton = new Button(this);
-        speedButton.setAllCaps(false);
-        speedButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        speedButton.setTextColor(TEXT);
-        speedButton.setBackgroundColor(CARD);
-        speedButton.setOnClickListener(v -> cycleSpeed());
+        // Play is the primary action and keeps the accent; the rate is a compact
+        // secondary chip beside it, always visible.
+        playButton = Ui.primaryButton(this, "Play");
+        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        playButton.setOnClickListener(v -> togglePlay());
 
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.addView(playButton, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams speedParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        speedParams.setMargins(dp(8), 0, 0, 0);
-        controls.addView(speedButton, speedParams);
+        rateButton = Ui.secondaryButton(this, labelFor(speed));
+        rateButton.setOnClickListener(v -> cycleSpeed());
+
+        LinearLayout playRow = new LinearLayout(this);
+        playRow.setOrientation(LinearLayout.HORIZONTAL);
+        playRow.addView(playButton, new LinearLayout.LayoutParams(
+                0, playHeight, 1f));
+        LinearLayout.LayoutParams rateParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 88), playHeight);
+        rateParams.leftMargin = Ui.dp(this, Ui.GAP);
+        playRow.addView(rateButton, rateParams);
 
         LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        playParams.setMargins(pad, 0, pad, dp(16));
-        root.addView(controls, playParams);
+                ViewGroup.LayoutParams.MATCH_PARENT, playHeight);
+        playParams.setMargins(pad, 0, pad, playBottom);
+        root.addView(playRow, playParams);
 
         return root;
     }
@@ -358,20 +365,12 @@ public class ReadAlongActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
 
-        Button prev = new Button(this);
-        prev.setText("\u2191  Prev");
-        prev.setAllCaps(false);
-        prev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        prev.setTextColor(TEXT);
-        prev.setBackgroundColor(CARD);
+        // Turning a page is secondary next to Play; both keys share the quiet
+        // surface and the arrows carry the direction.
+        Button prev = Ui.secondaryButton(this, "\u2191  Prev");
         prev.setOnClickListener(v -> turnPage(false));
 
-        Button next = new Button(this);
-        next.setText("Next  \u2193");
-        next.setAllCaps(false);
-        next.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        next.setTextColor(TEXT);
-        next.setBackgroundColor(ACCENT);
+        Button next = Ui.secondaryButton(this, "Next  \u2193");
         next.setOnClickListener(v -> turnPage(true));
 
         if (landscape) {
@@ -379,14 +378,14 @@ public class ReadAlongActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, 1f));
             LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            np.leftMargin = dp(8);
+            np.leftMargin = Ui.dp(this, Ui.GAP);
             row.addView(next, np);
         } else {
             row.addView(prev, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            np.topMargin = dp(8);
+            np.topMargin = Ui.dp(this, Ui.GAP);
             row.addView(next, np);
         }
         return row;
@@ -398,20 +397,14 @@ public class ReadAlongActivity extends Activity {
      * so the gesture does not change meaning between screens.
      */
     private View buildSwipePad() {
-        FrameLayout pad = new FrameLayout(this);
-        pad.setBackgroundColor(CARD);
-
-        TextView hint = new TextView(this);
-        hint.setText("swipe  \u2190  next     \u00b7     prev  \u2192");
-        hint.setTextColor(MUTED);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        hint.setGravity(Gravity.CENTER);
-        pad.addView(hint, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout pad = Ui.pad(this);
+        pad.addView(Ui.padContent(this), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
 
         final float[] downX = new float[1];
         final float[] downY = new float[1];
-        final int threshold = dp(SWIPE_THRESHOLD_DP);
+        final int threshold = Ui.dp(this, SWIPE_THRESHOLD_DP);
 
         pad.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
@@ -425,7 +418,7 @@ public class ReadAlongActivity extends Activity {
                     if (Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                         turnPage(dx < 0);
-                    } else if (Math.abs(dx) < dp(16) && Math.abs(dy) < dp(16)) {
+                    } else if (Math.abs(dx) < Ui.dp(this, 16) && Math.abs(dy) < Ui.dp(this, 16)) {
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                         turnPage(event.getX() > v.getWidth() / 2f);
                     }
@@ -445,7 +438,7 @@ public class ReadAlongActivity extends Activity {
     }
 
     private void status(String text) {
-        statusLabel.setTextColor(MUTED);
+        statusLabel.setTextColor(Ui.MUTED);
         statusLabel.setText(text == null ? "" : text);
     }
 
@@ -457,7 +450,7 @@ public class ReadAlongActivity extends Activity {
     }
 
     private void errorStatus(String message) {
-        statusLabel.setTextColor(ERROR);
+        statusLabel.setTextColor(Ui.ERROR);
         statusLabel.setText(message);
     }
 
@@ -537,7 +530,7 @@ public class ReadAlongActivity extends Activity {
         bookTitle = loaded.title;
         bookDir = audio.getParentFile();
         bookLabel.setText(loaded.title);
-        pageLabel.setText("Page " + page.page + " / " + page.pages);
+        setPage(page.page, page.pages);
         playButton.setEnabled(true);
         // A local copy exists now, so it can be deleted to free space.
         deleteButton.setVisibility(View.VISIBLE);
@@ -586,13 +579,23 @@ public class ReadAlongActivity extends Activity {
         bookDir = dir;
         deleteButton.setVisibility(View.GONE);
         downloadArea.setVisibility(View.VISIBLE);
-        downloadBar.setVisibility(View.GONE);
+        showBar(false);
         bookLabel.setText(title);
-        pageLabel.setText("");
+        pageText = "";
+        updateMeta();
         sentenceLabel.setText("");
         playButton.setText("Play");
         playButton.setEnabled(false);
         refreshCatalog();
+    }
+
+    /**
+     * The transfer bar and its card are one visual unit, so they are toggled
+     * together; showing the card alone would leave an empty panel on screen.
+     */
+    private void showBar(boolean visible) {
+        downloadBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        downloadCard.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
     /** Reads the lab's index and resolves the current book's slug in it. */
@@ -604,7 +607,7 @@ public class ReadAlongActivity extends Activity {
         pending = null;
         downloadButton.setText("Checking the catalog...");
         downloadButton.setEnabled(false);
-        downloadBar.setVisibility(View.GONE);
+        showBar(false);
         status("Checking the audiobook catalog...");
         net.execute(() -> {
             List<AudiobookCatalog.Entry> books;
@@ -672,7 +675,7 @@ public class ReadAlongActivity extends Activity {
         downloading = true;
         reportedPercent = -2;
         downloadButton.setEnabled(false);
-        downloadBar.setVisibility(View.VISIBLE);
+        showBar(true);
         downloadBar.setIndeterminate(true);
         status("Downloading...");
         net.execute(() -> {
@@ -727,7 +730,7 @@ public class ReadAlongActivity extends Activity {
             // next visit will find them; touching views here would crash.
             return;
         }
-        downloadBar.setVisibility(View.GONE);
+        showBar(false);
         downloadArea.setVisibility(View.GONE);
         downloadButton.setEnabled(true);
         pending = null;
@@ -742,7 +745,7 @@ public class ReadAlongActivity extends Activity {
         if (released) {
             return;
         }
-        downloadBar.setVisibility(View.GONE);
+        showBar(false);
         downloadButton.setVisibility(View.VISIBLE);
         downloadButton.setText("Retry");
         downloadButton.setEnabled(true);
@@ -871,7 +874,7 @@ public class ReadAlongActivity extends Activity {
         startUnit = range.firstUnit;
         endUnit = Math.max(range.firstUnit, range.lastUnit);
         lastPage = page.page;
-        pageLabel.setText("Page " + page.page + " / " + page.pages);
+        setPage(page.page, page.pages);
 
         long startMs = alignment.units.get(startUnit).startMs();
 
@@ -1132,7 +1135,7 @@ public class ReadAlongActivity extends Activity {
         status("Page check failed (" + failures + "/" + MAX_FAILURES + "): " + detail);
         if (failures >= MAX_FAILURES) {
             halt();
-            statusLabel.setTextColor(ERROR);
+            statusLabel.setTextColor(Ui.ERROR);
             statusLabel.setText("Stopped after " + MAX_FAILURES
                     + " failed page checks: " + detail);
             playButton.setText("Play");
@@ -1149,7 +1152,7 @@ public class ReadAlongActivity extends Activity {
         status("Page turn failed (" + failures + "/" + MAX_FAILURES + "): " + detail);
         if (failures >= MAX_FAILURES) {
             halt();
-            statusLabel.setTextColor(ERROR);
+            statusLabel.setTextColor(Ui.ERROR);
             statusLabel.setText("Stopped after " + MAX_FAILURES
                     + " failed page turns: " + detail);
             playButton.setText("Play");
@@ -1179,7 +1182,7 @@ public class ReadAlongActivity extends Activity {
     private void cycleSpeed() {
         speed = SPEEDS[(speedIndex(speed) + 1) % SPEEDS.length];
         prefs.edit().putFloat(KEY_SPEED, speed).apply();
-        updateSpeedButton();
+        updateMeta();
         // Applied only while playing: on some devices setPlaybackParams on a
         // paused player resumes it, which would make the button start audio.
         // Otherwise the rate is applied by the next start or seek.
@@ -1197,7 +1200,7 @@ public class ReadAlongActivity extends Activity {
      */
     private void applySpeed() {
         if (player == null) {
-            updateSpeedButton();
+            updateMeta();
             return;
         }
         try {
@@ -1216,19 +1219,47 @@ public class ReadAlongActivity extends Activity {
                 // the player is being torn down; the default is already 1.0x
             }
         }
-        updateSpeedButton();
+        updateMeta();
     }
 
-    private void updateSpeedButton() {
-        if (speedButton == null) {
+    private void setPage(int page, int pages) {
+        pageText = "p. " + page + "/" + pages;
+        updateMeta();
+    }
+
+    /**
+     * One quiet line for the numbers: page, rate and current words per minute.
+     *
+     * <p>The rate is the only interactive part, so it is underlined; tapping
+     * the line cycles it, which replaces the separate speed button without
+     * hiding the setting.
+     */
+    private void updateMeta() {
+        if (metaLabel == null) {
             return;
         }
-        String label = labelFor(speed);
+        String rate = labelFor(speed);
         // wordsPerMinute is the file's own pace at 1.0x; what the reader wants to
         // know is how fast it is going *now*, so scale it by the current rate.
         int base = alignment == null ? 0 : alignment.wordsPerMinute;
         int wpm = base > 0 ? Math.round(base * speed) : 0;
-        speedButton.setText(wpm > 0 ? label + " \u00b7 ~" + wpm + " wpm" : label);
+
+        StringBuilder line = new StringBuilder();
+        if (!pageText.isEmpty()) {
+            line.append(pageText);
+        }
+        if (wpm > 0) {
+            if (line.length() > 0) {
+                line.append("  \u00b7  ");
+            }
+            line.append("~").append(wpm).append(" wpm at ").append(rate);
+        } else if (line.length() == 0) {
+            line.append(rate);
+        }
+        metaLabel.setText(line);
+        if (rateButton != null) {
+            rateButton.setText(rate);
+        }
     }
 
     private static String labelFor(float value) {
@@ -1271,10 +1302,6 @@ public class ReadAlongActivity extends Activity {
         } catch (IllegalStateException e) {
             return -1;
         }
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     /** Whole decimal megabytes; 0 reads as "unknown" rather than "0 MB". */

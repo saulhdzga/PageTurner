@@ -3,13 +3,11 @@ package dev.pageturner.app;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
-import android.graphics.Typeface;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -46,12 +44,6 @@ public class MainActivity extends Activity {
     private static final String KEY_IP = "kindle_ip";
     private static final String KEY_TOUCH_MODE = "touch_mode";
 
-    private static final int BG = 0xFF111111;
-    private static final int CARD = 0xFF1C1C20;
-    private static final int TEXT = 0xFFEEEEEE;
-    private static final int MUTED = 0xFF888888;
-    private static final int ACCENT = 0xFF2D4A6B;
-
     private static final int SWIPE_THRESHOLD_DP = 56;
 
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -67,8 +59,11 @@ public class MainActivity extends Activity {
     private TextView statusLabel;
     private LinearLayout deviceList;
     private LinearLayout mainArea;
-    private Button modeButton;
+    /** Current value of the two-line mode cell in the action row. */
+    private TextView modeValue;
     private Button readAlongButton;
+    /** The swipe surface currently shown, or null in button mode. */
+    private View padView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -146,120 +141,141 @@ public class MainActivity extends Activity {
                 .build());
 
         mediaSession.setActive(true);
-        mediaLabel.setText("Media session: active");
+        mediaLabel.setText("media session active");
     }
 
     private void onMediaCommand(String name, String pageCommand) {
-        ui.post(() -> mediaLabel.setText("Media: " + name));
+        ui.post(() -> mediaLabel.setText("media: " + name));
         turn(pageCommand);
     }
 
     // ---------------------------------------------------------------- UI
 
     private View buildUi() {
-        int pad = dp(16);
+        int pad = Ui.dp(this, Ui.PAD);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+        root.setBackgroundColor(Ui.BG);
 
+        // Header: identity on the left, the device it is paired with on the
+        // right, so the address answers "what am I controlling?" at a glance.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(pad, dp(12), pad, dp(4));
+        header.setPadding(pad, Ui.dp(this, 20), pad, 0);
 
-        TextView title = new TextView(this);
-        title.setText("PageTurner");
-        title.setTextColor(TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(title, new LinearLayout.LayoutParams(0,
+        header.addView(Ui.display(this, "PageTurner"), new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        deviceLabel = new TextView(this);
-        deviceLabel.setTextColor(MUTED);
-        deviceLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        deviceLabel = Ui.pill(this, "no device");
         header.addView(deviceLabel);
 
         root.addView(header);
 
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.setGravity(Gravity.CENTER_VERTICAL);
-        controls.setPadding(pad, 0, pad, dp(6));
+        // The media session is plumbing, not an action. One micro line under the
+        // address, with a dot that carries the state instead of a full sentence.
+        mediaLabel = Ui.micro(this, "");
+        LinearLayout mediaRow = new LinearLayout(this);
+        mediaRow.setOrientation(LinearLayout.HORIZONTAL);
+        mediaRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        mediaRow.setPadding(pad, Ui.dp(this, 8), pad, 0);
 
-        Button scanButton = new Button(this);
-        scanButton.setText("Scan");
-        scanButton.setAllCaps(false);
-        scanButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        View mediaDot = Ui.dot(this, Ui.OK);
+        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 8), Ui.dp(this, 8));
+        dotParams.rightMargin = Ui.dp(this, 6);
+        mediaRow.addView(mediaDot, dotParams);
+        mediaRow.addView(mediaLabel);
+
+        root.addView(mediaRow);
+
+        // Three equally sized secondary actions. They share one row and one
+        // height so none of them reads as more important than the others.
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(pad, Ui.dp(this, 16), pad, 0);
+
+        Button scanButton = Ui.secondaryButton(this, "Scan");
         scanButton.setOnClickListener(v -> scan());
-        controls.addView(scanButton, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(scanButton, actionParams(0));
 
-        modeButton = new Button(this);
-        modeButton.setAllCaps(false);
-        modeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        modeButton.setOnClickListener(v -> toggleMode());
-        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        modeParams.leftMargin = dp(8);
-        controls.addView(modeButton, modeParams);
+        actions.addView(buildModeCell(), actionParams(Ui.GAP));
 
-        Button libraryButton = new Button(this);
-        libraryButton.setText("Library");
-        libraryButton.setAllCaps(false);
-        libraryButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        Button libraryButton = Ui.secondaryButton(this, "Library");
         libraryButton.setOnClickListener(v ->
                 startActivity(new android.content.Intent(this, LibraryActivity.class)));
-        LinearLayout.LayoutParams libParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        libParams.leftMargin = dp(8);
-        controls.addView(libraryButton, libParams);
+        actions.addView(libraryButton, actionParams(Ui.GAP));
 
-        root.addView(controls);
+        root.addView(actions);
 
+        // The one primary action of this screen: go and listen.
         LinearLayout readAlongRow = new LinearLayout(this);
-        readAlongRow.setPadding(pad, 0, pad, dp(6));
+        readAlongRow.setPadding(pad, Ui.dp(this, Ui.GAP), pad, 0);
 
-        readAlongButton = new Button(this);
-        readAlongButton.setText("Read along");
-        readAlongButton.setAllCaps(false);
-        readAlongButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        readAlongButton = Ui.primaryButton(this, "Read along");
         readAlongButton.setOnClickListener(v -> openReadAlong());
         readAlongRow.addView(readAlongButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52)));
 
         root.addView(readAlongRow);
-
-        mediaLabel = new TextView(this);
-        mediaLabel.setTextColor(MUTED);
-        mediaLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        mediaLabel.setPadding(pad, 0, pad, dp(6));
-        root.addView(mediaLabel);
 
         deviceList = new LinearLayout(this);
         deviceList.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams listParams =
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-        listParams.setMargins(pad, 0, pad, 0);
+        listParams.setMargins(pad, Ui.dp(this, Ui.GAP), pad, 0);
         root.addView(deviceList, listParams);
 
         mainArea = new LinearLayout(this);
         mainArea.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams mainParams =
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        mainParams.setMargins(pad, dp(6), pad, dp(4));
+        mainParams.setMargins(pad, Ui.dp(this, Ui.SECTION), pad, Ui.dp(this, Ui.GAP));
         root.addView(mainArea, mainParams);
 
-        statusLabel = new TextView(this);
-        statusLabel.setTextColor(MUTED);
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        statusLabel = Ui.label(this, "");
         statusLabel.setGravity(Gravity.CENTER);
-        statusLabel.setPadding(pad, 0, pad, dp(14));
+        statusLabel.setPadding(pad, 0, pad, Ui.dp(this, 16));
         root.addView(statusLabel);
 
         return root;
+    }
+
+    private LinearLayout.LayoutParams actionParams(int startGapDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                0, Ui.dp(this, 52), 1f);
+        params.leftMargin = Ui.dp(this, startGapDp);
+        return params;
+    }
+
+    /**
+     * The mode toggle as a two-line secondary cell.
+     *
+     * <p>Three buttons of equal width on a 360 dp screen leave about 77 dp for
+     * text; "Mode: Buttons" at 15 sp needs more than that and would truncate.
+     * A micro caption plus the value keeps the row equal-height and reads
+     * faster than a label/value string.
+     */
+    private View buildModeCell() {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setBackground(Ui.secondarySurface(this));
+        cell.setClickable(true);
+        cell.setFocusable(true);
+        cell.setOnClickListener(v -> toggleMode());
+
+        TextView caption = Ui.micro(this, "mode");
+        caption.setGravity(Gravity.CENTER);
+        cell.addView(caption);
+
+        modeValue = Ui.title(this, "");
+        modeValue.setGravity(Gravity.CENTER);
+        cell.addView(modeValue);
+
+        return cell;
     }
 
     /** Rebuilds the button/pad area; called on start and on rotation. */
@@ -268,7 +284,8 @@ public class MainActivity extends Activity {
             return;
         }
         mainArea.removeAllViews();
-        modeButton.setText(touchMode ? "Mode: Touch" : "Mode: Buttons");
+        padView = null;
+        modeValue.setText(touchMode ? "Touch" : "Buttons");
 
         // Without explicit MATCH_PARENT params the child measures to WRAP_CONTENT,
         // so the weighted buttons collapse instead of filling the area.
@@ -290,8 +307,10 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
 
-        Button prev = bigButton("↑  Prev", CARD);
-        Button next = bigButton("Next  ↓", ACCENT);
+        // The two keys are a pair, so they share the secondary surface. The
+        // accent belongs to "Read along", the one primary action above them.
+        Button prev = Ui.secondaryButton(this, "\u2191  Prev");
+        Button next = Ui.secondaryButton(this, "Next  \u2193");
         prev.setOnClickListener(v -> turn(Protocol.CMD_PREV));
         next.setOnClickListener(v -> turn(Protocol.CMD_NEXT));
 
@@ -303,7 +322,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            np.leftMargin = dp(12);
+            np.leftMargin = Ui.dp(this, Ui.GAP);
             row.addView(prev, lp);
             row.addView(next, np);
         } else {
@@ -311,7 +330,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            np.topMargin = dp(12);
+            np.topMargin = Ui.dp(this, Ui.GAP);
             row.addView(prev, lp);
             row.addView(next, np);
         }
@@ -324,21 +343,19 @@ public class MainActivity extends Activity {
      * either way.
      */
     private View buildSwipePad() {
-        FrameLayout pad = new FrameLayout(this);
-        pad.setBackgroundColor(CARD);
+        FrameLayout pad = Ui.pad(this);
+        padView = pad;
 
-        TextView hint = new TextView(this);
-        hint.setText("swipe  ←  next     ·     prev  →");
-        hint.setTextColor(MUTED);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        hint.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        pad.addView(hint, hp);
+        // Two columns, each an arrow over its page direction. The arrows are
+        // much larger than the labels because the gesture is the message; the
+        // caption below names the other way to use the same surface.
+        pad.addView(Ui.padContent(this), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
 
         final float[] downX = new float[1];
         final float[] downY = new float[1];
-        final int threshold = dp(SWIPE_THRESHOLD_DP);
+        final int threshold = Ui.dp(this, SWIPE_THRESHOLD_DP);
 
         pad.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
@@ -352,7 +369,7 @@ public class MainActivity extends Activity {
                     if (Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                         turn(dx < 0 ? Protocol.CMD_NEXT : Protocol.CMD_PREV);
-                    } else if (Math.abs(dx) < dp(16) && Math.abs(dy) < dp(16)) {
+                    } else if (Math.abs(dx) < Ui.dp(this, 16) && Math.abs(dy) < Ui.dp(this, 16)) {
                         // tap: right half = next, left half = prev
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                         turn(event.getX() > v.getWidth() / 2f
@@ -367,16 +384,6 @@ public class MainActivity extends Activity {
         return pad;
     }
 
-    private Button bigButton(String text, int color) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        b.setTextColor(TEXT);
-        b.setBackgroundColor(color);
-        return b;
-    }
-
     private void toggleMode() {
         touchMode = !touchMode;
         prefs.edit().putBoolean(KEY_TOUCH_MODE, touchMode).apply();
@@ -384,12 +391,17 @@ public class MainActivity extends Activity {
     }
 
     private void refreshDeviceUi() {
-        deviceLabel.setText(target == null ? "no device" : target);
         boolean ready = target != null;
+        // A MUTED dot only when there is an address; "no device" needs no
+        // decoration, and the pill is already the quietest element in the row.
+        deviceLabel.setText(ready ? "\u25CF  " + target : "no device");
         readAlongButton.setEnabled(ready);
         setEnabledRecursive(mainArea, ready);
-        if (mainArea != null) {
-            mainArea.setAlpha(ready ? 1f : 0.35f);
+        // The buttons carry their own disabled fill. The pad has no state
+        // drawable, so dimming is the only honest way to show it cannot turn
+        // pages yet.
+        if (padView != null) {
+            padView.setAlpha(ready ? 1f : 0.6f);
         }
     }
 
@@ -438,15 +450,16 @@ public class MainActivity extends Activity {
     }
 
     private View deviceRow(String ip) {
-        TextView row = new TextView(this);
-        row.setText(ip);
-        row.setTextColor(TEXT);
-        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        row.setPadding(dp(14), dp(10), dp(14), dp(10));
-        row.setBackgroundColor(CARD);
+        TextView row = Ui.body(this, ip);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(Ui.dp(this, 52));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        // Rows are buttons too: the pressed fill is what makes a naked surface
+        // feel selectable without adding an icon or a chevron.
+        row.setBackground(Ui.tappableCard(this, 14));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.bottomMargin = dp(8);
+        p.bottomMargin = Ui.dp(this, 8);
         row.setLayoutParams(p);
         row.setOnClickListener(v -> {
             select(ip);
@@ -507,9 +520,5 @@ public class MainActivity extends Activity {
             // fall through
         }
         return null;
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 }
