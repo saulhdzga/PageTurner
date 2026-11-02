@@ -44,4 +44,7 @@ android {
 dependencies {
     implementation(project(":core"))
     implementation(project(":band"))
+    // Only for FileProvider: the screenshot viewer needs a granted content://
+    // URI, and file:// is rejected by the platform on API 24+.
+    implementation("androidx.core:core:1.12.0")
 }

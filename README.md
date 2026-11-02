@@ -65,4 +65,5 @@ adb install -r build/PageTurner-debug.apk
 - [x] Web remote (lab relay) — `apps/web/` prototype, works
 - [x] Android remote app: page turns, CWA library, download-on-demand
       audiobooks, and read-along playback synced to the page on screen
+- [x] Screenshot sharing: Kindle -> lab (`/shots`) -> phone
 - [ ] Mi Band bridge

@@ -1,12 +1,16 @@
 package dev.pageturner.app;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -18,11 +22,15 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.IOException;
 import java.net.NetworkInterface;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import androidx.core.content.FileProvider;
 
 import dev.pageturner.core.Protocol;
 
@@ -63,6 +71,10 @@ public class SettingsActivity extends Activity {
     private TextView horizontalCell;
     private TextView verticalCell;
 
+    private LinearLayout shotsList;
+    private TextView shotsStatus;
+    private boolean shotsLoading;
+
     /** True while the code itself rewrites the address field. */
     private boolean suppressAddressWatch;
     private boolean scanning;
@@ -75,6 +87,7 @@ public class SettingsActivity extends Activity {
         setContentView(buildUi());
         refreshAddress();
         refreshAxis();
+        loadShots();
     }
 
     @Override
@@ -116,6 +129,9 @@ public class SettingsActivity extends Activity {
 
         root.addView(sectionLabel("Calibre (CWA)", pad));
         root.addView(cwaCard(pad));
+
+        root.addView(sectionLabel("Screenshots", pad));
+        root.addView(shotsCard(pad));
 
         // Trailing space so the last field is not flush against the screen edge
         // once the keyboard pushes the content up.
@@ -396,6 +412,158 @@ public class SettingsActivity extends Activity {
         hint.setPadding(0, Ui.dp(this, 8), 0, 0);
         card.addView(hint);
         return card;
+    }
+
+    // ----------------------------------------------------------- screenshots
+
+    /**
+     * What the Kindle has shared with the lab, newest first.
+     *
+     * <p>This section is intentionally independent of the audiobook catalog:
+     * same host, different route, different auth. Tapping a row downloads the
+     * PNG and hands it to whatever image viewer the phone has.
+     */
+    private View shotsCard(int pad) {
+        LinearLayout card = card(pad);
+        card.addView(Ui.micro(this, "LATEST FROM THE KINDLE"));
+
+        shotsStatus = Ui.micro(this, "");
+        shotsStatus.setPadding(0, Ui.dp(this, 8), 0, 0);
+        shotsStatus.setTextColor(Ui.MUTED);
+        card.addView(shotsStatus);
+
+        shotsList = new LinearLayout(this);
+        shotsList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        listParams.topMargin = Ui.dp(this, 8);
+        card.addView(shotsList, listParams);
+
+        Button refresh = Ui.secondaryButton(this, "Refresh");
+        LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52));
+        refreshParams.topMargin = Ui.dp(this, 12);
+        refresh.setOnClickListener(v -> loadShots());
+        card.addView(refresh, refreshParams);
+
+        TextView hint = Ui.micro(this,
+                "Screenshots the Kindle shared over /shots. Reads are public; the device "
+                        + "authenticates the upload with its own token.");
+        hint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(hint);
+        return card;
+    }
+
+    private void loadShots() {
+        if (shotsLoading) {
+            return;
+        }
+        final String base = prefs.getString(KEY_CWA_URL, "");
+        if (base == null || base.trim().isEmpty()) {
+            setShotsStatus("Set the CWA URL above to list screenshots", true);
+            return;
+        }
+        shotsLoading = true;
+        setShotsStatus("loading...", false);
+        net.execute(() -> {
+            List<ShotCatalog.Entry> shots;
+            try {
+                shots = ShotCatalog.fetch(base);
+            } catch (IOException e) {
+                ui.post(() -> {
+                    shotsLoading = false;
+                    setShotsStatus("cannot reach the lab: " + e.getMessage(), true);
+                });
+                return;
+            }
+            ui.post(() -> {
+                shotsLoading = false;
+                renderShots(base, shots);
+            });
+        });
+    }
+
+    private void renderShots(String base, List<ShotCatalog.Entry> shots) {
+        if (shotsList == null) {
+            return;
+        }
+        shotsList.removeAllViews();
+        if (shots.isEmpty()) {
+            setShotsStatus("No screenshots yet", false);
+            return;
+        }
+        setShotsStatus(shots.size() + (shots.size() == 1 ? " screenshot" : " screenshots"), false);
+        for (ShotCatalog.Entry shot : shots) {
+            shotsList.addView(shotRow(base, shot));
+        }
+    }
+
+    private View shotRow(String base, ShotCatalog.Entry shot) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
+                Ui.dp(this, 16), Ui.dp(this, 12));
+        row.setBackground(Ui.tappableCard(this, 14));
+
+        TextView name = Ui.title(this, shot.name);
+        // Screenshot names are long and end in the timestamp that distinguishes
+        // them, so the middle is what can be dropped.
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        row.addView(name);
+
+        TextView meta = Ui.micro(this, shot.sizeLabel() + "  ·  " + shot.timeLabel());
+        meta.setPadding(0, Ui.dp(this, 4), 0, 0);
+        row.addView(meta);
+
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = Ui.dp(this, 8);
+        row.setLayoutParams(params);
+        row.setOnClickListener(v -> openShot(base, shot));
+        return row;
+    }
+
+    private void openShot(String base, ShotCatalog.Entry shot) {
+        setShotsStatus("downloading " + shot.name + "...", false);
+        net.execute(() -> {
+            File file;
+            try {
+                file = ShotCatalog.download(base, shot.name, new File(getCacheDir(), "shots"));
+            } catch (IOException e) {
+                ui.post(() -> setShotsStatus("download failed: " + e.getMessage(), true));
+                return;
+            }
+            ui.post(() -> {
+                setShotsStatus("opened " + shot.name, false);
+                showImage(file);
+            });
+        });
+    }
+
+    /** Hands the file to the system viewer through a grant-scoped content URI. */
+    private void showImage(File file) {
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
+            Intent intent = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "image/png")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            setShotsStatus("no image viewer installed", true);
+        } catch (IllegalArgumentException e) {
+            // The provider rejects a path outside its declared roots; that is a
+            // bug, and saying so beats a crash in a settings screen.
+            setShotsStatus("cannot open the file: " + e.getMessage(), true);
+        }
+    }
+
+    private void setShotsStatus(String text, boolean error) {
+        if (shotsStatus == null) {
+            return;
+        }
+        shotsStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
+        shotsStatus.setText(text == null ? "" : text);
     }
 
     private void prefField(LinearLayout card, String caption, String hint, String key,

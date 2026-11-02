@@ -18,6 +18,56 @@
 
 local hook_calls = 0
 
+-- The harness also exercises the screenshot path and upload. Those need a
+-- mutable settings table, a fake filesystem and a fake HTTP client, because a
+-- stock interpreter has neither KOReader's lfs nor LuaSocket's HTTP stack.
+local settings = {}
+local SHOT_DIR = "/tmp/pageturn-shots-test"
+local shot_sizes = {}
+local shot_mtimes = {}
+
+local function fake_dir_iter(state, _)
+    state.i = state.i + 1
+    return state.names[state.i]
+end
+
+local fake_lfs = {
+    dir = function(path)
+        if path ~= SHOT_DIR then
+            return nil, "not found"
+        end
+        local names = {}
+        for name in pairs(shot_sizes) do
+            names[#names + 1] = name
+        end
+        table.sort(names)
+        return fake_dir_iter, { i = 0, names = names }
+    end,
+    attr = function(path)
+        local name = path:match("([^/]+)$")
+        if shot_sizes[name] == nil then
+            return nil
+        end
+        return { size = shot_sizes[name], modification = shot_mtimes[name] or 0 }
+    end,
+}
+
+local requested = nil
+local function fake_request(request)
+    requested = request
+    return 1, 201, {}
+end
+
+package.loaded["libs/libkoreader-lfs"] = fake_lfs
+package.loaded["datastorage"] = {
+    getFullDataDir = function() return "/mnt/us/koreader" end,
+}
+package.loaded["ltn12"] = {
+    source = { string = function(s) return s end },
+}
+package.loaded["socket.http"] = { request = fake_request }
+package.loaded["ssl.https"] = { request = fake_request }
+
 local UIManager = {
     event_hook = {
         execute = function(_, name)
@@ -51,8 +101,10 @@ package.loaded["gettext"] = function(s) return s end
 package.loaded["apps/reader/readerui"] = { instance = reader }
 
 G_reader_settings = {
-    readSetting = function() return nil end,
-    isTrue = function() return false end,
+    readSetting = function(_, key) return settings[key] end,
+    saveSetting = function(_, key, value) settings[key] = value end,
+    delSetting = function(_, key) settings[key] = nil end,
+    isTrue = function(_, key) return settings[key] == true end,
 }
 
 local PageTurn = dofile("main.lua")
@@ -146,6 +198,118 @@ reader.document = nil
 local missing, missing_err = plugin:pageTextJson()
 check("no document replies an error", missing == nil and missing_err == "no document")
 reader.document = saved
+
+-- --------------------------------------------------------------- shots path
+
+-- Exactly what frontend/ui/widget/screenshoter.lua resolves: the setting wins,
+-- otherwise the data dir + /screenshots.
+settings["screenshot_dir"] = nil
+check("screenshot dir defaults to the data dir",
+    plugin:screenshotDir() == "/mnt/us/koreader/screenshots")
+settings["screenshot_dir"] = "/mnt/us/shots/"
+check("configured screenshot dir wins and loses its trailing slash",
+    plugin:screenshotDir() == "/mnt/us/shots")
+
+-- ------------------------------------------------------- shots filesystem
+
+os.execute("mkdir -p " .. SHOT_DIR)
+os.execute("rm -f " .. SHOT_DIR .. "/*")
+settings["screenshot_dir"] = SHOT_DIR
+
+local function write_shot(name, body)
+    local handle = io.open(SHOT_DIR .. "/" .. name, "wb")
+    handle:write(body)
+    handle:close()
+    shot_sizes[name] = #body
+    shot_mtimes[name] = 100
+end
+
+write_shot("old.png", "old")
+write_shot("new.png", "newest")
+shot_mtimes["old.png"] = 100
+shot_mtimes["new.png"] = 200
+-- Not a PNG: must not appear in the list, let alone be shared.
+shot_sizes["notes.txt"] = 5
+shot_mtimes["notes.txt"] = 300
+
+local shots_json, shots_err = plugin:shotsJson()
+check("shots lists the directory", shots_json ~= nil and shots_err == nil)
+check("shots reports the newest first",
+    shots_json and shots_json:find('"new.png"') < shots_json:find('"old.png"'))
+check("shots skips non-png files", shots_json and shots_json:find("notes.txt") == nil)
+check("shots reports sizes", shots_json and shots_json:find('"bytes":6') ~= nil)
+
+-- ------------------------------------------------------------- sanitisation
+
+local sanitised_names = {
+    { "plain.png", true },
+    { "Screenshot_2026-11-02_213000.png", true },
+    { "../escape.png", false },
+    { "sub/dir.png", false },
+    { "sub\\dir.png", false },
+    { "notes.txt", false },
+    { ".hidden.png", false },
+    { "bad:name.png", false },
+    { "..", false },
+}
+for _, case in ipairs(sanitised_names) do
+    requested, replied = nil, nil
+    settings["pageturn_share_token"] = "token"
+    plugin:handleCommand("share " .. case[1])
+    if case[2] then
+        check("sanitisation accepts " .. case[1],
+            tostring(replied):match("^error: bad screenshot name") == nil)
+    else
+        check("sanitisation rejects " .. case[1],
+            tostring(replied):match("^error: bad screenshot name") ~= nil and requested == nil)
+    end
+end
+
+-- --------------------------------------------------------------- refusals
+
+-- No token: refuse before reading anything or opening a socket.
+requested, replied = nil, nil
+settings["pageturn_share_token"] = nil
+settings["pageturn_share_url"] = "https://lab.example"
+plugin:handleCommand("share new.png")
+check("share without a token is refused",
+    replied == "error: share token not configured" and requested == nil)
+
+-- A missing file is an error, not a raise that kills the poll loop.
+requested, replied = nil, nil
+settings["pageturn_share_token"] = "token"
+plugin:handleCommand("share missing.png")
+check("share of a missing file reports an error",
+    replied == "error: not found: missing.png" and requested == nil)
+
+-- ---------------------------------------------------------------- upload
+
+requested, replied = nil, nil
+plugin:handleCommand("share new.png")
+check("share uploads the named file", replied == "ok: new.png")
+check("share POSTs to /shots/", requested and requested.url == "https://lab.example/shots/")
+check("share uses POST", requested and requested.method == "POST")
+check("share sends the token header",
+    requested and requested.headers["X-PageTurn-Token"] == "token")
+check("share sends the filename header",
+    requested and requested.headers["X-Filename"] == "new.png")
+check("share sends the file body", requested and requested.source == "newest")
+check("share does not follow redirects", requested and requested.redirect == false)
+
+-- `last` picks the newest file in the directory.
+requested, replied = nil, nil
+plugin:handleCommand("share last")
+check("share last uploads the newest screenshot",
+    replied == "ok: new.png" and requested and requested.headers["X-Filename"] == "new.png")
+
+-- The cwasync server is the fallback host, so the device needs one less key.
+requested, replied = nil, nil
+settings["pageturn_share_url"] = nil
+settings["cwasync"] = { server = "https://books.example.dev/" }
+plugin:handleCommand("share old.png")
+check("share falls back to the cwasync server",
+    replied == "ok: old.png"
+        and requested and requested.url == "https://books.example.dev/shots/")
 
 if failed > 0 then
     print(string.format("%d check(s) failed", failed))

@@ -4,6 +4,7 @@ local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
 local socket = require("socket")
+local ltn12 = require("ltn12")
 local _ = require("gettext")
 
 --[[
@@ -24,8 +25,15 @@ local _ = require("gettext")
       list                -> JSON array of recent books (reading history)
       ls [path]           -> JSON array of installed documents
       open <path>         -> "ok:<api>" or "error: <reason>"
+      shots               -> JSON array of screenshots ({name, bytes})
+      share <name|last>   -> "ok: <name>" or "error: <reason>"
       diag                -> JSON describing which UI APIs exist
       help                -> command summary
+
+    Screenshots go to the lab over HTTPS with a shared token, because the
+    device has no Cloudflare Access credentials. The upload route (/shots*) is
+    public for reads and token-gated for writes; see docs/protocol.md and
+    ops/shots/README.md for the tradeoff.
 
     Every handler is pcall-wrapped and the scheduled tick never raises: an
     error inside a UIManager task takes the whole application down.
@@ -35,10 +43,14 @@ local DEFAULT_PORT = 9099
 local POLL_INTERVAL = 0.1
 local MAX_HISTORY = 20
 local MAX_DOCUMENTS = 200
+local MAX_SCREENSHOTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
+-- KOReader's data directory on a Kindle. Only a fallback: DataStorage knows
+-- the real one, and the screenshoter honours an explicit screenshot_dir.
+local DEFAULT_DATA_DIR = "/mnt/us/koreader"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-01-cwa14"
+local PLUGIN_VERSION = "2026-11-02-shots1"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -878,6 +890,222 @@ function PageTurn:fetchBook(argument)
     return true, "saved " .. finalName
 end
 
+-- ---------------------------------------------------- screenshots / share
+
+-- KOReader resolves screenshots in frontend/ui/widget/screenshoter.lua:
+-- G_reader_settings["screenshot_dir"] when set (it trims a trailing slash),
+-- otherwise DataStorage:getFullDataDir() .. "/screenshots". The screenshoter
+-- also calls util.makePath on the configured value, which creates it; a read
+-- command must not create directories, so a stale configured path simply lists
+-- as empty here instead of being repaired.
+local DataStorage = nil
+local function getDataStorage()
+    if DataStorage ~= nil then
+        return DataStorage or nil
+    end
+    local ok, module = pcall(require, "datastorage")
+    DataStorage = (ok and module) or false
+    return DataStorage or nil
+end
+
+function PageTurn:screenshotDir()
+    local configured = G_reader_settings:readSetting("screenshot_dir")
+    if type(configured) == "string" and configured ~= "" then
+        return (configured:gsub("/+$", ""))
+    end
+    local data = getDataStorage()
+    local full = data and try(function() return data:getFullDataDir() end, nil)
+    if type(full) ~= "string" or full == "" then
+        full = DEFAULT_DATA_DIR
+    end
+    return (full:gsub("/+$", "")) .. "/screenshots"
+end
+
+-- Mirrors the receiver's rule (ops/shots/receiver.py): one path segment, a
+-- .png extension, the same character set both sides accept. Anything else is
+-- refused rather than silently renamed, so a typo cannot upload the wrong file.
+local function safeShotName(name)
+    if type(name) ~= "string" then
+        return nil
+    end
+    name = name:gsub("^%s+", ""):gsub("%s+$", "")
+    if name == "" or name == "." or name == ".." then
+        return nil
+    end
+    if name:find("[/\\]") then
+        return nil
+    end
+    if name:match("^%.") then
+        return nil
+    end
+    if not name:lower():match("%.png$") then
+        return nil
+    end
+    if name:find("[^%w%._%(%)%- ]") then
+        return nil
+    end
+    if #name > 180 then
+        return nil
+    end
+    return name
+end
+
+-- Newest first. Every screenshot is statted, which is acceptable here: this is
+-- one flat directory, not the library tree where statting every entry made `ls`
+-- take 45 seconds.
+function PageTurn:screenshots(limit)
+    local dir = self:screenshotDir()
+    local lfs = getLfs()
+    if not lfs or type(lfs.dir) ~= "function" then
+        return nil, "no filesystem api"
+    end
+    local ok, iter, dir_obj = pcall(lfs.dir, dir)
+    if not ok or type(iter) ~= "function" then
+        return nil, "cannot read " .. dir
+    end
+    local stat = lfs.attr or lfs.attributes
+    local out = {}
+    for entry in iter, dir_obj do
+        local name = safeShotName(entry)
+        if name then
+            local path = dir .. "/" .. name
+            local bytes = 0
+            local modified = 0
+            if type(stat) == "function" then
+                local statOk, attrs = pcall(stat, path)
+                if statOk and type(attrs) == "table" then
+                    bytes = tonumber(attrs.size) or 0
+                    modified = tonumber(attrs.modification) or 0
+                end
+            end
+            out[#out + 1] = { name = name, bytes = bytes, modified = modified }
+            if #out >= (limit or MAX_SCREENSHOTS) then
+                break
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.modified ~= b.modified then
+            return a.modified > b.modified
+        end
+        return a.name > b.name
+    end)
+    return out
+end
+
+function PageTurn:shotsJson()
+    local shots, err = self:screenshots()
+    if not shots then
+        return nil, err
+    end
+    local parts = {}
+    for _, shot in ipairs(shots) do
+        parts[#parts + 1] = string.format(
+            '{"name":%s,"bytes":%d}', jsonStr(shot.name), shot.bytes)
+    end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
+
+local function shareUrl(base)
+    local url = tostring(base or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    url = url:gsub("/+$", "")
+    if url:match("/shots$") then
+        return url .. "/"
+    end
+    return url .. "/shots/"
+end
+
+-- The token is a shared secret in G_reader_settings, not a Cloudflare Access
+-- service token: the plugin has no Access credentials and putting one on the
+-- device would open the whole /ingest tree. Reads of /shots are public; only
+-- writes need this token. See docs/protocol.md.
+function PageTurn:shareShot(argument)
+    local wanted = tostring(argument or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if wanted == "" then
+        return false, "expected a screenshot name or last"
+    end
+    local dir = self:screenshotDir()
+
+    local name
+    if wanted:lower() == "last" then
+        local shots, listErr = self:screenshots()
+        if not shots then
+            return false, listErr or "cannot list screenshots"
+        end
+        if #shots == 0 then
+            return false, "no screenshots in " .. dir
+        end
+        -- screenshots() sorts newest first, so the first entry is `last`.
+        name = shots[1].name
+    else
+        name = safeShotName(wanted)
+        if not name then
+            return false, "bad screenshot name"
+        end
+    end
+
+    local path = dir .. "/" .. name
+    local handle = io.open(path, "rb")
+    if not handle then
+        return false, "not found: " .. name
+    end
+    local body = handle:read("*a")
+    handle:close()
+    if not body or body == "" then
+        return false, "empty screenshot: " .. name
+    end
+
+    local token = G_reader_settings:readSetting("pageturn_share_token")
+    if type(token) ~= "string" or token == "" then
+        return false, "share token not configured"
+    end
+
+    -- Explicit key first, then cwasync's server, which is already configured
+    -- for OPDS/KOSync and points at the same public host.
+    local base = G_reader_settings:readSetting("pageturn_share_url")
+    if type(base) ~= "string" or base == "" then
+        local sync = G_reader_settings:readSetting("cwasync") or {}
+        base = sync.server
+    end
+    if type(base) ~= "string" or base == "" then
+        return false, "share url not configured"
+    end
+    local url = shareUrl(base)
+    local client, clientErr = httpClientFor(url)
+    if not client then
+        return false, clientErr
+    end
+
+    -- Uploads a few hundred KB in one string. This blocks the poll loop exactly
+    -- like `fetch` does; a Kindle screenshot is not large enough to justify a
+    -- coroutine whose failure modes would be harder to see from a reply.
+    logger.info("PageTurn: share", name, "to", url)
+    local ok, result, code = pcall(client.request, {
+        url = url,
+        method = "POST",
+        source = ltn12.source.string(body),
+        headers = {
+            ["Content-Type"] = "image/png",
+            ["Content-Length"] = tostring(#body),
+            ["X-Filename"] = name,
+            ["X-PageTurn-Token"] = token,
+        },
+        redirect = false,
+        timeout = 60,
+    })
+    if not ok then
+        return false, "request failed: " .. clip(result, 90)
+    end
+    local status = tonumber(code)
+    if status ~= 200 and status ~= 201 then
+        if status == 401 then
+            return false, "share token rejected (401)"
+        end
+        return false, "HTTP " .. clip(code or "?", 30)
+    end
+    return true, name
+end
+
 function PageTurn:handleCommand(raw, host, port)
     local text = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
     local cmd, rest = text:match("^(%S+)%s*(.*)$")
@@ -941,14 +1169,64 @@ function PageTurn:handleCommand(raw, host, port)
         else
             self:reply("error: " .. detail, host, port)
         end
+    elseif cmd == "shots" then
+        local json, err = self:shotsJson()
+        if json then
+            self:reply(json, host, port)
+        else
+            self:reply("error: " .. tostring(err), host, port)
+        end
+    elseif cmd == "share" then
+        local ok, success, detail = pcall(function() return self:shareShot(rest) end)
+        if not ok then
+            self:reply("error: share raised: " .. clip(success, 120), host, port)
+        else
+            self:reply(success and ("ok: " .. detail) or ("error: " .. detail), host, port)
+        end
     elseif cmd == "help" then
-        self:reply("ping next prev ok status text list ls [path] progress open <path> fetch <url>|file> rm <path> diag help", host, port)
+        self:reply("ping next prev ok status text list ls [path] progress open <path> fetch <url>|file> rm <path> shots share <name|last> diag help", host, port)
     else
         self:reply("error: unknown command", host, port)
     end
 end
 
 -- ---------------------------------------------------------------- menu
+
+-- One-line text setting dialog, shared by the screenshot host and token. An
+-- empty value removes the key instead of storing "", so "not configured" has a
+-- single representation.
+function PageTurn:editSetting(title, key, hint)
+    local InputDialog = require("ui/widget/inputdialog")
+    local dialog
+    dialog = InputDialog:new{
+        title = title,
+        description = hint,
+        input = tostring(G_reader_settings:readSetting(key) or ""),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = _("OK"),
+                    callback = function()
+                        local value = tostring(dialog:getInputText() or "")
+                        value = value:gsub("^%s+", ""):gsub("%s+$", "")
+                        if value == "" then
+                            G_reader_settings:delSetting(key)
+                        else
+                            G_reader_settings:saveSetting(key, value)
+                        end
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
 
 function PageTurn:addToMainMenu(menu_items)
     menu_items.pageturn = {
@@ -1019,6 +1297,35 @@ function PageTurn:addToMainMenu(menu_items)
                         self:start()
                     end
                 end,
+            },
+            {
+                text = _("Screenshot upload"),
+                sub_item_table = {
+                    {
+                        text_func = function()
+                            local url = G_reader_settings:readSetting("pageturn_share_url")
+                            return string.format(_("Host (%s)"), url or _("cwasync server"))
+                        end,
+                        keep_menu_open = true,
+                        callback = function()
+                            self:editSetting(_("Screenshot host"),
+                                "pageturn_share_url",
+                                _("e.g. https://books.example.dev; empty uses the cwasync server"))
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            local token = G_reader_settings:readSetting("pageturn_share_token")
+                            return string.format(_("Share token (%s)"), token and _("set") or _("not set"))
+                        end,
+                        keep_menu_open = true,
+                        callback = function()
+                            self:editSetting(_("Share token"),
+                                "pageturn_share_token",
+                                _("Shared token for POST /shots; reads are public"))
+                        end,
+                    },
+                },
             },
         },
     }

@@ -62,5 +62,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Grants the system image viewer read access to one downloaded
+             screenshot; nothing else in the app is exported this way. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
     </application>
 </manifest>
