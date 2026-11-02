@@ -11,9 +11,11 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.RelativeSizeSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -21,6 +23,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
@@ -51,8 +54,10 @@ import dev.pageturner.core.KindleClient;
  *
  * <p>One list for both sources: a title that is only in CWA sits with its
  * series and carries a marker, because the reader is browsing one library, not
- * two. Rows show a title, an author, and a compact series/state line. File
- * paths are available behind the Paths toggle rather than shown by default.
+ * two. Rows lead with the cover and then show a title, an author, and a compact
+ * series/state line. A filter over title, author and series narrows whatever is
+ * on screen without another round trip. File paths are available behind the
+ * Paths toggle rather than shown by default.
  */
 public class LibraryActivity extends Activity {
 
@@ -117,6 +122,19 @@ public class LibraryActivity extends Activity {
     private Button sortButton;
     private Button viewButton;
     private TextView shelvesButton;
+    private EditText searchField;
+    /** Shown over the list area when a query matches nothing. */
+    private TextView emptyLabel;
+
+    /**
+     * Raw filter text, and its normalised form.
+     *
+     * <p>Kept here rather than read back from the field on every render: renders
+     * also happen from network callbacks, rotation and section toggles, and the
+     * field must agree with what is on screen in all of them.
+     */
+    private String query = "";
+    private String queryNorm = "";
 
     /** Hash of what is on screen, so an unchanged refresh skips the re-render. */
     private String renderedHash;
@@ -225,16 +243,44 @@ public class LibraryActivity extends Activity {
         settings.setOnClickListener(v -> showOverflowMenu());
 
         shelvesButton = new TextView(this);
-        shelvesButton.setText("Browse");
+        shelvesButton.setText("Shelves");
         shelvesButton.setTextColor(HEADER);
         shelvesButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         shelvesButton.setPadding(dp(8), dp(8), dp(8), dp(8));
-        shelvesButton.setOnClickListener(v -> showBrowse());
+        // Shelves is the only browsing CWA offers that sorting cannot express,
+        // so it goes straight to the shelf list instead of a menu that also
+        // offered author and series indexes the sort control now covers.
+        shelvesButton.setOnClickListener(v -> showShelves());
 
         header.addView(shelvesButton);
         header.addView(settings);
 
         root.addView(header);
+
+        // The filter gets its own line: sharing the title row would leave it
+        // narrower than its hint at 360 dp, and sharing the controls row would
+        // push one of the three buttons off the edge.
+        searchField = Ui.textField(this, "Search title, author or series");
+        searchField.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                applyQuery(s == null ? "" : s.toString());
+            }
+        });
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchParams.leftMargin = pad;
+        searchParams.rightMargin = pad;
+        searchParams.bottomMargin = dp(6);
+        root.addView(searchField, searchParams);
 
         LinearLayout controls = new LinearLayout(this);
         controls.setPadding(pad, 0, pad, dp(6));
@@ -314,15 +360,91 @@ public class LibraryActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        root.addView(listView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(gridView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(groupedGrid, new LinearLayout.LayoutParams(
+        // One container for the three presentations, so the empty-result line
+        // can sit over whichever of them is visible without three copies of it.
+        FrameLayout content = new FrameLayout(this);
+        content.addView(listView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(gridView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(groupedGrid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        emptyLabel = Ui.label(this, "No matches");
+        emptyLabel.setPadding(pad, dp(24), pad, dp(24));
+        emptyLabel.setVisibility(View.GONE);
+        content.addView(emptyLabel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP));
+
+        root.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         updateViewMode();
         return root;
+    }
+
+    /** Records the filter and repaints. An unchanged query is a no-op. */
+    private void applyQuery(String raw) {
+        String next = raw == null ? "" : raw.trim();
+        if (next.equals(query)) {
+            return;
+        }
+        query = next;
+        // Normalising once per keystroke, not once per book: normalize() drops
+        // accents and spacing, which is what makes "linea" find "Línea".
+        queryNorm = normalize(next);
+        renderRows();
+    }
+
+    private boolean queryActive() {
+        return !query.isEmpty();
+    }
+
+    /**
+     * Case- and accent-insensitive containment over the three fields a reader
+     * can search by. Series is the row's own tag ("Dune #3"), so a query for
+     * "dune" finds the whole shelf without a separate series lookup.
+     */
+    private boolean matchesQuery(String title, String author, String series) {
+        if (!queryActive()) {
+            return true;
+        }
+        // A query with no letters or digits ("..") normalises to nothing; every
+        // title trivially contains "", so it must be answered as no match
+        // instead of as "show everything while the field says otherwise".
+        if (queryNorm.isEmpty()) {
+            return false;
+        }
+        return normalize(title).contains(queryNorm)
+                || normalize(author).contains(queryNorm)
+                || normalize(series).contains(queryNorm);
+    }
+
+    private List<CwaClient.CwaBook> filterCatalog(List<CwaClient.CwaBook> books) {
+        if (!queryActive()) {
+            return books;
+        }
+        List<CwaClient.CwaBook> out = new ArrayList<>();
+        for (CwaClient.CwaBook book : books) {
+            if (matchesQuery(book.title, book.author, seriesTag(book.title))) {
+                out.add(book);
+            }
+        }
+        return out;
+    }
+
+    private List<Row> filterRows(List<Row> rows) {
+        if (!queryActive()) {
+            return rows;
+        }
+        List<Row> out = new ArrayList<>();
+        for (Row row : rows) {
+            if (matchesQuery(row.title, row.author, row.series)) {
+                out.add(row);
+            }
+        }
+        return out;
     }
 
     /** Long-press menu: what can be done to this row. */
@@ -471,73 +593,13 @@ public class LibraryActivity extends Activity {
                 .show();
     }
 
-    /** Browse entry point: authors, series, or CWA's own shelves. */
-    private void showBrowse() {
-        if (shelfBooks != null) {
-            shelfBooks = null;
-            shelfName = null;
-            updateShelvesButton();
-            statusLabel.setText("");
-            renderRows();
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("Browse")
-                .setItems(new String[]{"Authors", "Series", "Shelves"}, (dialog, which) -> {
-                    if (which == 0) {
-                        loadNavigation("author", "Authors");
-                    } else if (which == 1) {
-                        loadNavigation("series", "Series");
-                    } else {
-                        showShelves();
-                    }
-                })
-                .show();
-    }
-
-    /** Lists a CWA navigation feed, then opens the chosen branch. */
-    private void loadNavigation(String section, String label) {
-        final String url = prefs.getString(KEY_CWA_URL, "");
-        final String user = prefs.getString(KEY_CWA_USER, "");
-        final String pass = prefs.getString(KEY_CWA_PASS, "");
-        if (url.isEmpty()) {
-            Toast.makeText(this, "configure CWA first", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        statusLabel.setText("loading " + label.toLowerCase() + "…");
-        net.execute(() -> {
-            List<CwaClient.CwaBook> items = null;
-            String error = null;
-            try {
-                items = CwaClient.fetchNavigation(url, section, user, pass);
-            } catch (Exception e) {
-                error = e.getMessage();
-            }
-            final List<CwaClient.CwaBook> finalItems = items;
-            final String finalError = error;
-            ui.post(() -> {
-                if (finalItems == null) {
-                    statusLabel.setText(label.toLowerCase() + " unavailable: " + finalError);
-                    return;
-                }
-                if (finalItems.isEmpty()) {
-                    statusLabel.setText("no " + label.toLowerCase() + " in CWA");
-                    return;
-                }
-                String[] names = new String[finalItems.size()];
-                for (int i = 0; i < finalItems.size(); i++) {
-                    names[i] = finalItems.get(i).title;
-                }
-                statusLabel.setText("");
-                new AlertDialog.Builder(this)
-                        .setTitle(label)
-                        .setItems(names, (d, which) -> openShelf(finalItems.get(which)))
-                        .setNegativeButton("Cancel", null)
-                        .show();
-            });
-        });
-    }
-
+    /**
+     * The one browsing entry point: CWA's own shelves.
+     *
+     * <p>The author and series indexes that used to sit behind a Browse menu are
+     * gone. Both are orderings this screen already provides, with headers that
+     * group them, so the menu was a second route to the same books.
+     */
     private void showShelves() {
         if (shelfBooks != null) {
             // Tapping again returns to the whole library.
@@ -647,7 +709,7 @@ public class LibraryActivity extends Activity {
 
     private void updateShelvesButton() {
         if (shelvesButton != null) {
-            shelvesButton.setText(shelfBooks == null ? "Browse" : "All books");
+            shelvesButton.setText(shelfBooks == null ? "Shelves" : "All books");
         }
     }
 
@@ -1108,16 +1170,21 @@ public class LibraryActivity extends Activity {
         boolean sectioned = false;
 
         if (shelfBooks != null) {
-            rows.add(Row.header("Shelf: " + shelfName,
-                    "Shelf: " + shelfName + " (" + shelfBooks.size() + ")"));
             List<CwaClient.CwaBook> shelfSorted = new ArrayList<>(shelfBooks);
             sortCatalog(shelfSorted);
-            for (CwaClient.CwaBook book : shelfSorted) {
-                BookEntry onDevice = findInstalled(book);
-                boolean absent = installed != null && onDevice == null;
-                rows.add(Row.book(book.title, book.author, seriesTag(book.title),
-                        onDevice != null ? onDevice.path : book.href,
-                        onDevice != null, book.coverHref, absent, false, -1, book.updated));
+            // Filter before the header, so a shelf with no match has no header
+            // claiming a count it cannot show.
+            shelfSorted = filterCatalog(shelfSorted);
+            if (!shelfSorted.isEmpty()) {
+                rows.add(Row.header("Shelf: " + shelfName,
+                        "Shelf: " + shelfName + " (" + shelfSorted.size() + ")"));
+                for (CwaClient.CwaBook book : shelfSorted) {
+                    BookEntry onDevice = findInstalled(book);
+                    boolean absent = installed != null && onDevice == null;
+                    rows.add(Row.book(book.title, book.author, seriesTag(book.title),
+                            onDevice != null ? onDevice.path : book.href,
+                            onDevice != null, book.coverHref, absent, false, -1, book.updated));
+                }
             }
             showRows(rows, false);
             return;
@@ -1139,10 +1206,10 @@ public class LibraryActivity extends Activity {
             }
             if (!reading.isEmpty()) {
                 reading.sort((a, b) -> Integer.compare(b.percent, a.percent));
-                Row shelfHeader = Row.header("In progress",
-                        "In progress (" + reading.size() + ")");
-                shelfHeader.shelfOnly = true;
-                rows.add(shelfHeader);
+                // The shortcut is part of what is on screen, so a query filters
+                // it like any other section: searching a series must not leave
+                // unrelated books in progress above it.
+                List<Row> readingRows = new ArrayList<>();
                 for (dev.pageturner.core.ProgressEntry entry : reading) {
                     BookEntry deviceEntry = new BookEntry(entry.name, entry.path);
                     CwaClient.CwaBook match = bestMatch(deviceEntry, catalog);
@@ -1156,7 +1223,16 @@ public class LibraryActivity extends Activity {
                             false, false, entry.percent,
                             match == null ? "" : match.updated);
                     shelfRow.shelfOnly = true;
-                    rows.add(shelfRow);
+                    if (matchesQuery(shelfRow.title, shelfRow.author, shelfRow.series)) {
+                        readingRows.add(shelfRow);
+                    }
+                }
+                if (!readingRows.isEmpty()) {
+                    Row shelfHeader = Row.header("In progress",
+                            "In progress (" + readingRows.size() + ")");
+                    shelfHeader.shelfOnly = true;
+                    rows.add(shelfHeader);
+                    rows.addAll(readingRows);
                 }
             }
         }
@@ -1202,6 +1278,10 @@ public class LibraryActivity extends Activity {
             // by raw bytes, so accented titles land after 'z'.
             merged.sort((a, b) -> compare(a.title, a.author, a.updated,
                     b.title, b.author, b.updated));
+            // Filtered before counting: the header of a group must state how
+            // many of its books survived the query, and a group with none must
+            // not be emitted at all.
+            merged = filterRows(merged);
 
             java.util.Map<String, Integer> counts = new java.util.HashMap<>();
             for (Row book : merged) {
@@ -1225,18 +1305,22 @@ public class LibraryActivity extends Activity {
         } else if (catalog != null) {
             // Kindle unreachable: the catalogue is still useful, but nothing
             // can be claimed to be missing, so no badge.
-            rows.add(Row.header("CWA catalogue", "CWA catalogue (" + catalog.size() + ")"));
             List<CwaClient.CwaBook> allSorted = new ArrayList<>(catalog);
             sortCatalog(allSorted);
+            List<CwaClient.CwaBook> catVisible = filterCatalog(allSorted);
+            if (!catVisible.isEmpty()) {
+                rows.add(Row.header("CWA catalogue",
+                        "CWA catalogue (" + catVisible.size() + ")"));
+            }
             java.util.Map<String, Integer> catCounts = new java.util.HashMap<>();
-            for (CwaClient.CwaBook book : allSorted) {
+            for (CwaClient.CwaBook book : catVisible) {
                 String label = sectionLabel(book.title, book.author, book.updated);
                 if (label != null) {
                     catCounts.put(label, catCounts.containsKey(label) ? catCounts.get(label) + 1 : 1);
                 }
             }
             String previousCat = null;
-            for (CwaClient.CwaBook book : allSorted) {
+            for (CwaClient.CwaBook book : catVisible) {
                 String catLabel = sectionLabel(book.title, book.author, book.updated);
                 if (catLabel != null && !catLabel.equals(previousCat)) {
                     Integer n = catCounts.get(catLabel);
@@ -1262,6 +1346,30 @@ public class LibraryActivity extends Activity {
         List<Row> visible = withoutCollapsedBooks(rows);
         adapter.setRows(visible);
         applyGridRows(visible, sectioned);
+        updateEmptyState(rows);
+    }
+
+    /**
+     * "No matches" when a query emptied the list.
+     *
+     * <p>Counted before the collapsed filter: if the only matches sit in a
+     * section the reader closed, the header still shows their filtered count,
+     * and a message directly above it would contradict the screen. An empty
+     * library with no query keeps its old quiet blank, because that is a
+     * configuration problem the status line already explains.
+     */
+    private void updateEmptyState(List<Row> rows) {
+        if (emptyLabel == null) {
+            return;
+        }
+        boolean anyBook = false;
+        for (Row row : rows) {
+            if (!row.isHeader) {
+                anyBook = true;
+                break;
+            }
+        }
+        emptyLabel.setVisibility(queryActive() && !anyBook ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -1545,12 +1653,14 @@ public class LibraryActivity extends Activity {
     // ------------------------------------------------------------ adapter
 
     /**
-     * One list row: title, author, then a status line that carries the series
-     * position and the book's state, with the cover on the right.
+     * One list row: cover, then title, author and a status line that carries
+     * the series position and the book's state.
      *
      * <p>The cover is 48 dp wide so the text column keeps a usable measure on a
      * 360 dp screen; at 2:3 the thumbnail is 72 dp tall and the row does not
-     * grow past two lines of title for all but the longest names.
+     * grow past two lines of title for all but the longest names. It sits on
+     * the left because that is where a row is scanned from, and the text then
+     * keeps one left edge down the whole list.
      */
     private View listRow(Row row) {
         int pad = dp(16);
@@ -1606,13 +1716,14 @@ public class LibraryActivity extends Activity {
             column.addView(progressBar(row.percent));
         }
 
-        box.addView(column, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
+        // Thumbnail first: the cover leads the row on the side the eye starts
+        // from, and the text column gets the rest of the width.
         LinearLayout.LayoutParams thumbParams = new LinearLayout.LayoutParams(
                 dp(48), dp(72));
-        thumbParams.leftMargin = dp(12);
+        thumbParams.rightMargin = dp(12);
         box.addView(coverThumb(row), thumbParams);
+        box.addView(column, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         return outer;
     }
@@ -1697,7 +1808,7 @@ public class LibraryActivity extends Activity {
         return chip;
     }
 
-    /** The 48 x 72 dp cover on the right of a list row. */
+    /** The 48 x 72 dp cover at the start of a list row. */
     private View coverThumb(Row row) {
         FrameLayout frame = new FrameLayout(this);
         frame.setBackground(roundedCard(0xFF2A2A30, 6));

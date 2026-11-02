@@ -15,6 +15,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -267,6 +268,31 @@ public final class Ui {
         view.setPadding(dp(context, 12), dp(context, 6),
                 dp(context, 12), dp(context, 6));
         view.setBackground(shape(context, RAISED, RADIUS_PILL, BORDER));
+        return view;
+    }
+
+    /**
+     * The one text field: a filter over a list, on the same raised surface as
+     * a secondary button.
+     *
+     * <p>Built here rather than on the library screen because the platform's
+     * EditText background is a light underline that appears white on this dark
+     * palette, which looks like an unstyled regression next to the buttons.
+     */
+    public static EditText textField(Context context, CharSequence hint) {
+        EditText view = new EditText(context);
+        view.setSingleLine(true);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, BODY_SP);
+        view.setTextColor(TEXT);
+        view.setHintTextColor(MUTED);
+        view.setHint(hint);
+        view.setIncludeFontPadding(false);
+        view.setPadding(dp(context, 12), dp(context, 10),
+                dp(context, 12), dp(context, 10));
+        view.setBackground(shape(context, RAISED, RADIUS_BUTTON, BORDER));
+        // The IME's own action key becomes "search"; the filter runs on every
+        // keystroke, so the key only needs to dismiss the keyboard.
+        view.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         return view;
     }
 
