@@ -1224,7 +1224,10 @@ public class ReadAlongActivity extends Activity {
             return;
         }
         String label = labelFor(speed);
-        int wpm = alignment == null ? 0 : alignment.wordsPerMinute;
+        // wordsPerMinute is the file's own pace at 1.0x; what the reader wants to
+        // know is how fast it is going *now*, so scale it by the current rate.
+        int base = alignment == null ? 0 : alignment.wordsPerMinute;
+        int wpm = base > 0 ? Math.round(base * speed) : 0;
         speedButton.setText(wpm > 0 ? label + " \u00b7 ~" + wpm + " wpm" : label);
     }
 
