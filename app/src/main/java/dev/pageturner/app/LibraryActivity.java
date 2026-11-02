@@ -66,6 +66,7 @@ public class LibraryActivity extends Activity {
     private static final String KEY_SHOW_PATHS = "library_show_paths";
     private static final String KEY_GRID = "library_grid";
     private static final String KEY_SORT = "library_sort";
+    private static final String KEY_COLLAPSED = "library_collapsed_sections";
     private static final int SORT_TITLE = 0;
     private static final int SORT_AUTHOR = 1;
     private static final int SORT_DATE = 2;
@@ -88,6 +89,8 @@ public class LibraryActivity extends Activity {
     private boolean showPaths;
     private boolean gridMode;
     private int sortMode;
+    /** Section labels the reader has collapsed; keys are the label text. */
+    private java.util.Set<String> collapsedSections = new java.util.HashSet<>();
     private CoverLoader coverLoader;
 
     /** Raw results, kept so the Paths toggle never triggers a network call. */
@@ -135,6 +138,12 @@ public class LibraryActivity extends Activity {
         showPaths = prefs.getBoolean(KEY_SHOW_PATHS, false);
         gridMode = prefs.getBoolean(KEY_GRID, true);
         sortMode = prefs.getInt(KEY_SORT, SORT_TITLE);
+        // Copied out of prefs: getStringSet returns a live set that must not be
+        // mutated, and the toggle needs a set it owns.
+        java.util.Set<String> storedCollapsed = prefs.getStringSet(KEY_COLLAPSED, null);
+        if (storedCollapsed != null) {
+            collapsedSections.addAll(storedCollapsed);
+        }
         CwaClient.debugDir = new java.io.File(getCacheDir(), "opds-debug");
         createCoverLoader();
         setContentView(buildUi());
@@ -1093,14 +1102,14 @@ public class LibraryActivity extends Activity {
     private void renderRows() {
         List<Row> rows = new ArrayList<>();
         if (installed == null && catalog == null && shelfBooks == null) {
-            adapter.setRows(rows);
-            applyGridRows(rows, false);
+            showRows(rows, false);
             return;
         }
         boolean sectioned = false;
 
         if (shelfBooks != null) {
-            rows.add(Row.header("Shelf: " + shelfName + " (" + shelfBooks.size() + ")"));
+            rows.add(Row.header("Shelf: " + shelfName,
+                    "Shelf: " + shelfName + " (" + shelfBooks.size() + ")"));
             List<CwaClient.CwaBook> shelfSorted = new ArrayList<>(shelfBooks);
             sortCatalog(shelfSorted);
             for (CwaClient.CwaBook book : shelfSorted) {
@@ -1110,8 +1119,7 @@ public class LibraryActivity extends Activity {
                         onDevice != null ? onDevice.path : book.href,
                         onDevice != null, book.coverHref, absent, false, -1, book.updated));
             }
-            adapter.setRows(rows);
-            applyGridRows(rows, false);
+            showRows(rows, false);
             return;
         }
 
@@ -1131,7 +1139,8 @@ public class LibraryActivity extends Activity {
             }
             if (!reading.isEmpty()) {
                 reading.sort((a, b) -> Integer.compare(b.percent, a.percent));
-                Row shelfHeader = Row.header("In progress (" + reading.size() + ")");
+                Row shelfHeader = Row.header("In progress",
+                        "In progress (" + reading.size() + ")");
                 shelfHeader.shelfOnly = true;
                 rows.add(shelfHeader);
                 for (dev.pageturner.core.ProgressEntry entry : reading) {
@@ -1206,7 +1215,8 @@ public class LibraryActivity extends Activity {
                 String label = sectionLabel(book.title, book.author, book.updated);
                 if (label != null && !label.equals(previousLabel)) {
                     Integer n = counts.get(label);
-                    rows.add(Row.header(n != null && n > 1 ? label + " \u00b7 " + n + " books" : label));
+                    rows.add(Row.header(label,
+                            n != null && n > 1 ? label + " \u00b7 " + n + " books" : label));
                     previousLabel = label;
                     sectioned = true;
                 }
@@ -1215,7 +1225,7 @@ public class LibraryActivity extends Activity {
         } else if (catalog != null) {
             // Kindle unreachable: the catalogue is still useful, but nothing
             // can be claimed to be missing, so no badge.
-            rows.add(Row.header("CWA catalogue (" + catalog.size() + ")"));
+            rows.add(Row.header("CWA catalogue", "CWA catalogue (" + catalog.size() + ")"));
             List<CwaClient.CwaBook> allSorted = new ArrayList<>(catalog);
             sortCatalog(allSorted);
             java.util.Map<String, Integer> catCounts = new java.util.HashMap<>();
@@ -1230,7 +1240,8 @@ public class LibraryActivity extends Activity {
                 String catLabel = sectionLabel(book.title, book.author, book.updated);
                 if (catLabel != null && !catLabel.equals(previousCat)) {
                     Integer n = catCounts.get(catLabel);
-                    rows.add(Row.header(n != null && n > 1 ? catLabel + " \u00b7 " + n + " books" : catLabel));
+                    rows.add(Row.header(catLabel,
+                            n != null && n > 1 ? catLabel + " \u00b7 " + n + " books" : catLabel));
                     previousCat = catLabel;
                     sectioned = true;
                 }
@@ -1239,8 +1250,56 @@ public class LibraryActivity extends Activity {
             }
         }
 
-        adapter.setRows(rows);
-        applyGridRows(rows, sectioned);
+        showRows(rows, sectioned);
+    }
+
+    /**
+     * Paints one build result. Collapsed sections are filtered here, after the
+     * rows exist, because both the list and the grouped grid read the same
+     * list: one filter keeps the two modes in agreement.
+     */
+    private void showRows(List<Row> rows, boolean sectioned) {
+        List<Row> visible = withoutCollapsedBooks(rows);
+        adapter.setRows(visible);
+        applyGridRows(visible, sectioned);
+    }
+
+    /**
+     * Drops the books that belong to a collapsed section.
+     *
+     * <p>A header is never dropped, even when its section is collapsed: it is
+     * the control that expands the section again, so the screen still explains
+     * itself when every section is closed.
+     */
+    private List<Row> withoutCollapsedBooks(List<Row> rows) {
+        List<Row> visible = new ArrayList<>(rows.size());
+        boolean collapsed = false;
+        for (Row row : rows) {
+            if (row.isHeader) {
+                collapsed = !row.sectionKey.isEmpty()
+                        && collapsedSections.contains(row.sectionKey);
+                visible.add(row);
+            } else if (!collapsed) {
+                visible.add(row);
+            }
+        }
+        return visible;
+    }
+
+    /** Collapses or expands one section and remembers it across restarts. */
+    private void toggleSection(String key) {
+        if (key == null || key.isEmpty()) {
+            return;
+        }
+        // The set from prefs is live, so the copy is what gets edited and
+        // written back; mutating the returned set is undefined.
+        java.util.Set<String> next = new java.util.HashSet<>(collapsedSections);
+        if (!next.remove(key)) {
+            next.add(key);
+        }
+        collapsedSections = next;
+        prefs.edit().putStringSet(KEY_COLLAPSED, next).apply();
+        renderRows();
     }
 
     /**
@@ -1727,7 +1786,7 @@ public class LibraryActivity extends Activity {
         public View getView(int position, View convertView, ViewGroup parent) {
             Row row = rows.get(position);
             if (row.isHeader) {
-                return headerView(row.title);
+                return headerView(row);
             }
             return listRow(row);
         }
@@ -1966,7 +2025,7 @@ public class LibraryActivity extends Activity {
                 padRow(tileRow, filled, columns);
                 group = new LinearLayout(this);
                 group.setOrientation(LinearLayout.VERTICAL);
-                group.addView(headerView(row.title));
+                group.addView(headerView(row));
                 groupedContainer.addView(group);
                 tileRow = null;
                 filled = 0;
@@ -2035,15 +2094,27 @@ public class LibraryActivity extends Activity {
         }
     }
 
-    /** Full-width section heading, shared by the list and the grouped grid. */
-    private TextView headerView(String text) {
+    /**
+     * Full-width section heading, shared by the list and the grouped grid.
+     *
+     * <p>The chevron is the visible state of the section and the whole header
+     * is the tap target: list headers are disabled items, so the click has to
+     * live on the view rather than on the list's item callback.
+     */
+    private TextView headerView(Row row) {
         int pad = dp(16);
+        boolean collapsed = collapsedSections.contains(row.sectionKey);
         TextView header = new TextView(this);
-        header.setText(text);
+        header.setText((collapsed ? "\u25B8 " : "\u25BE ") + row.title);
         header.setTextColor(HEADER);
         header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         header.setTypeface(Typeface.DEFAULT_BOLD);
         header.setPadding(pad, dp(14), pad, dp(6));
+        if (!row.sectionKey.isEmpty()) {
+            header.setClickable(true);
+            header.setContentDescription((collapsed ? "Expand " : "Collapse ") + row.title);
+            header.setOnClickListener(v -> toggleSection(row.sectionKey));
+        }
         return header;
     }
 
@@ -2137,11 +2208,14 @@ public class LibraryActivity extends Activity {
         final String updated;
         /** Part of the list-only in-progress shelf, not of the ordering. */
         boolean shelfOnly;
+        /** Stable identity of a section header; empty on book rows. */
+        final String sectionKey;
 
-        private Row(boolean isHeader, String title, String author, String series,
-                    String path, boolean onDevice, String coverUrl, boolean absent,
-                    boolean finished, int percent, String updated) {
+        private Row(boolean isHeader, String sectionKey, String title, String author,
+                    String series, String path, boolean onDevice, String coverUrl,
+                    boolean absent, boolean finished, int percent, String updated) {
             this.isHeader = isHeader;
+            this.sectionKey = sectionKey == null ? "" : sectionKey;
             this.title = title == null ? "" : title;
             this.author = author == null ? "" : author;
             this.series = series == null ? "" : series;
@@ -2154,14 +2228,15 @@ public class LibraryActivity extends Activity {
             this.updated = updated == null ? "" : updated;
         }
 
-        static Row header(String text) {
-            return new Row(true, text, "", "", "", false, "", false, false, -1, "");
+        static Row header(String sectionKey, String text) {
+            return new Row(true, sectionKey, text, "", "", "", false, "", false,
+                    false, -1, "");
         }
 
         static Row book(String title, String author, String series, String path,
                         boolean onDevice, String coverUrl, boolean absent,
                         boolean finished, int percent, String updated) {
-            return new Row(false, title, author, series, path, onDevice, coverUrl,
+            return new Row(false, "", title, author, series, path, onDevice, coverUrl,
                     absent, finished, percent, updated);
         }
     }
