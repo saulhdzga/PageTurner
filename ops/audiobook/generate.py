@@ -16,6 +16,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -57,7 +58,11 @@ VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES}
 # the WAV headers, the per-chapter splice and the timeline in agreement without a
 # resampling step whose rounding would show up in the alignment.
 EDGE_SAMPLE_RATE = 24000
-EDGE_RETRIES = 3
+# A long book is thousands of requests against a throttled endpoint: a short
+# retry budget dies near the end, which is exactly what happened at 96%
+# of a real book. Back off far enough to ride out a throttling window.
+EDGE_RETRIES = 6
+EDGE_BACKOFF_MAX = 20.0
 
 # Anything with a letter or a digit is worth speaking; punctuation alone is not.
 _SPEAKABLE = re.compile(r"[^\W_]", re.UNICODE)
@@ -233,7 +238,10 @@ async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
                 mp3.unlink(missing_ok=True)
                 partial.unlink(missing_ok=True)
                 if attempt + 1 < EDGE_RETRIES:
-                    await asyncio.sleep(2 ** attempt)
+                    # Exponential, capped, with jitter so six workers do not
+                    # retry in lockstep against the same throttled endpoint.
+                    delay = min(EDGE_BACKOFF_MAX, float(2 ** attempt))
+                    await asyncio.sleep(delay + random.uniform(0, 1))
         raise RuntimeError(f"edge synthesis failed for {text[:70]!r}: {last}")
 
 
