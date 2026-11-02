@@ -42,7 +42,8 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "pageturn";
     private static final String KEY_IP = "kindle_ip";
-    private static final String KEY_TOUCH_MODE = "touch_mode";
+    /** Shared with the read-along screen: one axis choice for both pads. */
+    private static final String KEY_PAD_VERTICAL = "pad_vertical";
 
     private static final int SWIPE_THRESHOLD_DP = 56;
 
@@ -52,7 +53,6 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private String target;
     private MediaSession mediaSession;
-    private boolean touchMode;
 
     private TextView deviceLabel;
     private TextView mediaLabel;
@@ -61,6 +61,7 @@ public class MainActivity extends Activity {
     private LinearLayout mainArea;
     /** Current value of the two-line mode cell in the action row. */
     private TextView modeValue;
+    private boolean padVertical;
     private Button readAlongButton;
     /** The swipe surface currently shown, or null in button mode. */
     private View padView;
@@ -70,8 +71,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         target = prefs.getString(KEY_IP, null);
-        touchMode = prefs.getBoolean(KEY_TOUCH_MODE, false);
         setContentView(buildUi());
+        padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
         renderMainArea();
         refreshDeviceUi();
         setupMediaSession();
@@ -199,8 +200,8 @@ public class MainActivity extends Activity {
         Button scanButton = Ui.secondaryButton(this, "Scan");
         scanButton.setOnClickListener(v -> scan());
         actions.addView(scanButton, actionParams(0));
+        actions.addView(buildAxisCell(), actionParams(Ui.GAP));
 
-        actions.addView(buildModeCell(), actionParams(Ui.GAP));
 
         Button libraryButton = Ui.secondaryButton(this, "Library");
         libraryButton.setOnClickListener(v ->
@@ -251,143 +252,63 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The mode toggle as a two-line secondary cell.
+     * Rebuilds the turn surface; called on start and on rotation.
      *
-     * <p>Three buttons of equal width on a 360 dp screen leave about 77 dp for
-     * text; "Mode: Buttons" at 15 sp needs more than that and would truncate.
-     * A micro caption plus the value keeps the row equal-height and reads
-     * faster than a label/value string.
+     * <p>There is no mode toggle any more: tapping a half and swiping towards it
+     * are the same action, so two modes were two names for one control.
      */
-    private View buildModeCell() {
+    /**
+     * The axis toggle as a two-line secondary cell.
+     *
+     * <p>Three equal cells on a 360 dp screen leave about 77 dp for text, so a
+     * micro caption over the value keeps the row equal-height and avoids
+     * truncation that "Axis: Horizontal" would hit.
+     */
+    private View buildAxisCell() {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER);
         cell.setBackground(Ui.secondarySurface(this));
         cell.setClickable(true);
         cell.setFocusable(true);
-        cell.setOnClickListener(v -> toggleMode());
+        cell.setOnClickListener(v -> toggleAxis());
 
-        TextView caption = Ui.micro(this, "mode");
+        TextView caption = Ui.micro(this, "axis");
         caption.setGravity(Gravity.CENTER);
         cell.addView(caption);
 
-        modeValue = Ui.title(this, "");
+        modeValue = Ui.title(this, padVertical ? "Vertical" : "Horizontal");
         modeValue.setGravity(Gravity.CENTER);
         cell.addView(modeValue);
 
         return cell;
     }
 
-    /** Rebuilds the button/pad area; called on start and on rotation. */
+    private void toggleAxis() {
+        padVertical = !padVertical;
+        prefs.edit().putBoolean(KEY_PAD_VERTICAL, padVertical).apply();
+        renderMainArea();
+    }
+
     private void renderMainArea() {
         if (mainArea == null) {
             return;
         }
         mainArea.removeAllViews();
         padView = null;
-        modeValue.setText(touchMode ? "Touch" : "Buttons");
+        if (modeValue != null) {
+            modeValue.setText(padVertical ? "Vertical" : "Horizontal");
+        }
 
         // Without explicit MATCH_PARENT params the child measures to WRAP_CONTENT,
-        // so the weighted buttons collapse instead of filling the area.
+        // so the pad collapses instead of filling the area.
         LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-
-        if (touchMode) {
-            mainArea.addView(buildSwipePad(), fill);
-        } else {
-            mainArea.addView(buildButtons(), fill);
-        }
+        padView = Ui.actionPad(this, padVertical,
+                () -> turn(Protocol.CMD_PREV),
+                () -> turn(Protocol.CMD_NEXT));
+        mainArea.addView(padView, fill);
         refreshDeviceUi();
-    }
-
-    private View buildButtons() {
-        boolean landscape = getResources().getConfiguration().orientation
-                == Configuration.ORIENTATION_LANDSCAPE;
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-
-        // The two keys are a pair, so they share the secondary surface. The
-        // accent belongs to "Read along", the one primary action above them.
-        Button prev = Ui.secondaryButton(this, "\u2191  Prev");
-        Button next = Ui.secondaryButton(this, "Next  \u2193");
-        prev.setOnClickListener(v -> turn(Protocol.CMD_PREV));
-        next.setOnClickListener(v -> turn(Protocol.CMD_NEXT));
-
-        prev.setTag("prev");
-        next.setTag("next");
-
-        if (landscape) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            np.leftMargin = Ui.dp(this, Ui.GAP);
-            row.addView(prev, lp);
-            row.addView(next, np);
-        } else {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            np.topMargin = Ui.dp(this, Ui.GAP);
-            row.addView(prev, lp);
-            row.addView(next, np);
-        }
-        return row;
-    }
-
-    /**
-     * A single large surface: drag left for next, drag right for prev.
-     * A short tap on the right/left half also turns, so the pad is usable
-     * either way.
-     */
-    private View buildSwipePad() {
-        FrameLayout pad = Ui.pad(this);
-        padView = pad;
-
-        // Two columns, each an arrow over its page direction. The arrows are
-        // much larger than the labels because the gesture is the message; the
-        // caption below names the other way to use the same surface.
-        pad.addView(Ui.padContent(this), new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER));
-
-        final float[] downX = new float[1];
-        final float[] downY = new float[1];
-        final int threshold = Ui.dp(this, SWIPE_THRESHOLD_DP);
-
-        pad.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX[0] = event.getX();
-                    downY[0] = event.getY();
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    float dx = event.getX() - downX[0];
-                    float dy = event.getY() - downY[0];
-                    if (Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                        turn(dx < 0 ? Protocol.CMD_NEXT : Protocol.CMD_PREV);
-                    } else if (Math.abs(dx) < Ui.dp(this, 16) && Math.abs(dy) < Ui.dp(this, 16)) {
-                        // tap: right half = next, left half = prev
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                        turn(event.getX() > v.getWidth() / 2f
-                                ? Protocol.CMD_NEXT : Protocol.CMD_PREV);
-                    }
-                    return true;
-                default:
-                    return true;
-            }
-        });
-
-        return pad;
-    }
-
-    private void toggleMode() {
-        touchMode = !touchMode;
-        prefs.edit().putBoolean(KEY_TOUCH_MODE, touchMode).apply();
-        renderMainArea();
     }
 
     private void refreshDeviceUi() {
@@ -416,6 +337,18 @@ public class MainActivity extends Activity {
     }
 
     private void status(String text) {
+        status(text, false);
+    }
+
+    /**
+     * A failed command is the one message the reader must not miss, so it gets
+     * the error colour instead of blending into the muted status line.
+     */
+    private void status(String text, boolean error) {
+        if (statusLabel == null) {
+            return;
+        }
+        statusLabel.setTextColor(error ? Ui.ERROR : Ui.MUTED);
         statusLabel.setText(text == null ? "" : text);
     }
 
@@ -497,7 +430,8 @@ public class MainActivity extends Activity {
                 message = command + " failed: " + e.getClass().getSimpleName();
             }
             final String finalMessage = message;
-            ui.post(() -> status(finalMessage));
+            final boolean failed = finalMessage.contains(" failed: ");
+            ui.post(() -> status(finalMessage, failed));
         });
     }
 

@@ -61,7 +61,7 @@ public class ReadAlongActivity extends Activity {
     private static final String KEY_CF_ID = "cf_access_id";
     private static final String KEY_CF_SECRET = "cf_access_secret";
     /** Shared with MainActivity: one interaction mode for both screens. */
-    private static final String KEY_TOUCH_MODE = "touch_mode";
+    private static final String KEY_PAD_VERTICAL = "pad_vertical";
     private static final int SWIPE_THRESHOLD_DP = 56;
 
     private static final long POLL_MS = 500;
@@ -112,7 +112,7 @@ public class ReadAlongActivity extends Activity {
     private TextView statusLabel;
     private Button playButton;
     private LinearLayout turnArea;
-    private TextView modeButton;
+    private TextView axisButton;
     private TextView deleteButton;
     private LinearLayout downloadArea;
     private Button downloadButton;
@@ -120,7 +120,7 @@ public class ReadAlongActivity extends Activity {
     private View downloadCard;
     /** Page part of {@link #metaLabel}; empty while no page is known. */
     private String pageText = "";
-    private boolean touchMode;
+    private boolean padVertical;
 
     /** Current book's slug under {@code audiobooks/}, also its download URL. */
     private String slug = "";
@@ -141,7 +141,7 @@ public class ReadAlongActivity extends Activity {
             host = prefs.getString(KEY_IP, null);
         }
         speed = supportedSpeed(prefs.getFloat(KEY_SPEED, 1.0f));
-        touchMode = prefs.getBoolean(KEY_TOUCH_MODE, false);
+        padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
         setContentView(buildUi());
         renderTurnArea();
         updateMeta();
@@ -212,12 +212,12 @@ public class ReadAlongActivity extends Activity {
         bookRow.addView(bookLabel, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        modeButton = Ui.textButton(this, "");
-        modeButton.setOnClickListener(v -> toggleMode());
+        axisButton = Ui.textButton(this, "");
+        axisButton.setOnClickListener(v -> toggleAxis());
         LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeParams.leftMargin = Ui.dp(this, 4);
-        bookRow.addView(modeButton, modeParams);
+        bookRow.addView(axisButton, modeParams);
 
         deleteButton = Ui.textButton(this, "Delete");
         // Destructive, so it carries the error colour even at micro size.
@@ -345,95 +345,28 @@ public class ReadAlongActivity extends Activity {
         return root;
     }
 
-    /** Rebuilds the turn controls; called on start, on rotation and on toggle. */
+    /** Rebuilds the turn surface; called on start, on rotation and on toggle. */
     private void renderTurnArea() {
         if (turnArea == null) {
             return;
         }
         turnArea.removeAllViews();
-        modeButton.setText(touchMode ? "Mode: Touch" : "Mode: Buttons");
+        if (axisButton != null) {
+            axisButton.setText(padVertical ? "Vertical" : "Horizontal");
+        }
 
         LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        turnArea.addView(touchMode ? buildSwipePad() : buildTurnButtons(), fill);
+        turnArea.addView(
+                Ui.actionPad(this, padVertical,
+                        () -> turnPage(false),
+                        () -> turnPage(true)),
+                fill);
     }
 
-    private View buildTurnButtons() {
-        boolean landscape = getResources().getConfiguration().orientation
-                == Configuration.ORIENTATION_LANDSCAPE;
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-
-        // Turning a page is secondary next to Play; both keys share the quiet
-        // surface and the arrows carry the direction.
-        Button prev = Ui.secondaryButton(this, "\u2191  Prev");
-        prev.setOnClickListener(v -> turnPage(false));
-
-        Button next = Ui.secondaryButton(this, "Next  \u2193");
-        next.setOnClickListener(v -> turnPage(true));
-
-        if (landscape) {
-            row.addView(prev, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            np.leftMargin = Ui.dp(this, Ui.GAP);
-            row.addView(next, np);
-        } else {
-            row.addView(prev, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            np.topMargin = Ui.dp(this, Ui.GAP);
-            row.addView(next, np);
-        }
-        return row;
-    }
-
-    /**
-     * A single surface: drag left for next, drag right for prev. A short tap on
-     * either half also turns. Deliberately identical to the main screen's pad,
-     * so the gesture does not change meaning between screens.
-     */
-    private View buildSwipePad() {
-        FrameLayout pad = Ui.pad(this);
-        pad.addView(Ui.padContent(this), new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER));
-
-        final float[] downX = new float[1];
-        final float[] downY = new float[1];
-        final int threshold = Ui.dp(this, SWIPE_THRESHOLD_DP);
-
-        pad.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX[0] = event.getX();
-                    downY[0] = event.getY();
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    float dx = event.getX() - downX[0];
-                    float dy = event.getY() - downY[0];
-                    if (Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                        turnPage(dx < 0);
-                    } else if (Math.abs(dx) < Ui.dp(this, 16) && Math.abs(dy) < Ui.dp(this, 16)) {
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                        turnPage(event.getX() > v.getWidth() / 2f);
-                    }
-                    return true;
-                default:
-                    return true;
-            }
-        });
-
-        return pad;
-    }
-
-    private void toggleMode() {
-        touchMode = !touchMode;
-        prefs.edit().putBoolean(KEY_TOUCH_MODE, touchMode).apply();
+    private void toggleAxis() {
+        padVertical = !padVertical;
+        prefs.edit().putBoolean(KEY_PAD_VERTICAL, padVertical).apply();
         renderTurnArea();
     }
 

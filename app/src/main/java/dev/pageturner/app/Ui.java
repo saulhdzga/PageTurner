@@ -10,6 +10,8 @@ import android.graphics.drawable.StateListDrawable;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -273,62 +275,129 @@ public final class Ui {
      * separates it from BG and the corners make it read as an instrument, not
      * an unfinished view.
      */
-    public static FrameLayout pad(Context context) {
-        FrameLayout view = new FrameLayout(context);
-        view.setBackground(shape(context, SURFACE, RADIUS_CARD, BORDER));
-        return view;
-    }
-
     /**
-     * The idle state of a {@link #pad}: two columns, each a large arrow over its
-     * page direction, plus the tap caption.
+     * One surface that is both a pair of buttons and a gesture pad.
      *
-     * <p>Shared by both screens so the gesture reads the same way everywhere.
-     * The arrows are far larger than the labels because the gesture is the
-     * message; the caption is what keeps the surface from looking empty.
+     * <p>Tapping a half and swiping towards it do the same thing, so a
+     * "buttons" mode and a "touch" mode were two names for one control. What is
+     * worth choosing is the axis: horizontal suits landscape and page-like
+     * gestures, vertical suits one-handed portrait reading.
+     *
+     * @param vertical true for prev-above/next-below, false for left/right
      */
-    public static View padContent(Context context) {
-        LinearLayout content = new LinearLayout(context);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setGravity(Gravity.CENTER);
+    public static FrameLayout actionPad(
+            Context context, boolean vertical, Runnable onPrev, Runnable onNext) {
+        FrameLayout pad = new FrameLayout(context);
+        pad.setBackground(shape(context, SURFACE, RADIUS_CARD, BORDER));
 
         LinearLayout halves = new LinearLayout(context);
-        halves.setOrientation(LinearLayout.HORIZONTAL);
+        halves.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         halves.setGravity(Gravity.CENTER);
-        halves.addView(gesture(context, "\u2190", "next"),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        halves.addView(gesture(context, "\u2192", "prev"),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        content.addView(halves, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView tapHint = micro(context, "tap a half to turn");
-        tapHint.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams tapParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tapParams.topMargin = dp(context, GAP);
-        content.addView(tapHint, tapParams);
+        // Vertical reads "forward is up", like pushing a page away: the top
+        // half advances, which is also what a drag towards the top does.
+        View prevHalf = half(context, vertical ? "\u2193" : "\u2190", "Prev");
+        View nextHalf = half(context, vertical ? "\u2191" : "\u2192", "Next");
+        View first = vertical ? nextHalf : prevHalf;
+        View second = vertical ? prevHalf : nextHalf;
 
-        return content;
+        halves.addView(first, new LinearLayout.LayoutParams(0, 0, 1f));
+
+        View divider = new View(context);
+        divider.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams dividerParams = vertical
+                ? new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 1))
+                : new LinearLayout.LayoutParams(
+                        dp(context, 1), ViewGroup.LayoutParams.MATCH_PARENT);
+        if (vertical) {
+            dividerParams.leftMargin = dp(context, 32);
+            dividerParams.rightMargin = dp(context, 32);
+        } else {
+            dividerParams.topMargin = dp(context, 32);
+            dividerParams.bottomMargin = dp(context, 32);
+        }
+        halves.addView(divider, dividerParams);
+
+        halves.addView(second, new LinearLayout.LayoutParams(0, 0, 1f));
+
+        pad.addView(halves, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final float[] downX = new float[1];
+        final float[] downY = new float[1];
+        final int threshold = dp(context, 56);
+        final int tapSlop = dp(context, 16);
+
+        pad.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX[0] = event.getX();
+                    downY[0] = event.getY();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    float dx = event.getX() - downX[0];
+                    float dy = event.getY() - downY[0];
+                    if (vertical && Math.abs(dy) > threshold && Math.abs(dy) > Math.abs(dx)) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                        // Dragging up advances: forward is towards the top.
+                        if (dy < 0) {
+                            onNext.run();
+                        } else {
+                            onPrev.run();
+                        }
+                    } else if (!vertical && Math.abs(dx) > threshold && Math.abs(dx) > Math.abs(dy)) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                        if (dx < 0) {
+                            onNext.run();
+                        } else {
+                            onPrev.run();
+                        }
+                    } else if (Math.abs(dx) < tapSlop && Math.abs(dy) < tapSlop) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                        // Forward is the top half when vertical (it carries the
+                        // "next" label) and the right half when horizontal.
+                        boolean forward = vertical
+                                ? event.getY() < v.getHeight() / 2f
+                                : event.getX() > v.getWidth() / 2f;
+                        if (forward) {
+                            onNext.run();
+                        } else {
+                            onPrev.run();
+                        }
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        });
+
+        return pad;
     }
 
-    /** One half of the pad hint: a large arrow over a quiet label. */
-    private static View gesture(Context context, String arrow, String caption) {
+    private static View half(Context context, String arrow, String caption) {
         LinearLayout column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER);
 
         TextView glyph = new TextView(context);
         glyph.setText(arrow);
-        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40);
-        glyph.setTextColor(MUTED);
+        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
+        glyph.setTextColor(TEXT);
         glyph.setGravity(Gravity.CENTER);
         glyph.setIncludeFontPadding(false);
         column.addView(glyph);
 
-        TextView text = label(context, caption);
+        TextView text = new TextView(context);
+        text.setText(caption.toUpperCase());
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        text.setLetterSpacing(0.08f);
+        text.setTextColor(MUTED);
         text.setGravity(Gravity.CENTER);
-        column.addView(text);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        textParams.topMargin = dp(context, 6);
+        column.addView(text, textParams);
 
         return column;
     }
