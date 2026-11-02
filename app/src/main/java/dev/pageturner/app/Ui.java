@@ -151,6 +151,11 @@ public final class Ui {
      * The same secondary surface for views that are buttons but are not
      * {@link Button}s (the two-line mode cell).
      */
+    /** The accent fill as a plain drawable, for swapping a button's role. */
+    public static Drawable primarySurface(Context context) {
+        return stateful(context, ACCENT, ACCENT_PRESSED, RADIUS_BUTTON, 0);
+    }
+
     public static Drawable secondarySurface(Context context) {
         return stateful(context, RAISED, RAISED_PRESSED, RADIUS_BUTTON, BORDER);
     }
@@ -184,7 +189,9 @@ public final class Ui {
     private static ColorStateList inkStates(int ink) {
         return new ColorStateList(
                 new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
-                new int[]{withAlpha(ink, 0.45f), ink});
+                // On the flat disabled fill the ink stays legible instead of
+                // fading into it.
+                new int[]{withAlpha(TEXT, 0.55f), ink});
     }
 
     /**
@@ -199,10 +206,14 @@ public final class Ui {
      */
     private static Drawable stateful(Context context, int fill, int pressed,
                                      int radiusDp, int stroke) {
+        // A dimmed accent turns muddy brown and reads as a rendering fault, not
+        // as "unavailable". Disabled collapses to a flat raised surface instead,
+        // which is unmistakably a different state rather than a worse colour.
         int disabledStroke = stroke == 0 ? 0 : withAlpha(stroke, 0.4f);
+        int disabledFill = fill == ACCENT ? RAISED : withAlpha(fill, 0.4f);
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[]{-android.R.attr.state_enabled},
-                shape(context, withAlpha(fill, 0.4f), radiusDp, disabledStroke));
+                shape(context, disabledFill, radiusDp, disabledStroke));
         states.addState(new int[]{android.R.attr.state_pressed},
                 shape(context, pressed, radiusDp, stroke));
         states.addState(new int[]{}, shape(context, fill, radiusDp, stroke));
@@ -301,7 +312,12 @@ public final class Ui {
         View first = vertical ? nextHalf : prevHalf;
         View second = vertical ? prevHalf : nextHalf;
 
-        halves.addView(first, new LinearLayout.LayoutParams(0, 0, 1f));
+        // Weight distributes along the axis only: the cross axis needs an
+        // explicit MATCH_PARENT or the half measures to zero and the pad paints
+        // nothing but its divider.
+        halves.addView(first, vertical
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         View divider = new View(context);
         divider.setBackgroundColor(BORDER);
@@ -319,7 +335,9 @@ public final class Ui {
         }
         halves.addView(divider, dividerParams);
 
-        halves.addView(second, new LinearLayout.LayoutParams(0, 0, 1f));
+        halves.addView(second, vertical
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         pad.addView(halves, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

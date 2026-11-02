@@ -353,6 +353,10 @@ public class ReadAlongActivity extends Activity {
         turnArea.removeAllViews();
         if (axisButton != null) {
             axisButton.setText(padVertical ? "Vertical" : "Horizontal");
+            // Nothing to turn yet: a lone "Horizontal" over an empty screen
+            // reads as an unexplained control.
+            axisButton.setVisibility(bookTitle == null || bookTitle.isEmpty()
+                    ? View.GONE : View.VISIBLE);
         }
 
         LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(
@@ -461,6 +465,7 @@ public class ReadAlongActivity extends Activity {
         alignment = loaded;
         matcher = built;
         bookTitle = loaded.title;
+        renderTurnArea();
         bookDir = audio.getParentFile();
         bookLabel.setText(loaded.title);
         setPage(page.page, page.pages);
@@ -509,6 +514,7 @@ public class ReadAlongActivity extends Activity {
         releasePlayer();
         this.slug = slug;
         bookTitle = title;
+        renderTurnArea();
         bookDir = dir;
         deleteButton.setVisibility(View.GONE);
         downloadArea.setVisibility(View.VISIBLE);
@@ -539,6 +545,7 @@ public class ReadAlongActivity extends Activity {
         downloading = false;
         pending = null;
         downloadButton.setText("Checking the catalog...");
+        styleDownloadButton(true);
         downloadButton.setEnabled(false);
         showBar(false);
         status("Checking the audiobook catalog...");
@@ -578,12 +585,24 @@ public class ReadAlongActivity extends Activity {
         }
         pending = entry;
         downloadButton.setVisibility(View.VISIBLE);
+        styleDownloadButton(true);
         downloadButton.setText(entry.megabytes() > 0
                 ? "Download (" + entry.megabytes() + " MB)"
                 : "Download");
         downloadButton.setEnabled(true);
         status("Not on this phone yet"
                 + (entry.bytes > 0 ? " (" + mbLabel(entry.bytes) + ")" : "") + ".");
+    }
+
+    /**
+     * Download/Retry share one button, but only one of them may be the accent:
+     * Play is the primary action of this screen, so a failed catalog lookup
+     * demotes the retry to a secondary surface.
+     */
+    private void styleDownloadButton(boolean primary) {
+        downloadButton.setBackground(
+                primary ? Ui.primarySurface(this) : Ui.secondarySurface(this));
+        downloadButton.setTextColor(primary ? Ui.ACCENT_INK : Ui.TEXT);
     }
 
     private void catalogFailed(String detail) {
@@ -593,6 +612,8 @@ public class ReadAlongActivity extends Activity {
         pending = null;
         downloadButton.setVisibility(View.VISIBLE);
         downloadButton.setText("Retry");
+        styleDownloadButton(false);
+        styleDownloadButton(false);
         downloadButton.setEnabled(true);
         errorStatus("Cannot reach the audiobook catalog: " + detail);
     }
@@ -1177,6 +1198,8 @@ public class ReadAlongActivity extends Activity {
         int base = alignment == null ? 0 : alignment.wordsPerMinute;
         int wpm = base > 0 ? Math.round(base * speed) : 0;
 
+        // Only page and pace belong here. The rate is already a visible chip, so
+        // echoing it on an otherwise empty line just looks like a stray label.
         StringBuilder line = new StringBuilder();
         if (!pageText.isEmpty()) {
             line.append(pageText);
@@ -1185,11 +1208,12 @@ public class ReadAlongActivity extends Activity {
             if (line.length() > 0) {
                 line.append("  \u00b7  ");
             }
-            line.append("~").append(wpm).append(" wpm at ").append(rate);
-        } else if (line.length() == 0) {
-            line.append(rate);
+            line.append("~").append(wpm).append(" wpm");
         }
         metaLabel.setText(line);
+        // An empty line still occupies height and reads as a missing
+        // value, so it is removed until there is something to say.
+        metaLabel.setVisibility(line.length() == 0 ? View.GONE : View.VISIBLE);
         if (rateButton != null) {
             rateButton.setText(rate);
         }
