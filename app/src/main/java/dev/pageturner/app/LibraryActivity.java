@@ -1504,7 +1504,10 @@ public class LibraryActivity extends Activity {
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setBackground(roundedCard(CARD, 10));
         box.setPadding(pad, dp(10), dp(10), dp(10));
-        outer.addView(box);
+        // Without explicit MATCH_PARENT the card wraps its text, so a row with a
+        // progress bar (MATCH_PARENT child) is wider than one without.
+        outer.addView(box, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -1612,7 +1615,7 @@ public class LibraryActivity extends Activity {
             label = "Read";
             color = Ui.OK;
         } else if (row.percent > 0) {
-            glyph = "\u25D0";
+            glyph = "\u25CF";
             label = row.percent + "%";
             color = Ui.ACCENT;
         } else {
@@ -1946,12 +1949,21 @@ public class LibraryActivity extends Activity {
 
         int columns = gridColumns();
         int coverHeight = Math.round(tileWidth(columns) * 1.5f);
+        // tileWidth() derives the column from the screen minus this inset, so
+        // the rows have to leave the same gutter; otherwise the columns are
+        // laid out wider than the covers were sized for and the last one ends
+        // flush against the screen edge.
+        int inset = dp(16);
 
         LinearLayout group = null;
         LinearLayout tileRow = null;
         int filled = 0;
         for (Row row : rows) {
             if (row.isHeader) {
+                // Finish the previous section first. Padding only the final
+                // row of the whole list let a short section stretch its tiles
+                // across the screen.
+                padRow(tileRow, filled, columns);
                 group = new LinearLayout(this);
                 group.setOrientation(LinearLayout.VERTICAL);
                 group.addView(headerView(row.title));
@@ -1974,6 +1986,8 @@ public class LibraryActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
                 rowParams.topMargin = dp(12);
+                rowParams.leftMargin = inset;
+                rowParams.rightMargin = inset;
                 group.addView(tileRow, rowParams);
                 filled = 0;
             }
@@ -1995,8 +2009,20 @@ public class LibraryActivity extends Activity {
             filled++;
         }
 
-        // Pad an incomplete last row so a lone tile keeps a full column's width
-        // instead of stretching across the screen.
+        // Pad the last row of the list; every earlier section is padded when
+        // its next header closes it.
+        padRow(tileRow, filled, columns);
+
+        final int target = restore;
+        groupedGrid.post(() -> groupedGrid.scrollTo(0, target));
+    }
+
+    /**
+     * Fills the rest of a row with empty weighted cells. Without them a short
+     * section would stretch its tiles to fill the line instead of keeping the
+     * same column width as the rest of the grid.
+     */
+    private void padRow(LinearLayout tileRow, int filled, int columns) {
         while (tileRow != null && filled < columns) {
             View spacer = new View(this);
             LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
@@ -2007,9 +2033,6 @@ public class LibraryActivity extends Activity {
             tileRow.addView(spacer, spacerParams);
             filled++;
         }
-
-        final int target = restore;
-        groupedGrid.post(() -> groupedGrid.scrollTo(0, target));
     }
 
     /** Full-width section heading, shared by the list and the grouped grid. */

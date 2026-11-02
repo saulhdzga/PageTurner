@@ -1,0 +1,94 @@
+# App development helpers
+
+Tooling for driving the Android app in an emulator without the hardware it
+normally talks to.
+
+## Mock library cache
+
+The library screen paints itself from a cache file that the last successful
+refresh wrote (`LibraryCache.java`). `mock_library.py` writes that same file
+from a fixed library, so the screen can be rendered with no CWA, no Kindle and
+no network.
+
+The fixture is shaped to hit the cases that keep breaking:
+
+- **43 books**: Dune (12), The Expanse (6), Trilogía de los Tres Cuerpos (2),
+  Foundation (7), Earthsea (6), and 10 standalones. Short sections (2 books) and
+  full ones (12, which divides evenly by three) are both present because they
+  exercise the grouped-grid row padding differently.
+- **6 missing books**, two of them inside Dune, so `↓ Not on Kindle` appears in
+  the series it belongs to instead of in an appendix.
+- **Mixed progress**: 0%, six mid-book, three finished, so `✓ Read`, `◐ N%` and
+  `↓ Not on Kindle` all render in the list and the tiles.
+- **`meta` only for series books**, with `series` and `series_index`; the
+  standalones have no entry and group under `Standalone`.
+- **Empty `coverUrl`**: no network in the emulator, so the tiles must lay out
+  from the letter placeholder alone.
+
+### File name
+
+`LibraryCache.key(url, user)` is the file identity:
+
+```
+library-cache-<sha256(trim(cwa_url) + "\n" + trim(cwa_user))>.json
+```
+
+That is a SHA-256 of the URL, a newline, and the user. Both are trimmed, and
+nothing secret is hashed (no password), so pointing the app at another account
+selects another file. The script prints the canonical name every run; use
+`--cwa-url`/`--cwa-user` to regenerate for a different account.
+
+### Generate
+
+```sh
+python3 ops/app-dev/mock_library.py \
+    --cwa-url https://books.example.dev --cwa-user saul \
+    -o /tmp/library-cache-XXXX.json
+```
+
+`-o` takes a path or a directory; without it the file lands in the current
+directory under the canonical name. `--prefs-xml` prints the matching
+SharedPreferences XML instead of writing a cache.
+
+### Load it into the emulator
+
+The name below must be the one the script printed, and the prefs must carry the
+same `cwa_url`/`cwa_user` or the hash will not match the file. `run-as` needs a
+debug build, which is what `tools/build.sh` produces.
+
+```sh
+python3 ops/app-dev/mock_library.py --cwa-url https://books.example.dev --cwa-user saul -o /tmp/library-cache-XXXX.json
+ssh lab "docker exec -i android-container sh -c 'cat > /tmp/mock.json'" < /tmp/library-cache-XXXX.json
+ssh lab "docker exec android-container adb push /tmp/mock.json /data/local/tmp/mock.json"
+ssh lab "docker exec android-container adb shell \"run-as dev.pageturner.app sh -c 'mkdir -p files; cp /data/local/tmp/mock.json files/<name>.json'\""
+```
+
+Write the prefs while the app is stopped, or the process will save its
+in-memory copy back over them. Base64 keeps the URL out of every quoting layer:
+
+```sh
+PREF_B64=$(python3 ops/app-dev/mock_library.py --cwa-url https://books.example.dev --cwa-user saul --prefs-xml | base64 -w0)
+ssh lab "docker exec android-container adb shell am force-stop dev.pageturner.app"
+ssh lab "docker exec android-container adb shell \"run-as dev.pageturner.app sh -c 'echo $PREF_B64 | base64 -d > shared_prefs/pageturn.xml'\""
+ssh lab "docker exec android-container adb shell monkey -p dev.pageturner.app -c android.intent.category.LAUNCHER 1"
+# LibraryActivity is not exported, so it has to be opened from the home
+# screen rather than with `am start`. Coordinates below are for 1440x3040.
+ssh lab "docker exec android-container adb shell input tap 720 660"
+```
+
+`--prefs-xml` also sets `library_sort=3` (series) and `library_grid=true`.
+Series sorting is what produces the section headers (`DUNE · 12 books`); title
+sorting has none by design, so a fixture edited to sort by title will look
+headerless. The file it prints replaces `shared_prefs/pageturn.xml`, so any
+other preference on the device (Kindle address, credentials) is reset with it.
+`am start -n dev.pageturner.app/.LibraryActivity` does not work: the activity
+is `exported="false"` and the shell gets a `Permission Denial`.
+
+### Notes
+
+- The refresh after launch will fail (no CWA) on purpose: the screen keeps the
+  cached rows and says `Showing saved library · updating…`. If the emulator can
+  reach the URL, the refresh replaces the fixture with the real catalogue.
+- Changing the URL or user changes the file name. The app deletes caches for
+  accounts it no longer has configured (`LibraryCache.prune`), so regenerate
+  instead of renaming the file.
