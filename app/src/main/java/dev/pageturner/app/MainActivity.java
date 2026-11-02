@@ -168,12 +168,10 @@ public class MainActivity extends Activity {
                 .build());
 
         mediaSession.setActive(true);
-        mediaLabel.setText("media session active");
     }
 
     private void onMediaCommand(String name, String pageCommand) {
         Log.i(TAG, "media: " + name);
-        ui.post(() -> mediaLabel.setText("media: " + name));
         turn(pageCommand);
     }
 
@@ -214,15 +212,6 @@ public class MainActivity extends Activity {
         deviceLabel = Ui.pill(this, "");
         badgeRow.addView(deviceLabel);
 
-        // The media session is plumbing, not an action. It keeps its own line,
-        // without a second dot next to the connection one.
-        mediaLabel = Ui.micro(this, "");
-        LinearLayout.LayoutParams mediaParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        mediaParams.leftMargin = Ui.dp(this, Ui.GAP);
-        mediaLabel.setGravity(Gravity.END);
-        badgeRow.addView(mediaLabel, mediaParams);
-
         root.addView(badgeRow);
 
         // Library is the only secondary action left: Scan and the axis cell
@@ -252,13 +241,14 @@ public class MainActivity extends Activity {
 
         mainArea = new LinearLayout(this);
         mainArea.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams mainParams =
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        boolean shortScreen = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        // A fixed band, not a weighted row: a weighted child inside a scroll
+        // container measures against unbounded height, swallows the screen and
+        // pushes the status line out of reach.
+        LinearLayout.LayoutParams mainParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, shortScreen ? 220 : 340));
         mainParams.setMargins(pad, Ui.dp(this, Ui.SECTION), pad, Ui.dp(this, Ui.GAP));
-        // A landscape phone leaves the weighted row almost nothing, and the pad's
-        // labels were clipped away entirely. A floor plus a scroll container means
-        // content is never cut: it either fits or it can be scrolled to.
-        mainArea.setMinimumHeight(Ui.dp(this, 220));
         root.addView(mainArea, mainParams);
 
         statusLabel = Ui.label(this, "");

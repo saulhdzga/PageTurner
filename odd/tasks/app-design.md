@@ -62,3 +62,21 @@ line of text in the middle. Nothing was rounded, bordered or spaced with intent.
   rate chip restored; build green (155 KB APK); committed. `LibraryActivity` was
   left alone — it is a long list screen and the risk/benefit of a blind
   restyle is worse.
+
+## Second pass (after seeing it in the emulator and on the phone)
+
+- **Settings screen.** The remote was carrying an address pill, a Scan button and
+  an axis toggle. Everything that configures the device now lives in Settings,
+  including the CWA credentials that were hidden in the library overflow. The
+  remote shows a badge instead: connected / disconnected / no Kindle set.
+- **The pad is a fixed band**, not a weighted row. A weighted child inside the
+  scroll container measured against unbounded height, swallowed the screen and
+  pushed the status line out of reach.
+- **Media session is plumbing, not UI.** Its label was removed from the screen,
+  and the session itself was the cause of a real bug: the remote claimed to be
+  playing (to win media-button routing) and mapped `pause` to a previous-page
+  command, so pausing on a Bluetooth speaker turned the Kindle back and the
+  audio restarted the page. The remote now advertises only skip-next/previous;
+  read-along owns a session whose state is the real player state.
+- Read-along in landscape still collapses the sentence card to a strip: the
+  fixed chrome plus the pad eats the height. Unfixed.
