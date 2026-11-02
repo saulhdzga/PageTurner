@@ -51,6 +51,12 @@ public final class Ui {
     /** Text and glyphs that sit on {@link #ACCENT}. */
     public static final int ACCENT_INK = 0xFF1A1206;
     public static final int OK = 0xFF46B17B;
+    /**
+     * Informational state that is not a warning: a catalogue book that is not
+     * on the device yet. Blue keeps it distinct from the amber "in progress"
+     * state and from the green "read" one.
+     */
+    public static final int INFO = 0xFF6EA8DC;
     public static final int ERROR = 0xFFE05C5C;
 
     /** Secondary surfaces darken instead of brightening when held. */

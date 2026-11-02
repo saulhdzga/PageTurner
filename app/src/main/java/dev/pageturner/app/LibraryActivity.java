@@ -3,6 +3,7 @@ package dev.pageturner.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -10,7 +11,10 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.RelativeSizeSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -22,6 +26,7 @@ import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -44,8 +49,10 @@ import dev.pageturner.core.KindleClient;
  * "Daniel Suárez - Daemon" is author - title). So the author is taken from the
  * catalogue when a book matches, and never parsed out of the file name.
  *
- * <p>Rows show a name and, when known, an author. File paths are available
- * behind the Paths toggle rather than shown by default.
+ * <p>One list for both sources: a title that is only in CWA sits with its
+ * series and carries a marker, because the reader is browsing one library, not
+ * two. Rows show a title, an author, and a compact series/state line. File
+ * paths are available behind the Paths toggle rather than shown by default.
  */
 public class LibraryActivity extends Activity {
 
@@ -69,7 +76,6 @@ public class LibraryActivity extends Activity {
     private static final int TEXT = 0xFFEEEEEE;
     private static final int MUTED = 0xFF888888;
     private static final int HEADER = 0xFF9BB4D0;
-    private static final int BADGE = 0xFFD9A066;
 
     private static final int TYPE_HEADER = 0;
     private static final int TYPE_BOOK = 1;
@@ -97,6 +103,13 @@ public class LibraryActivity extends Activity {
     private GridAdapter gridAdapter;
     private ListView listView;
     private GridView gridView;
+    /** Only built when the current ordering has section labels. */
+    private ScrollView groupedGrid;
+    private LinearLayout groupedContainer;
+    /** True when the current rows carry section labels and belong in the grouped grid. */
+    private boolean groupedActive;
+    /** Last rows handed to the grid, so it can be built when Grid mode is toggled on. */
+    private List<Row> gridRows = new ArrayList<>();
     private Button pathsButton;
     private Button sortButton;
     private Button viewButton;
@@ -164,6 +177,14 @@ public class LibraryActivity extends Activity {
         if (coverLoader != null) {
             coverLoader.shutdown();
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // The manifest absorbs rotations, so the activity is not recreated and
+        // the grouped grid has to pick up its landscape column count by hand.
+        renderRows();
     }
 
     // ------------------------------------------------------------------ ui
@@ -274,9 +295,21 @@ public class LibraryActivity extends Activity {
             return true;
         });
 
+        groupedGrid = new ScrollView(this);
+        groupedContainer = new LinearLayout(this);
+        groupedContainer.setOrientation(LinearLayout.VERTICAL);
+        // No horizontal padding: the tiles must keep the width they have inside
+        // the GridView, which runs edge to edge. Headers keep their own inset.
+        groupedContainer.setPadding(0, 0, 0, dp(16));
+        groupedGrid.addView(groupedContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
         root.addView(listView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(gridView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(groupedGrid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         updateViewMode();
@@ -393,9 +426,21 @@ public class LibraryActivity extends Activity {
         if (viewButton != null) {
             viewButton.setText(gridMode ? "View: Grid" : "View: List");
         }
-        if (listView != null && gridView != null) {
+        // Built lazily: toggling Grid on after a list render must not show an
+        // empty scroll view just because the content was skipped while hidden.
+        if (gridMode && groupedActive && groupedContainer != null
+                && groupedContainer.getChildCount() == 0) {
+            buildGroupedGrid(gridRows);
+        }
+        boolean grouped = gridMode && groupedActive;
+        if (listView != null) {
             listView.setVisibility(gridMode ? View.GONE : View.VISIBLE);
-            gridView.setVisibility(gridMode ? View.VISIBLE : View.GONE);
+        }
+        if (gridView != null) {
+            gridView.setVisibility(gridMode && !grouped ? View.VISIBLE : View.GONE);
+        }
+        if (groupedGrid != null) {
+            groupedGrid.setVisibility(grouped ? View.VISIBLE : View.GONE);
         }
     }
 
@@ -1049,8 +1094,10 @@ public class LibraryActivity extends Activity {
         List<Row> rows = new ArrayList<>();
         if (installed == null && catalog == null && shelfBooks == null) {
             adapter.setRows(rows);
+            applyGridRows(rows, false);
             return;
         }
+        boolean sectioned = false;
 
         if (shelfBooks != null) {
             rows.add(Row.header("Shelf: " + shelfName + " (" + shelfBooks.size() + ")"));
@@ -1059,28 +1106,20 @@ public class LibraryActivity extends Activity {
             for (CwaClient.CwaBook book : shelfSorted) {
                 BookEntry onDevice = findInstalled(book);
                 boolean absent = installed != null && onDevice == null;
-                String subtitle;
-                if (showPaths) {
-                    subtitle = onDevice != null ? onDevice.path : book.href;
-                } else if (book.author.isEmpty()) {
-                    subtitle = absent ? "not on the Kindle" : "";
-                } else {
-                    subtitle = absent ? book.author + " · not on the Kindle" : book.author;
-                }
-                rows.add(Row.book(book.title, subtitle,
+                rows.add(Row.book(book.title, book.author, seriesTag(book.title),
                         onDevice != null ? onDevice.path : book.href,
-                        onDevice != null, book.coverHref, absent));
+                        onDevice != null, book.coverHref, absent, false, -1, book.updated));
             }
             adapter.setRows(rows);
-            if (gridAdapter != null) {
-                gridAdapter.setRows(rows);
-            }
+            applyGridRows(rows, false);
             return;
         }
 
-        // Grid mode has no room for section headers, so the progress shelf is
-        // list-only; in the grid each row still shows its own bar and marker.
-        if (!gridMode && progressEntries != null && !progressEntries.isEmpty()) {
+        // The progress shelf is a list shortcut to what is being read, not part
+        // of the ordering. It is always built and marked shelfOnly, so the grid
+        // can drop it without the list losing it when the reader toggles away
+        // and back.
+        if (progressEntries != null && !progressEntries.isEmpty()) {
             List<dev.pageturner.core.ProgressEntry> reading = new ArrayList<>();
             for (dev.pageturner.core.ProgressEntry entry : progressEntries) {
                 // 0% means opened and never advanced; finished means done.
@@ -1092,92 +1131,88 @@ public class LibraryActivity extends Activity {
             }
             if (!reading.isEmpty()) {
                 reading.sort((a, b) -> Integer.compare(b.percent, a.percent));
-                rows.add(Row.header("In progress (" + reading.size() + ")"));
+                Row shelfHeader = Row.header("In progress (" + reading.size() + ")");
+                shelfHeader.shelfOnly = true;
+                rows.add(shelfHeader);
                 for (dev.pageturner.core.ProgressEntry entry : reading) {
                     BookEntry deviceEntry = new BookEntry(entry.name, entry.path);
                     CwaClient.CwaBook match = bestMatch(deviceEntry, catalog);
                     String title = match != null && !match.title.isEmpty()
                             ? match.title : deviceEntry.baseName();
-                    String subtitle = showPaths
-                            ? entry.path
-                            : entry.percent + "%"
-                                + (match == null || match.author.isEmpty() ? "" : " · " + match.author);
-                    rows.add(Row.book(title, subtitle, entry.path, true,
-                            match == null ? "" : match.coverHref, false));
+                    Row shelfRow = Row.book(title,
+                            match == null ? "" : match.author,
+                            seriesTag(title),
+                            entry.path, true,
+                            match == null ? "" : match.coverHref,
+                            false, false, entry.percent,
+                            match == null ? "" : match.updated);
+                    shelfRow.shelfOnly = true;
+                    rows.add(shelfRow);
                 }
             }
         }
 
-        if (installed != null) {
-            rows.add(Row.header("On the Kindle (" + installed.size() + ")"));
-            // Sorted here rather than trusting feed order: Calibre orders by
-            // raw bytes, so accented titles land after 'z'.
-            List<BookEntry> sorted = new ArrayList<>(installed);
-            final java.util.Map<String, CwaClient.CwaBook> matches = new java.util.HashMap<>();
-            final java.util.Map<String, String> titles = new java.util.HashMap<>();
-            for (BookEntry book : sorted) {
-                CwaClient.CwaBook match = bestMatch(book, catalog);
-                matches.put(book.path, match);
-                titles.put(book.path, match != null && !match.title.isEmpty()
-                        ? match.title : book.baseName());
+        // Progress is keyed by device path, which is also how the merged list
+        // identifies a book, so a device row can show its percentage directly.
+        java.util.Map<String, dev.pageturner.core.ProgressEntry> progressByPath =
+                new java.util.HashMap<>();
+        if (progressEntries != null) {
+            for (dev.pageturner.core.ProgressEntry entry : progressEntries) {
+                progressByPath.put(entry.path, entry);
             }
-            sorted.sort((a, b) -> {
-                CwaClient.CwaBook ma = matches.get(a.path);
-                CwaClient.CwaBook mb = matches.get(b.path);
-                return compare(titles.get(a.path),
-                        ma == null ? "" : ma.author, ma == null ? "" : ma.updated,
-                        titles.get(b.path),
-                        mb == null ? "" : mb.author, mb == null ? "" : mb.updated);
-            });
-            java.util.Map<String, Integer> counts = new java.util.HashMap<>();
-            for (BookEntry book : sorted) {
-                CwaClient.CwaBook match = matches.get(book.path);
-                String label = sectionLabel(titles.get(book.path),
+        }
+
+        if (installed != null) {
+            // One list for both sources. A catalogue title the Kindle does not
+            // have is not a different kind of book here: it belongs in its
+            // series block, marked, instead of in an appendix at the bottom.
+            List<Row> merged = new ArrayList<>();
+            for (BookEntry book : installed) {
+                CwaClient.CwaBook match = bestMatch(book, catalog);
+                String title = match != null && !match.title.isEmpty()
+                        ? match.title : book.baseName();
+                dev.pageturner.core.ProgressEntry progress = progressByPath.get(book.path);
+                merged.add(Row.book(title,
                         match == null ? "" : match.author,
-                        match == null ? "" : match.updated);
+                        seriesTag(title),
+                        book.path, true,
+                        match == null ? "" : match.coverHref,
+                        false,
+                        progress != null && progress.finished,
+                        progress == null ? -1 : progress.percent,
+                        match == null ? "" : match.updated));
+            }
+            if (catalogMissing != null) {
+                for (CwaClient.CwaBook book : catalogMissing) {
+                    merged.add(Row.book(book.title, book.author, seriesTag(book.title),
+                            book.href, false, book.coverHref,
+                            true, false, -1, book.updated));
+                }
+            }
+            // Sorted together rather than trusting either feed: Calibre orders
+            // by raw bytes, so accented titles land after 'z'.
+            merged.sort((a, b) -> compare(a.title, a.author, a.updated,
+                    b.title, b.author, b.updated));
+
+            java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+            for (Row book : merged) {
+                String label = sectionLabel(book.title, book.author, book.updated);
                 if (label != null) {
                     counts.put(label, counts.containsKey(label) ? counts.get(label) + 1 : 1);
                 }
             }
             String previousLabel = null;
-            for (BookEntry book : sorted) {
-                CwaClient.CwaBook match = matches.get(book.path);
-                String author = match == null ? "" : match.author;
-                String title = titles.get(book.path);
-                String label = sectionLabel(title, author, match == null ? "" : match.updated);
+            for (Row book : merged) {
+                String label = sectionLabel(book.title, book.author, book.updated);
                 if (label != null && !label.equals(previousLabel)) {
                     Integer n = counts.get(label);
                     rows.add(Row.header(n != null && n > 1 ? label + " \u00b7 " + n + " books" : label));
                     previousLabel = label;
+                    sectioned = true;
                 }
-                String tag = seriesTag(title);
-                String subtitle;
-                if (showPaths) {
-                    subtitle = book.path;
-                } else if (tag.isEmpty()) {
-                    subtitle = author;
-                } else {
-                    subtitle = author.isEmpty() ? tag : author + " \u00b7 " + tag;
-                }
-                rows.add(Row.book(title, subtitle, book.path, true,
-                        match == null ? "" : match.coverHref, false));
+                rows.add(book);
             }
-        }
-
-        if (catalogMissing != null && installed != null) {
-            rows.add(Row.header("In CWA, not on the Kindle (" + catalogMissing.size() + ")"));
-            List<CwaClient.CwaBook> missingSorted = new ArrayList<>(catalogMissing);
-            sortCatalog(missingSorted);
-            for (CwaClient.CwaBook book : missingSorted) {
-                String subtitle = showPaths
-                        ? book.href
-                        : (book.author.isEmpty()
-                            ? "not on the Kindle"
-                            : book.author + " · not on the Kindle");
-                rows.add(Row.book(book.title, subtitle, book.href, false,
-                        book.coverHref, true));
-            }
-        } else if (catalog != null && installed == null) {
+        } else if (catalog != null) {
             // Kindle unreachable: the catalogue is still useful, but nothing
             // can be claimed to be missing, so no badge.
             rows.add(Row.header("CWA catalogue (" + catalog.size() + ")"));
@@ -1197,21 +1232,48 @@ public class LibraryActivity extends Activity {
                     Integer n = catCounts.get(catLabel);
                     rows.add(Row.header(n != null && n > 1 ? catLabel + " \u00b7 " + n + " books" : catLabel));
                     previousCat = catLabel;
+                    sectioned = true;
                 }
-                String tag = seriesTag(book.title);
-                String subtitle = showPaths
-                        ? book.href
-                        : (tag.isEmpty() ? book.author
-                            : (book.author.isEmpty() ? tag : book.author + " \u00b7 " + tag));
-                rows.add(Row.book(book.title, subtitle, book.href, false,
-                        book.coverHref, false));
+                rows.add(Row.book(book.title, book.author, seriesTag(book.title),
+                        book.href, false, book.coverHref, false, false, -1, book.updated));
             }
         }
 
         adapter.setRows(rows);
-        if (gridAdapter != null) {
-            gridAdapter.setRows(rows);
+        applyGridRows(rows, sectioned);
+    }
+
+    /**
+     * Hands the flat list to the right grid: the grouped scroll view when the
+     * ordering produces section labels, the plain GridView otherwise.
+     *
+     * <p>The grouped content is only built while Grid mode is on; a list-mode
+     * render just records that the rows are sectioned, and the scroll view is
+     * filled the moment the reader switches to Grid.
+     */
+    private void applyGridRows(List<Row> rows, boolean sectioned) {
+        // The in-progress shelf is a list shortcut, not an ordering section.
+        // Keeping it out here means the grid looks the same whether it was
+        // built straight in grid mode or reached by toggling from list mode.
+        List<Row> grid = new ArrayList<>();
+        for (Row row : rows) {
+            if (!row.shelfOnly) {
+                grid.add(row);
+            }
         }
+        gridRows = grid;
+        if (gridAdapter != null) {
+            gridAdapter.setRows(grid);
+        }
+        groupedActive = sectioned;
+        if (gridMode && groupedActive) {
+            buildGroupedGrid(gridRows);
+        } else if (groupedContainer != null) {
+            // Free the previous render: a hidden scroll view should not hold a
+            // full copy of the library.
+            groupedContainer.removeAllViews();
+        }
+        updateViewMode();
     }
 
     /**
@@ -1423,6 +1485,201 @@ public class LibraryActivity extends Activity {
 
     // ------------------------------------------------------------ adapter
 
+    /**
+     * One list row: title, author, then a status line that carries the series
+     * position and the book's state, with the cover on the right.
+     *
+     * <p>The cover is 48 dp wide so the text column keeps a usable measure on a
+     * 360 dp screen; at 2:3 the thumbnail is 72 dp tall and the row does not
+     * grow past two lines of title for all but the longest names.
+     */
+    private View listRow(Row row) {
+        int pad = dp(16);
+
+        LinearLayout outer = new LinearLayout(this);
+        outer.setPadding(pad, dp(3), pad, dp(3));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setBackground(roundedCard(CARD, 10));
+        box.setPadding(pad, dp(10), dp(10), dp(10));
+        outer.addView(box);
+
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = Ui.title(this, row.title);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        column.addView(title);
+
+        if (!row.author.isEmpty()) {
+            TextView author = Ui.label(this, row.author);
+            author.setSingleLine(true);
+            author.setEllipsize(TextUtils.TruncateAt.END);
+            author.setPadding(0, dp(2), 0, 0);
+            column.addView(author);
+        }
+
+        View status = statusLine(row);
+        if (status != null) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.topMargin = dp(6);
+            column.addView(status, params);
+        }
+
+        if (showPaths) {
+            TextView path = Ui.micro(this, row.path);
+            path.setSingleLine(true);
+            path.setEllipsize(TextUtils.TruncateAt.END);
+            path.setPadding(0, dp(4), 0, 0);
+            column.addView(path);
+        }
+
+        // Only an unfinished book has a bar: a finished one is already fully
+        // read, and the badge says so without drawing a full-width line.
+        if (row.percent > 0 && !row.finished) {
+            column.addView(progressBar(row.percent));
+        }
+
+        box.addView(column, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout.LayoutParams thumbParams = new LinearLayout.LayoutParams(
+                dp(48), dp(72));
+        thumbParams.leftMargin = dp(12);
+        box.addView(coverThumb(row), thumbParams);
+
+        return outer;
+    }
+
+    /**
+     * Series position on the left, state on the right. One line only: the
+     * series tag yields with an ellipsis before the state does, because the
+     * state is the part the reader cannot infer from anything else.
+     */
+    private View statusLine(Row row) {
+        TextView chip = stateChip(row);
+        boolean hasSeries = !row.series.isEmpty();
+        if (!hasSeries && chip == null) {
+            return null;
+        }
+
+        LinearLayout line = new LinearLayout(this);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+
+        if (hasSeries) {
+            TextView series = new TextView(this);
+            series.setText(row.series);
+            series.setTextColor(MUTED);
+            series.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            series.setSingleLine(true);
+            series.setEllipsize(TextUtils.TruncateAt.END);
+            line.addView(series, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+
+        if (chip != null) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (hasSeries) {
+                params.leftMargin = dp(8);
+            }
+            line.addView(chip, params);
+        }
+        return line;
+    }
+
+    /**
+     * The one state vocabulary, shared with the grid badge: a tick for read, a
+     * half circle plus the percentage for reading, an arrow for a catalogue
+     * book the device does not have. Colour alone is not enough at 12 sp, so
+     * the glyph and the words carry the meaning too.
+     */
+    private TextView stateChip(Row row) {
+        String glyph;
+        String label;
+        int color;
+        if (row.absent) {
+            glyph = "\u2193";
+            label = "Not on Kindle";
+            color = Ui.INFO;
+        } else if (row.finished) {
+            glyph = "\u2713";
+            label = "Read";
+            color = Ui.OK;
+        } else if (row.percent > 0) {
+            glyph = "\u25D0";
+            label = row.percent + "%";
+            color = Ui.ACCENT;
+        } else {
+            return null;
+        }
+
+        TextView chip = new TextView(this);
+        chip.setText(glyphText(glyph, label));
+        chip.setTextColor(color);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        chip.setSingleLine(true);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setIncludeFontPadding(false);
+        chip.setPadding(dp(7), dp(2), dp(8), dp(2));
+        // A tint of the state colour instead of a solid fill: the words stay
+        // the loudest part and the chip does not compete with the title.
+        chip.setBackground(roundedCard(tint(color, 0.14f), 999));
+        chip.setContentDescription(label);
+        return chip;
+    }
+
+    /** The 48 x 72 dp cover on the right of a list row. */
+    private View coverThumb(Row row) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(roundedCard(0xFF2A2A30, 6));
+        frame.setClipToOutline(true);
+
+        final TextView initial = new TextView(this);
+        initial.setText(initialOf(row.title));
+        initial.setTextColor(MUTED);
+        initial.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        initial.setGravity(Gravity.CENTER);
+        frame.addView(initial, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        frame.addView(image, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (!row.coverUrl.isEmpty() && coverLoader != null) {
+            // 72 dp is the thumbnail height, and the loader downsamples against
+            // it, so a list row costs a small bitmap instead of a full cover.
+            coverLoader.load(row.coverUrl, dp(72), bitmap -> {
+                if (bitmap != null) {
+                    image.setImageBitmap(bitmap);
+                    initial.setVisibility(View.GONE);
+                }
+            });
+        }
+        return frame;
+    }
+
+    /** A glyph slightly larger than its label, so it reads as an icon at 12 sp. */
+    private static CharSequence glyphText(String glyph, String label) {
+        SpannableString text = new SpannableString(glyph + " " + label);
+        text.setSpan(new RelativeSizeSpan(1.15f), 0, glyph.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
+    }
+
+    private static int tint(int color, float alpha) {
+        int a = Math.round(255f * alpha);
+        return (color & 0x00FFFFFF) | (a << 24);
+    }
+
     private final class LibraryAdapter extends BaseAdapter {
 
         private final List<Row> rows = new ArrayList<>();
@@ -1466,60 +1723,17 @@ public class LibraryActivity extends Activity {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             Row row = rows.get(position);
-            int pad = dp(16);
-
             if (row.isHeader) {
-                TextView header = new TextView(LibraryActivity.this);
-                header.setText(row.title);
-                header.setTextColor(HEADER);
-                header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-                header.setTypeface(Typeface.DEFAULT_BOLD);
-                header.setPadding(pad, dp(14), pad, dp(6));
-                return header;
+                return headerView(row.title);
             }
-
-            LinearLayout outer = new LinearLayout(LibraryActivity.this);
-            outer.setPadding(pad, dp(3), pad, dp(3));
-
-            LinearLayout box = new LinearLayout(LibraryActivity.this);
-            box.setOrientation(LinearLayout.VERTICAL);
-            box.setBackground(roundedCard(CARD, 10));
-            box.setPadding(pad, dp(12), pad, dp(12));
-            outer.addView(box);
-
-            TextView title = new TextView(LibraryActivity.this);
-            title.setText(row.title);
-            title.setTextColor(TEXT);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            box.addView(title);
-
-            if (row.subtitle != null && !row.subtitle.isEmpty()) {
-                TextView subtitle = new TextView(LibraryActivity.this);
-                subtitle.setText(row.subtitle);
-                subtitle.setTextColor(MUTED);
-                subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                if (row.showBadge) {
-                    // The list has no cover to overlay, so the marker rides
-                    // along with the subtitle instead of taking its own line.
-                    subtitle.setTextColor(BADGE);
-                }
-                if (row.finished) {
-                    subtitle.setText(subtitle.getText() + " · read");
-                    subtitle.setTextColor(0xFF7FBF7F);
-                }
-                box.addView(subtitle);
-            }
-
-            if (row.percent >= 0) {
-                box.addView(progressBar(row.percent));
-            }
-            return outer;
+            return listRow(row);
         }
     }
 
     /**
      * Cover grid. Headers are dropped: a grid has no full-width row to put them
-     * in, and the subtitle already says whether a book is on the device.
+     * in, and the corner badge carries the state that the list puts on its
+     * status line.
      */
     private final class GridAdapter extends BaseAdapter {
 
@@ -1528,7 +1742,9 @@ public class LibraryActivity extends Activity {
         void setRows(List<Row> all) {
             rows.clear();
             for (Row row : all) {
-                if (!row.isHeader) {
+                // The in-progress shelf only exists in the list; a plain grid
+                // has no header to explain a block of repeated books.
+                if (!row.isHeader && !row.shelfOnly) {
                     rows.add(row);
                 }
             }
@@ -1555,103 +1771,282 @@ public class LibraryActivity extends Activity {
             Row row = rows.get(position);
             // Covers are portrait. A fixed height made them look square, so the
             // tile height follows the real column width at roughly 2:3.
-            int coverHeight = Math.round(tileWidth() * 1.5f);
-
-            LinearLayout box = new LinearLayout(LibraryActivity.this);
-            box.setOrientation(LinearLayout.VERTICAL);
-
-            FrameLayout frame = new FrameLayout(LibraryActivity.this);
-            frame.setBackground(roundedCard(CARD, 8));
-            // Clipping to the outline gives the cover the same rounded corners.
-            frame.setClipToOutline(true);
-
-            ImageView image = new ImageView(LibraryActivity.this);
-            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            frame.addView(image, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
-
-            // Stand-in while the cover loads, and the permanent look for books
-            // the catalogue has no cover for.
-            final TextView initial = new TextView(LibraryActivity.this);
-            initial.setText(initialOf(row.title));
-            initial.setTextColor(MUTED);
-            initial.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
-            initial.setGravity(Gravity.CENTER);
-            frame.addView(initial, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
-
-            // Overlay instead of an extra text line: a badge row changed the
-            // tile height and made the grid ragged.
-            if (row.finished) {
-                TextView read = new TextView(LibraryActivity.this);
-                read.setText("READ");
-                read.setTextColor(0xFF101010);
-                read.setBackgroundColor(0xFF7FBF7F);
-                read.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-                read.setTypeface(Typeface.DEFAULT_BOLD);
-                read.setGravity(Gravity.CENTER);
-                read.setPadding(dp(4), dp(2), dp(4), dp(2));
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP | Gravity.START);
-                params.topMargin = dp(4);
-                params.leftMargin = dp(4);
-                frame.addView(read, params);
-            }
-
-            if (row.showBadge) {
-                TextView banner = new TextView(LibraryActivity.this);
-                banner.setText("IN CWA");
-                banner.setTextColor(0xFFFFFFFF);
-                banner.setBackgroundColor(0xCC101010);
-                banner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-                banner.setTypeface(Typeface.DEFAULT_BOLD);
-                banner.setGravity(Gravity.CENTER);
-                banner.setPadding(0, dp(2), 0, dp(2));
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.BOTTOM);
-                frame.addView(banner, params);
-            }
-
-            box.addView(frame, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
-
-            // Fixed-height text block: a two-line title next to a one-line one
-            // used to make tiles differ in height, which shifted the row.
-            TextView title = new TextView(LibraryActivity.this);
-            title.setText(row.title);
-            title.setTextColor(TEXT);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            title.setMinLines(2);
-            title.setMaxLines(2);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            title.setPadding(0, dp(4), 0, 0);
-            box.addView(title);
-
-            TextView subtitle = new TextView(LibraryActivity.this);
-            subtitle.setText(row.subtitle == null ? "" : row.subtitle);
-            subtitle.setTextColor(MUTED);
-            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            subtitle.setSingleLine(true);
-            subtitle.setEllipsize(TextUtils.TruncateAt.END);
-            box.addView(subtitle);
-
-            if (!row.coverUrl.isEmpty() && coverLoader != null) {
-                coverLoader.load(row.coverUrl, coverHeight, bitmap -> {
-                    if (bitmap != null) {
-                        image.setImageBitmap(bitmap);
-                        initial.setVisibility(View.GONE);
-                    }
-                });
-            }
-            return box;
+            return createTile(row, Math.round(tileWidth() * 1.5f));
         }
     }
 
-    /** Width of one grid column, so covers can be sized to a portrait ratio. */
+    /**
+     * One cover tile: cover, title, subtitle. Shared by the plain GridView and
+     * by the grouped grid, so both keep identical size, truncation and states.
+     */
+    private View createTile(Row row, int coverHeight) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(roundedCard(CARD, 8));
+        // Clipping to the outline gives the cover the same rounded corners.
+        frame.setClipToOutline(true);
+
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        frame.addView(image, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
+
+        // Stand-in while the cover loads, and the permanent look for books
+        // the catalogue has no cover for.
+        final TextView initial = new TextView(this);
+        initial.setText(initialOf(row.title));
+        initial.setTextColor(MUTED);
+        initial.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        initial.setGravity(Gravity.CENTER);
+        frame.addView(initial, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
+
+        // Overlay instead of an extra text line: a badge row changed the
+        // tile height and made the grid ragged.
+        TextView badge = gridBadge(row);
+        if (badge != null) {
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.START);
+            params.topMargin = dp(5);
+            params.leftMargin = dp(5);
+            frame.addView(badge, params);
+        }
+
+        // The bottom edge is the one place a tile can show how far into the
+        // book the reader is without adding a line of text.
+        if (row.percent > 0 && !row.finished) {
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.BOTTOM);
+            frame.addView(tileProgress(row.percent), params);
+        }
+
+        box.addView(frame, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
+
+        // Fixed-height text block: a two-line title next to a one-line one
+        // used to make tiles differ in height, which shifted the row.
+        TextView title = new TextView(this);
+        title.setText(row.title);
+        title.setTextColor(TEXT);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        title.setMinLines(2);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(0, dp(4), 0, 0);
+        box.addView(title);
+
+        TextView subtitle = new TextView(this);
+        // Author is the second line; series position is a property of the book,
+        // and the tile has no room for a third line without going ragged. When
+        // there is no author, the series is still more useful than a blank.
+        subtitle.setText(row.author.isEmpty() ? row.series : row.author);
+        subtitle.setTextColor(MUTED);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        subtitle.setSingleLine(true);
+        subtitle.setEllipsize(TextUtils.TruncateAt.END);
+        box.addView(subtitle);
+
+        if (!row.coverUrl.isEmpty() && coverLoader != null) {
+            coverLoader.load(row.coverUrl, coverHeight, bitmap -> {
+                if (bitmap != null) {
+                    image.setImageBitmap(bitmap);
+                    initial.setVisibility(View.GONE);
+                }
+            });
+        }
+        return box;
+    }
+
+    /**
+     * The tile's corner badge, using the same glyphs and colours as the list
+     * status chip. A full "Not on Kindle" would not fit on a ~104 dp tile, so
+     * the arrow carries it visually and the content description carries it for
+     * a screen reader.
+     */
+    private TextView gridBadge(Row row) {
+        String text;
+        String description;
+        int color;
+        float sizeSp;
+        if (row.absent) {
+            text = "\u2193";
+            description = "Not on Kindle";
+            color = Ui.INFO;
+            sizeSp = 14f;
+        } else if (row.finished) {
+            text = "\u2713";
+            description = "Read";
+            color = Ui.OK;
+            sizeSp = 14f;
+        } else if (row.percent > 0) {
+            text = row.percent + "%";
+            description = row.percent + " percent read";
+            color = Ui.ACCENT;
+            sizeSp = 11f;
+        } else {
+            return null;
+        }
+
+        TextView badge = new TextView(this);
+        badge.setText(text);
+        badge.setTextColor(color);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setIncludeFontPadding(false);
+        badge.setPadding(dp(5), dp(1), dp(5), dp(1));
+        // Opaque enough to stay legible over a light cover, dark enough to
+        // disappear into a dark one instead of looking like a second cover.
+        badge.setBackground(roundedCard(0xCC0B0D12, 999));
+        badge.setContentDescription(description);
+        return badge;
+    }
+
+    /** Thin reading bar along the bottom edge of a tile. */
+    private View tileProgress(int percent) {
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackgroundColor(0x88000000);
+
+        int clamped = Math.max(0, Math.min(100, percent));
+        View filled = new View(this);
+        filled.setBackgroundColor(Ui.ACCENT);
+        track.addView(filled, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, clamped / 100f));
+        View rest = new View(this);
+        track.addView(rest, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - clamped) / 100f));
+        return track;
+    }
+
+    /**
+     * Grouped grid: every section header is a full-width line, followed by its
+     * covers in the same columns the GridView uses.
+     *
+     * <p>Deliberately not recycled. The library is about 77 books, so a plain
+     * LinearLayout costs a few dozen lightweight views per render; a recycled
+     * grid with sticky headers would need more code than this screen justifies.
+     * The views are only built while Grid mode is on, and are dropped on the
+     * next list-mode render.
+     */
+    private void buildGroupedGrid(List<Row> rows) {
+        if (groupedContainer == null || groupedGrid == null) {
+            return;
+        }
+        // A ScrollView keeps its offset only while its content is the same
+        // view, and the rebuild below replaces every child.
+        int restore = groupedContainer.getChildCount() > 0
+                && groupedGrid.getVisibility() == View.VISIBLE
+                ? groupedGrid.getScrollY() : 0;
+        groupedContainer.removeAllViews();
+
+        int columns = gridColumns();
+        int coverHeight = Math.round(tileWidth(columns) * 1.5f);
+
+        LinearLayout group = null;
+        LinearLayout tileRow = null;
+        int filled = 0;
+        for (Row row : rows) {
+            if (row.isHeader) {
+                group = new LinearLayout(this);
+                group.setOrientation(LinearLayout.VERTICAL);
+                group.addView(headerView(row.title));
+                groupedContainer.addView(group);
+                tileRow = null;
+                filled = 0;
+                continue;
+            }
+            if (group == null) {
+                // Only a malformed render could reach this; keep the tile
+                // visible instead of dropping it.
+                group = new LinearLayout(this);
+                group.setOrientation(LinearLayout.VERTICAL);
+                groupedContainer.addView(group);
+            }
+            if (tileRow == null || filled == columns) {
+                tileRow = new LinearLayout(this);
+                tileRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowParams.topMargin = dp(12);
+                group.addView(tileRow, rowParams);
+                filled = 0;
+            }
+            View tile = createTile(row, coverHeight);
+            // A GridView supplies the touch target itself; a tile in a plain
+            // LinearLayout has to ask for taps explicitly.
+            tile.setClickable(true);
+            tile.setOnClickListener(v -> handleRow(row));
+            tile.setOnLongClickListener(v -> {
+                showActions(row);
+                return true;
+            });
+            LinearLayout.LayoutParams tileParams = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (filled > 0) {
+                tileParams.leftMargin = dp(8);
+            }
+            tileRow.addView(tile, tileParams);
+            filled++;
+        }
+
+        // Pad an incomplete last row so a lone tile keeps a full column's width
+        // instead of stretching across the screen.
+        while (tileRow != null && filled < columns) {
+            View spacer = new View(this);
+            LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
+                    0, 1, 1f);
+            if (filled > 0) {
+                spacerParams.leftMargin = dp(8);
+            }
+            tileRow.addView(spacer, spacerParams);
+            filled++;
+        }
+
+        final int target = restore;
+        groupedGrid.post(() -> groupedGrid.scrollTo(0, target));
+    }
+
+    /** Full-width section heading, shared by the list and the grouped grid. */
+    private TextView headerView(String text) {
+        int pad = dp(16);
+        TextView header = new TextView(this);
+        header.setText(text);
+        header.setTextColor(HEADER);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        header.setPadding(pad, dp(14), pad, dp(6));
+        return header;
+    }
+
+    /** Width of one GridView column, so covers can be sized to a portrait ratio. */
+    private int tileWidth() {
+        return tileWidth(3);
+    }
+
+    /**
+     * Column count for the grouped grid. Portrait keeps the three columns the
+     * GridView has always used; landscape has the width for five, and the cover
+     * height is derived from the resulting column width.
+     */
+    private int gridColumns() {
+        return getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE ? 5 : 3;
+    }
+
+    private int tileWidth(int columns) {
+        int horizontalPadding = dp(16) * 2;
+        int spacing = dp(8) * (columns - 1);
+        int usable = getResources().getDisplayMetrics().widthPixels
+                - horizontalPadding - spacing;
+        return Math.max(dp(80), usable / columns);
+    }
+
     /** Rounded background used for cards and cover corners. */
     @SuppressWarnings("deprecation")
     private android.graphics.drawable.GradientDrawable roundedCard(int color, int radiusDp) {
@@ -1670,10 +2065,12 @@ public class LibraryActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
         params.topMargin = dp(6);
         track.setLayoutParams(params);
-        track.setBackground(roundedCard(0xFF2A2A30, 2));
+        track.setBackground(roundedCard(Ui.BORDER, 2));
 
         android.view.View filled = new android.view.View(this);
-        filled.setBackground(roundedCard(0xFF7FBF7F, 2));
+        // Same amber as the reading chip and the tile bar: one meaning, one
+        // colour, whichever view the reader is looking at.
+        filled.setBackground(roundedCard(Ui.ACCENT, 2));
         int clamped = Math.max(0, Math.min(100, percent));
         track.addView(filled, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, clamped / 100f));
@@ -1681,15 +2078,6 @@ public class LibraryActivity extends Activity {
         track.addView(rest, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - clamped) / 100f));
         return track;
-    }
-
-    private int tileWidth() {
-        int columns = 3;
-        int horizontalPadding = dp(16) * 2;
-        int spacing = dp(8) * (columns - 1);
-        int usable = getResources().getDisplayMetrics().widthPixels
-                - horizontalPadding - spacing;
-        return Math.max(dp(80), usable / columns);
     }
 
     private static String initialOf(String title) {
@@ -1705,57 +2093,53 @@ public class LibraryActivity extends Activity {
         return "?";
     }
 
+    /** One rendered line: a section header or a book. */
     private static final class Row {
         final boolean isHeader;
         final String title;
-        final String subtitle;
+        /** Catalogue author, or "" when the device file has no match. */
+        final String author;
+        /** "Dune #3" for a series title, "" for a standalone one. */
+        final String series;
         final String path;
         final boolean onDevice;
         final String coverUrl;
         /** Only true when we actually know the book is absent from the device. */
-        final boolean showBadge;
-        /** KOReader marks this book finished. */
+        final boolean absent;
+        /** CWA records the book as finished. */
         final boolean finished;
-        /** Reading percentage for the progress bar, or -1 when not applicable. */
-        int percent;
+        /** Reading percentage, or -1 when not applicable. */
+        final int percent;
+        /** OPDS updated date, used only to keep the shared ordering. */
+        final String updated;
+        /** Part of the list-only in-progress shelf, not of the ordering. */
+        boolean shelfOnly;
 
-        private Row(boolean isHeader, String title, String subtitle, String path,
-                    boolean onDevice, String coverUrl, boolean showBadge,
-                    boolean finished) {
+        private Row(boolean isHeader, String title, String author, String series,
+                    String path, boolean onDevice, String coverUrl, boolean absent,
+                    boolean finished, int percent, String updated) {
             this.isHeader = isHeader;
-            this.title = title;
-            this.subtitle = subtitle;
-            this.path = path;
+            this.title = title == null ? "" : title;
+            this.author = author == null ? "" : author;
+            this.series = series == null ? "" : series;
+            this.path = path == null ? "" : path;
             this.onDevice = onDevice;
             this.coverUrl = coverUrl == null ? "" : coverUrl;
-            this.showBadge = showBadge;
+            this.absent = absent;
             this.finished = finished;
-            this.percent = -1;
+            this.percent = percent;
+            this.updated = updated == null ? "" : updated;
         }
 
         static Row header(String text) {
-            return new Row(true, text, "", "", false, "", false, false);
+            return new Row(true, text, "", "", "", false, "", false, false, -1, "");
         }
 
-        static Row book(String title, String subtitle, String path, boolean onDevice,
-                        String coverUrl, boolean showBadge) {
-            return new Row(false, title, subtitle, path, onDevice, coverUrl, showBadge, false);
-        }
-
-        static Row read(String title, String subtitle, String path, boolean onDevice,
-                        String coverUrl) {
-            return new Row(false, title, subtitle, path, onDevice, coverUrl, false, true);
-        }
-
-        static Row progress(String title, String subtitle, String path, int percent,
-                            String coverUrl) {
-            Row row = new Row(false, title, subtitle, path, true, coverUrl, false, false);
-            return row.withPercent(percent);
-        }
-
-        private Row withPercent(int value) {
-            this.percent = value;
-            return this;
+        static Row book(String title, String author, String series, String path,
+                        boolean onDevice, String coverUrl, boolean absent,
+                        boolean finished, int percent, String updated) {
+            return new Row(false, title, author, series, path, onDevice, coverUrl,
+                    absent, finished, percent, updated);
         }
     }
 
