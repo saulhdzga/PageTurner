@@ -14,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.ScrollView;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -234,6 +235,10 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams mainParams =
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         mainParams.setMargins(pad, Ui.dp(this, Ui.SECTION), pad, Ui.dp(this, Ui.GAP));
+        // A landscape phone leaves the weighted row almost nothing, and the pad's
+        // labels were clipped away entirely. A floor plus a scroll container means
+        // content is never cut: it either fits or it can be scrolled to.
+        mainArea.setMinimumHeight(Ui.dp(this, 220));
         root.addView(mainArea, mainParams);
 
         statusLabel = Ui.label(this, "");
@@ -241,7 +246,11 @@ public class MainActivity extends Activity {
         statusLabel.setPadding(pad, 0, pad, Ui.dp(this, 16));
         root.addView(statusLabel);
 
-        return root;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return scroll;
     }
 
     private LinearLayout.LayoutParams actionParams(int startGapDp) {
