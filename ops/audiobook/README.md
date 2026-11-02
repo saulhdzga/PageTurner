@@ -142,7 +142,9 @@ measured on the source PCM and is not adjusted for that.
 image. `--engine edge` uses Microsoft's neural voices through the unofficial
 `edge-tts` endpoint: no model files, clearly more natural narration, but it
 needs outbound network while synthesizing, can rate-limit, and is not covered by
-any contract. Failures are retried three times with backoff and then abort
+any contract. Failures are retried six times with capped exponential backoff
+and jitter (a short budget dies near the end of a long book, which is exactly
+what happened at 96% of one), and then abort
 naming the sentence; they are never replaced with silence. `--jobs` also bounds
 concurrent Edge requests.
 
