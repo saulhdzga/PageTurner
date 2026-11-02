@@ -10,7 +10,6 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -18,7 +17,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
@@ -104,6 +102,14 @@ public class LibraryActivity extends Activity {
     private Button viewButton;
     private TextView shelvesButton;
 
+    /** Hash of what is on screen, so an unchanged refresh skips the re-render. */
+    private String renderedHash;
+    /** Cache identity of the account the screen was last loaded for. */
+    private String loadedKey;
+    private String loadedHost;
+    /** Bumped per load; a slow response from an older load is ignored. */
+    private int loadGeneration;
+
     /** Non-null when a shelf is being viewed instead of the whole library. */
     private List<CwaClient.CwaBook> shelfBooks;
     private String shelfName;
@@ -119,7 +125,27 @@ public class LibraryActivity extends Activity {
         CwaClient.debugDir = new java.io.File(getCacheDir(), "opds-debug");
         createCoverLoader();
         setContentView(buildUi());
-        reload();
+        loadInitial();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Credentials and the Kindle address are edited on the settings screen.
+        // Coming back with a different account means this list belongs to
+        // someone else's library.
+        kindleHost = prefs.getString(KEY_IP, null);
+        String key = cacheKey();
+        boolean accountChanged = loadedKey != null && !loadedKey.equals(key);
+        boolean hostChanged = loadedHost == null
+                ? kindleHost != null
+                : !loadedHost.equals(kindleHost);
+        if (accountChanged) {
+            createCoverLoader();
+            loadInitial();
+        } else if (hostChanged) {
+            reload();
+        }
     }
 
     private void createCoverLoader() {
@@ -373,17 +399,19 @@ public class LibraryActivity extends Activity {
         }
     }
 
-    /** Overflow: display toggles and configuration, out of the button row. */
+    /** Overflow: display toggles and the link to configuration. */
     private void showOverflowMenu() {
         String pathsLabel = showPaths ? "Hide file paths" : "Show file paths";
         new AlertDialog.Builder(this)
-                .setItems(new String[]{pathsLabel, "CWA settings"}, (dialog, which) -> {
+                .setItems(new String[]{pathsLabel, "Settings\u2026"}, (dialog, which) -> {
                     if (which == 0) {
                         showPaths = !showPaths;
                         prefs.edit().putBoolean(KEY_SHOW_PATHS, showPaths).apply();
                         renderRows();
                     } else {
-                        showCwaSettings();
+                        // The CWA dialog used to live here. Configuration is one
+                        // screen now, so the library only links to it.
+                        startActivity(new android.content.Intent(this, SettingsActivity.class));
                     }
                 })
                 .show();
@@ -700,205 +728,268 @@ public class LibraryActivity extends Activity {
         // No dedicated button any more: the toggle lives in the overflow menu.
     }
 
-    private void showCwaSettings() {
-        int pad = dp(16);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(pad, dp(8), pad, 0);
-
-        EditText url = field("https://books.example.dev", prefs.getString(KEY_CWA_URL, ""));
-        EditText user = field("username", prefs.getString(KEY_CWA_USER, ""));
-        EditText pass = field("password", prefs.getString(KEY_CWA_PASS, ""));
-        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-
-        box.addView(label("CWA address"));
-        box.addView(url);
-        box.addView(label("User"));
-        box.addView(user);
-        box.addView(label("Password"));
-        box.addView(pass);
-
-        EditText cfId = field("xxxx.access", prefs.getString(KEY_CF_ID, ""));
-        EditText cfSecret = field("cfast_...", prefs.getString(KEY_CF_SECRET, ""));
-        cfSecret.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        box.addView(label("Access client ID"));
-        box.addView(cfId);
-        box.addView(label("Access client secret"));
-        box.addView(cfSecret);
-        TextView hint = new TextView(this);
-        hint.setText("Service token for the /ingest drop point. Uploads otherwise "
-                + "require the tailnet.");
-        hint.setTextColor(MUTED);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        box.addView(hint);
-
-        new AlertDialog.Builder(this)
-                .setTitle("Calibre-Web-Automated")
-                .setView(box)
-                .setPositiveButton("Save", (d, w) -> {
-                    prefs.edit()
-                            .putString(KEY_CWA_URL, url.getText().toString().trim())
-                            .putString(KEY_CWA_USER, user.getText().toString().trim())
-                            .putString(KEY_CWA_PASS, pass.getText().toString())
-                            .putString(KEY_CF_ID, cfId.getText().toString().trim())
-                            .putString(KEY_CF_SECRET, cfSecret.getText().toString().trim())
-                            .apply();
-                    reload();
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
-    private EditText field(String hint, String value) {
-        EditText input = new EditText(this);
-        input.setHint(hint);
-        input.setText(value);
-        input.setSingleLine(true);
-        input.setTextColor(TEXT);
-        input.setHintTextColor(MUTED);
-        return input;
-    }
-
-    private TextView label(String text) {
-        TextView view = new TextView(this);
-        view.setText(text);
-        view.setTextColor(MUTED);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        view.setPadding(0, dp(10), 0, 0);
-        return view;
-    }
-
     // --------------------------------------------------------------- data
 
+    private String cacheKey() {
+        return LibraryCache.key(prefs.getString(KEY_CWA_URL, ""),
+                prefs.getString(KEY_CWA_USER, ""));
+    }
+
+    /**
+     * Cold start: paint the saved library, then refresh it.
+     *
+     * <p>The screen used to sit empty until a Kindle walk and two HTTP calls
+     * finished, which is the slowest possible moment to show nothing. A local
+     * copy renders in a frame; the fetch that follows is allowed to be slow
+     * because the reader is already looking at books.
+     */
+    private void loadInitial() {
+        final int generation = ++loadGeneration;
+        final String key = cacheKey();
+        loadedKey = key;
+        loadedHost = kindleHost;
+        statusLabel.setTextColor(MUTED);
+        statusLabel.setText(kindleHost == null
+                ? "no Kindle selected — showing catalogue only" : "loading\u2026");
+
+        net.execute(() -> {
+            final LibraryCache.State cached = LibraryCache.read(getFilesDir(), key);
+            if (cached != null) {
+                ui.post(() -> {
+                    if (generation != loadGeneration) {
+                        return;
+                    }
+                    showCached(cached);
+                });
+            }
+            final Outcome outcome = fetch(cached == null ? null : cached.installed);
+            ui.post(() -> {
+                if (generation != loadGeneration) {
+                    return;
+                }
+                applyOutcome(outcome, cached != null);
+            });
+        });
+    }
+
+    /** Refresh: whatever is on screen stays there until a replacement is ready. */
     private void reload() {
-        if (kindleHost == null) {
-            statusLabel.setText("no Kindle selected — showing catalogue only");
-        } else {
-            statusLabel.setText("loading…");
+        final int generation = ++loadGeneration;
+        loadedKey = cacheKey();
+        loadedHost = kindleHost;
+
+        if (installed == null && catalog == null) {
+            statusLabel.setTextColor(MUTED);
+            statusLabel.setText(kindleHost == null
+                    ? "no Kindle selected — showing catalogue only" : "loading\u2026");
         }
-        final String host = kindleHost;
+        // A sleeping Kindle must not take the rows it already contributed with
+        // it, so the device list is offered to the fetch as a fallback.
+        final List<BookEntry> previous = installed == null ? null : new ArrayList<>(installed);
+
+        net.execute(() -> {
+            final Outcome outcome = fetch(previous);
+            ui.post(() -> {
+                if (generation != loadGeneration) {
+                    return;
+                }
+                applyOutcome(outcome, false);
+            });
+        });
+    }
+
+    private void showCached(LibraryCache.State cached) {
+        installed = cached.installed;
+        catalog = cached.catalog;
+        catalogMissing = cached.missing;
+        progressEntries = cached.progress;
+        metaByTitle = cached.meta;
+        renderedHash = cached.hash;
+        setStatus("Showing saved library \u00B7 updating\u2026", false);
+        renderRows();
+    }
+
+    private void applyOutcome(Outcome outcome, boolean hadCache) {
+        boolean catalogueFailed = outcome.catalogError != null;
+        boolean showingSomething = installed != null || catalog != null;
+
+        if (catalogueFailed && showingSomething) {
+            // A failed refresh must not wipe a list that is still useful: the
+            // saved copy stays and the status line says why it did not update.
+            setStatus(outcome.note, true);
+            return;
+        }
+
+        installed = outcome.books;
+        catalog = outcome.catalog;
+        catalogMissing = outcome.missing;
+        progressEntries = outcome.progress;
+        metaByTitle = outcome.meta;
+        setStatus(outcome.note, catalogueFailed);
+
+        boolean changed = outcome.state != null
+                && !outcome.state.hash.equals(renderedHash);
+        if (changed) {
+            // Only a real content change re-renders: re-rendering an identical
+            // list would reset the scroll position and the selection.
+            renderRows();
+            renderedHash = outcome.state.hash;
+        }
+        if (outcome.state != null && outcome.state.hasData() && (changed || !hadCache)) {
+            LibraryCache.write(getFilesDir(), loadedKey, outcome.state);
+        }
+    }
+
+    /**
+     * One network pass. Runs off the UI thread and returns everything the
+     * screen needs, so the apply step can be a single quick edit.
+     */
+    private Outcome fetch(List<BookEntry> previousInstalled) {
+        final String host = prefs.getString(KEY_IP, null);
         final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
         final String cwaUser = prefs.getString(KEY_CWA_USER, "");
         final String cwaPass = prefs.getString(KEY_CWA_PASS, "");
         final String cfId = prefs.getString(KEY_CF_ID, "");
         final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
 
-        net.execute(() -> {
-            List<BookEntry> books = null;
-            List<CwaClient.CwaBook> catalogue = null;
-            List<CwaClient.CwaBook> missing = null;
-            String kindleError = null;
-            String catalogError = null;
+        Outcome out = new Outcome();
+        List<BookEntry> books = null;
+        List<CwaClient.CwaBook> catalogue = null;
+        List<CwaClient.CwaBook> missing = null;
+        String kindleError = null;
 
-            // Independent sources: a sleeping Kindle must not hide the
-            // catalogue, and a broken catalogue must not hide the device.
-            if (host != null) {
-                try {
-                    books = booksOnly(KindleClient.installed(host));
-                } catch (Exception e) {
-                    kindleError = e.getMessage();
-                }
+        // Independent sources: a sleeping Kindle must not hide the catalogue,
+        // and a broken catalogue must not hide the device.
+        if (host != null) {
+            try {
+                books = booksOnly(KindleClient.installed(host));
+            } catch (Exception e) {
+                kindleError = e.getMessage();
             }
-            // Progress authority is CWA's database (decision D1): the device
-            // sidecar is NOT consulted, and the two are never compared.
-            java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
-            if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
-                try {
-                    for (CwaClient.MetaEntry entry
-                            : CwaClient.fetchMeta(cwaUrl, cfId, cfSecret)) {
-                        meta.put(normalize(entry.title), entry);
-                    }
-                } catch (Exception ignored) {
-                    // Meta is an enhancement: without it, sorting falls back to
-                    // OPDS fields and the series option simply does nothing.
+        }
+        // Progress authority is CWA's database (decision D1): the device
+        // sidecar is NOT consulted, and the two are never compared.
+        java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
+        if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
+            try {
+                for (CwaClient.MetaEntry entry
+                        : CwaClient.fetchMeta(cwaUrl, cfId, cfSecret)) {
+                    meta.put(normalize(entry.title), entry);
                 }
+            } catch (Exception ignored) {
+                // Meta is an enhancement: without it, sorting falls back to
+                // OPDS fields and the series option simply does nothing.
             }
-            if (!cwaUrl.isEmpty()) {
-                try {
-                    catalogue = CwaClient.fetchCatalog(cwaUrl, cwaUser, cwaPass);
-                } catch (Exception e) {
-                    catalogError = e.getMessage();
-                }
+        }
+        if (!cwaUrl.isEmpty()) {
+            try {
+                catalogue = CwaClient.fetchCatalog(cwaUrl, cwaUser, cwaPass);
+            } catch (Exception e) {
+                out.catalogError = e.getMessage();
             }
+        }
 
-            if (catalogue != null) {
-                // A catalogue title counts as installed only if some device file
-                // resolves to it as its best match. Checking the other direction
-                // made short titles ("Dune") claim the whole series.
-                java.util.Set<CwaClient.CwaBook> matched = new java.util.HashSet<>();
-                if (books != null) {
-                    for (BookEntry book : books) {
-                        CwaClient.CwaBook match = bestMatch(book, catalogue);
-                        if (match != null) {
-                            matched.add(match);
-                        }
-                    }
-                }
-                missing = new ArrayList<>();
-                for (CwaClient.CwaBook book : catalogue) {
-                    if (books == null || !matched.contains(book)) {
-                        missing.add(book);
-                    }
-                }
-            }
+        boolean deviceAnswered = books != null;
+        if (books == null && previousInstalled != null && !previousInstalled.isEmpty()) {
+            // "Offline" is not "empty": keeping the device rows the reader
+            // already had beats a library that silently loses half its entries
+            // because the Kindle went to sleep.
+            books = previousInstalled;
+        }
 
-            StringBuilder note = new StringBuilder();
+        if (catalogue != null) {
+            // A catalogue title counts as installed only if some device file
+            // resolves to it as its best match. Checking the other direction
+            // made short titles ("Dune") claim the whole series.
+            java.util.Set<CwaClient.CwaBook> matched = new java.util.HashSet<>();
             if (books != null) {
-                note.append(books.size()).append(" on device");
-            } else {
-                note.append("Kindle offline");
-            }
-            // Only surface this when it is actionable: series sorting needs the
-            // metadata, so silently missing it would look like a broken sort.
-            if (meta.isEmpty() && catalogue != null
-                    && cfId != null && !cfId.isEmpty()) {
-                note.append(" · no series metadata");
-            }
-            if (catalogue != null) {
-                note.append(" · ").append(catalogue.size()).append(" in catalogue");
-            } else if (catalogError != null) {
-                note.append(" · catalogue unavailable: ").append(catalogError);
-            } else {
-                note.append(" · CWA not configured");
-            }
-            if (kindleError != null && catalogue == null) {
-                note.append(" (").append(kindleError).append(")");
-            }
-
-            // Build the reading list from CWA positions only.
-            List<dev.pageturner.core.ProgressEntry> progress = null;
-            if (books != null && catalogue != null) {
-                progress = new ArrayList<>();
-                for (BookEntry deviceBook : books) {
-                    CwaClient.CwaBook match = bestMatch(deviceBook, catalogue);
-                    String title = match != null && !match.title.isEmpty()
-                            ? match.title : deviceBook.baseName();
-                    CwaClient.MetaEntry entry = meta.get(normalize(title));
-                    if (entry != null && entry.position != null) {
-                        progress.add(new dev.pageturner.core.ProgressEntry(
-                                deviceBook.name, deviceBook.path, entry.position,
-                                entry.position >= 100));
+                for (BookEntry book : books) {
+                    CwaClient.CwaBook match = bestMatch(book, catalogue);
+                    if (match != null) {
+                        matched.add(match);
                     }
                 }
             }
+            missing = new ArrayList<>();
+            for (CwaClient.CwaBook book : catalogue) {
+                if (books == null || !matched.contains(book)) {
+                    missing.add(book);
+                }
+            }
+        }
 
-            final List<BookEntry> finalBooks = books;
-            final List<CwaClient.CwaBook> finalCatalogue = catalogue;
-            final List<CwaClient.CwaBook> finalMissing = missing;
-            final List<dev.pageturner.core.ProgressEntry> finalProgress = progress;
-            final java.util.Map<String, CwaClient.MetaEntry> finalMeta = meta;
-            final String finalNote = note.toString();
-            ui.post(() -> {
-                installed = finalBooks;
-                catalog = finalCatalogue;
-                catalogMissing = finalMissing;
-                progressEntries = finalProgress;
-                metaByTitle = finalMeta;
-                statusLabel.setText(finalNote);
-                renderRows();
-            });
-        });
+        StringBuilder note = new StringBuilder();
+        if (deviceAnswered) {
+            note.append(books.size()).append(" on device");
+        } else {
+            note.append("Kindle offline");
+        }
+        // Only surface this when it is actionable: series sorting needs the
+        // metadata, so silently missing it would look like a broken sort.
+        if (meta.isEmpty() && catalogue != null
+                && cfId != null && !cfId.isEmpty()) {
+            note.append(" \u00B7 no series metadata");
+        }
+        if (catalogue != null) {
+            note.append(" \u00B7 ").append(catalogue.size()).append(" in catalogue");
+        } else if (out.catalogError != null) {
+            note.append(" \u00B7 catalogue unavailable: ").append(out.catalogError);
+        } else {
+            note.append(" \u00B7 CWA not configured");
+        }
+        if (kindleError != null && catalogue == null) {
+            note.append(" (").append(kindleError).append(")");
+        }
+
+        // Build the reading list from CWA positions only.
+        List<dev.pageturner.core.ProgressEntry> progress = null;
+        if (books != null && catalogue != null) {
+            progress = new ArrayList<>();
+            for (BookEntry deviceBook : books) {
+                CwaClient.CwaBook match = bestMatch(deviceBook, catalogue);
+                String title = match != null && !match.title.isEmpty()
+                        ? match.title : deviceBook.baseName();
+                CwaClient.MetaEntry entry = meta.get(normalize(title));
+                if (entry != null && entry.position != null) {
+                    progress.add(new dev.pageturner.core.ProgressEntry(
+                            deviceBook.name, deviceBook.path, entry.position,
+                            entry.position >= 100));
+                }
+            }
+        }
+
+        out.books = books;
+        out.catalog = catalogue;
+        out.missing = missing;
+        out.progress = progress;
+        out.meta = meta;
+        out.note = note.toString();
+        out.state = LibraryCache.create(books, catalogue, missing, progress, meta);
+        return out;
+    }
+
+    /** The result of one fetch, kept separate from what is currently rendered. */
+    private static final class Outcome {
+        List<BookEntry> books;
+        List<CwaClient.CwaBook> catalog;
+        List<CwaClient.CwaBook> missing;
+        List<dev.pageturner.core.ProgressEntry> progress;
+        java.util.Map<String, CwaClient.MetaEntry> meta;
+        String note = "";
+        String catalogError;
+        LibraryCache.State state;
+    }
+
+    /**
+     * One status line serves proud counts and failures, so the colour has to be
+     * reset on every write or an old error would tint a later success.
+     */
+    private void setStatus(String text, boolean error) {
+        if (statusLabel == null) {
+            return;
+        }
+        statusLabel.setTextColor(error ? Ui.ERROR : MUTED);
+        statusLabel.setText(text == null ? "" : text);
     }
 
     /** Builds the visible list from cached results. No network, so it is safe to

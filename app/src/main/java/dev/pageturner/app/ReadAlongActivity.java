@@ -7,11 +7,14 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -53,6 +56,15 @@ public class ReadAlongActivity extends Activity {
 
     public static final String EXTRA_HOST = "kindle_host";
 
+    private static final String TAG = "PageTurner/media";
+
+    /** Transport this screen can honour: real audio, plus page turns. */
+    private static final long TRANSPORT_ACTIONS = PlaybackState.ACTION_PLAY
+            | PlaybackState.ACTION_PAUSE
+            | PlaybackState.ACTION_PLAY_PAUSE
+            | PlaybackState.ACTION_SKIP_TO_NEXT
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+
     private static final String PREFS = "pageturn";
     private static final String KEY_IP = "kindle_ip";
     private static final String KEY_SPEED = "playback_speed";
@@ -83,6 +95,11 @@ public class ReadAlongActivity extends Activity {
     private String host;
     private SharedPreferences prefs;
     private MediaPlayer player;
+    /**
+     * Owns media-button routing while this screen is alive. The remote keeps a
+     * skip-only session for the band; this one carries the real transport.
+     */
+    private MediaSession mediaSession;
     private AudiobookAlignment alignment;
     private volatile PageMatcher matcher;
 
@@ -146,6 +163,7 @@ public class ReadAlongActivity extends Activity {
         renderTurnArea();
         updateMeta();
         playButton.setEnabled(false);
+        setupMediaSession();
         if (host == null) {
             fail("No Kindle selected. Scan for one on the main screen first.");
             return;
@@ -154,10 +172,22 @@ public class ReadAlongActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // Re-assert ownership every time the screen comes forward: while it is
+        // visible, a Bluetooth pause belongs to this audio, not to a page turn.
+        if (mediaSession != null) {
+            mediaSession.setActive(true);
+        }
+        updatePlaybackState();
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         released = true;
         stopPolling();
+        releaseMediaSession();
         if (player != null) {
             try {
                 player.release();
@@ -167,6 +197,85 @@ public class ReadAlongActivity extends Activity {
             player = null;
         }
         net.shutdownNow();
+    }
+
+    // -------------------------------------------------------- media session
+
+    /**
+     * Registers the session that makes a Bluetooth speaker control this audio.
+     *
+     * <p>Play/pause act on playback and never on the Kindle: a pause must not
+     * become a page turn, because the Kindle would then report a page it did
+     * not navigate to and the sync loop would seek to that page's start.
+     * Next/previous stay page turns, matching the remote's band behaviour.
+     */
+    private void setupMediaSession() {
+        mediaSession = new MediaSession(this, "PageTurnerReadAlong");
+        mediaSession.setCallback(new MediaSession.Callback() {
+            @Override
+            public void onPlay() {
+                Log.i(TAG, "read-along: play");
+                play();
+            }
+
+            @Override
+            public void onPause() {
+                Log.i(TAG, "read-along: pause");
+                pause();
+            }
+
+            @Override
+            public void onSkipToNext() {
+                Log.i(TAG, "read-along: next page");
+                turnPage(true);
+            }
+
+            @Override
+            public void onSkipToPrevious() {
+                Log.i(TAG, "read-along: prev page");
+                turnPage(false);
+            }
+        });
+
+        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        mediaSession.setActive(true);
+        updatePlaybackState();
+    }
+
+    /**
+     * Publishes what the player is actually doing.
+     *
+     * <p>Called on every transition (play, pause, seek, rate change, teardown):
+     * the framework extrapolates the position from the last reported one, so
+     * stale state would also make the transport act on a stale screen.
+     */
+    private void updatePlaybackState() {
+        if (mediaSession == null) {
+            return;
+        }
+        boolean isPlaying = playing();
+        int at = position();
+        long position = at < 0 ? PlaybackState.PLAYBACK_POSITION_UNKNOWN : at;
+        mediaSession.setPlaybackState(new PlaybackState.Builder()
+                .setActions(TRANSPORT_ACTIONS)
+                .setState(isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        position, speed)
+                .build());
+    }
+
+    /** A released session must not keep claiming a state; NONE is the honest one. */
+    private void releaseMediaSession() {
+        if (mediaSession == null) {
+            return;
+        }
+        mediaSession.setPlaybackState(new PlaybackState.Builder()
+                .setActions(TRANSPORT_ACTIONS)
+                .setState(PlaybackState.STATE_NONE, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                .build());
+        mediaSession.setActive(false);
+        mediaSession.release();
+        mediaSession = null;
     }
 
     // ---------------------------------------------------------------- UI
@@ -400,6 +509,7 @@ public class ReadAlongActivity extends Activity {
                 // player not in a state that can pause
             }
         }
+        updatePlaybackState();
     }
 
     // ------------------------------------------------------------- loading
@@ -799,29 +909,69 @@ public class ReadAlongActivity extends Activity {
         turning = false;
         awaitingText = false;
         failures = 0;
+        updatePlaybackState();
     }
 
     // -------------------------------------------------------------- playback
 
     private void togglePlay() {
+        if (playing()) {
+            pause();
+        } else {
+            play();
+        }
+    }
+
+    /**
+     * Starts or resumes playback. Shared by the Play button and the transport
+     * callback so both leave the session in the same state.
+     */
+    private void play() {
         if (player == null || released) {
             return;
         }
+        if (!playButton.isEnabled()) {
+            // The screen stopped on purpose (failure cap, end of audiobook) and
+            // disabled its Play button. A transport play must not resurrect
+            // what the visible control refuses to start.
+            updatePlaybackState();
+            return;
+        }
+        if (playing()) {
+            updatePlaybackState();
+            return;
+        }
         try {
-            if (player.isPlaying()) {
-                player.pause();
-                playButton.setText("Play");
-                stopPolling();
-            } else {
-                player.start();
-                // Some devices drop the rate when playback restarts.
-                applySpeed();
-                playButton.setText("Pause");
-                startPolling();
-            }
+            player.start();
+            // Some devices drop the rate when playback restarts.
+            applySpeed();
+            playButton.setText("Pause");
+            startPolling();
         } catch (IllegalStateException e) {
             fail("Playback failed: " + e.getMessage());
+            return;
         }
+        updatePlaybackState();
+    }
+
+    /** Pauses playback. Never turns a page: a pause is not navigation. */
+    private void pause() {
+        if (player == null || released) {
+            return;
+        }
+        if (!playing()) {
+            updatePlaybackState();
+            return;
+        }
+        try {
+            player.pause();
+        } catch (IllegalStateException e) {
+            fail("Playback failed: " + e.getMessage());
+            return;
+        }
+        playButton.setText("Play");
+        stopPolling();
+        updatePlaybackState();
     }
 
     private void applyRange(PageText page, PageMatcher.Range range, boolean seek) {
@@ -854,6 +1004,9 @@ public class ReadAlongActivity extends Activity {
                 applySpeed();
             }
         }
+        // The seek moved the reported position even when the rate did not need
+        // re-applying.
+        updatePlaybackState();
         updateSentence(targetMs);
     }
 
@@ -895,6 +1048,10 @@ public class ReadAlongActivity extends Activity {
                 int at = position();
                 if (at >= 0) {
                     updateSentence(at);
+                    // Keep the session's position current: the framework
+                    // extrapolates from the last report, so a stale one would
+                    // show a stale scrub position to the paired speaker.
+                    updatePlaybackState();
                     if (playing() && !turning) {
                         if (awaitingText) {
                             fetchPageText();
@@ -1129,6 +1286,7 @@ public class ReadAlongActivity extends Activity {
         playButton.setText("Play");
         playButton.setEnabled(false);
         status("End of audiobook.");
+        updatePlaybackState();
     }
 
     // ---------------------------------------------------------------- speed
@@ -1142,6 +1300,10 @@ public class ReadAlongActivity extends Activity {
         // Otherwise the rate is applied by the next start or seek.
         if (playing()) {
             applySpeed();
+        } else {
+            // applySpeed() republishes the state; while paused, the new rate
+            // still has to reach the session because it is part of the state.
+            updatePlaybackState();
         }
     }
 
@@ -1155,6 +1317,7 @@ public class ReadAlongActivity extends Activity {
     private void applySpeed() {
         if (player == null) {
             updateMeta();
+            updatePlaybackState();
             return;
         }
         try {
@@ -1174,6 +1337,7 @@ public class ReadAlongActivity extends Activity {
             }
         }
         updateMeta();
+        updatePlaybackState();
     }
 
     private void setPage(int page, int pages) {

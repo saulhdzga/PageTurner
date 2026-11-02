@@ -1,0 +1,449 @@
+package dev.pageturner.app;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.net.NetworkInterface;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import dev.pageturner.core.Protocol;
+
+/**
+ * Everything that configures the remote instead of using it.
+ *
+ * <p>These settings used to live where the reader needed them least: the sweep
+ * sat next to the page pad, and the CWA credentials were an alert dialog behind
+ * the library's overflow menu. Here they are grouped by what they configure, and
+ * every field writes its preference as it changes — configuration is not a form
+ * to submit, it is a value that is simply current.
+ */
+public class SettingsActivity extends Activity {
+
+    private static final String PREFS = "pageturn";
+    private static final String KEY_IP = "kindle_ip";
+    /** Shared with the remote and read-along screens: one axis choice for all pads. */
+    private static final String KEY_PAD_VERTICAL = "pad_vertical";
+    private static final String KEY_CWA_URL = "cwa_url";
+    private static final String KEY_CWA_USER = "cwa_user";
+    private static final String KEY_CWA_PASS = "cwa_pass";
+    private static final String KEY_CF_ID = "cf_access_id";
+    private static final String KEY_CF_SECRET = "cf_access_secret";
+
+    /** Long enough for a Wi-Fi round trip, short enough not to feel hung. */
+    private static final int SCAN_WINDOW_MS = 1200;
+
+    private final ExecutorService net = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private SharedPreferences prefs;
+    private boolean padVertical;
+
+    private TextView addressValue;
+    private TextView scanStatus;
+    private LinearLayout foundList;
+    private EditText addressField;
+    private TextView horizontalCell;
+    private TextView verticalCell;
+
+    /** True while the code itself rewrites the address field. */
+    private boolean suppressAddressWatch;
+    private boolean scanning;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
+        setContentView(buildUi());
+        refreshAddress();
+        refreshAxis();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        net.shutdownNow();
+    }
+
+    // ------------------------------------------------------------------ ui
+
+    private View buildUi() {
+        int pad = Ui.dp(this, Ui.PAD);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Ui.BG);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(pad, Ui.dp(this, 20), pad, 0);
+        header.addView(Ui.display(this, "Settings"), new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView done = Ui.textButton(this, "Done");
+        done.setOnClickListener(v -> finish());
+        header.addView(done);
+        root.addView(header);
+
+        root.addView(sectionLabel("Kindle", pad));
+        root.addView(kindleCard(pad));
+
+        root.addView(sectionLabel("Turn pad", pad));
+        root.addView(padCard(pad));
+
+        root.addView(sectionLabel("Calibre (CWA)", pad));
+        root.addView(cwaCard(pad));
+
+        // Trailing space so the last field is not flush against the screen edge
+        // once the keyboard pushes the content up.
+        View tail = new View(this);
+        tail.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, Ui.SECTION)));
+        root.addView(tail);
+
+        return scroll;
+    }
+
+    private TextView sectionLabel(String text, int pad) {
+        TextView label = Ui.micro(this, text.toUpperCase(java.util.Locale.ROOT));
+        label.setPadding(pad, Ui.dp(this, Ui.SECTION), pad, Ui.dp(this, 8));
+        return label;
+    }
+
+    private LinearLayout card(int pad) {
+        LinearLayout card = Ui.card(this, 18);
+        int inner = Ui.dp(this, 16);
+        card.setPadding(inner, inner, inner, inner);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(pad, 0, pad, 0);
+        card.setLayoutParams(params);
+        return card;
+    }
+
+    // --------------------------------------------------------------- kindle
+
+    private View kindleCard(int pad) {
+        LinearLayout card = card(pad);
+
+        card.addView(Ui.micro(this, "CURRENT ADDRESS"));
+        addressValue = Ui.body(this, "");
+        LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        valueParams.topMargin = Ui.dp(this, 4);
+        card.addView(addressValue, valueParams);
+
+        Button scan = Ui.secondaryButton(this, "Scan");
+        LinearLayout.LayoutParams scanParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52));
+        scanParams.topMargin = Ui.dp(this, 12);
+        scan.setOnClickListener(v -> scan());
+        card.addView(scan, scanParams);
+
+        scanStatus = Ui.micro(this, "");
+        scanStatus.setVisibility(View.GONE);
+        scanStatus.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(scanStatus);
+
+        foundList = new LinearLayout(this);
+        foundList.setOrientation(LinearLayout.VERTICAL);
+        card.addView(foundList);
+
+        TextView manual = Ui.micro(this, "MANUAL ADDRESS");
+        manual.setPadding(0, Ui.dp(this, 16), 0, 0);
+        card.addView(manual);
+
+        addressField = field("192.168.1.42", prefs.getString(KEY_IP, ""));
+        addressField.addTextChangedListener(new Watcher() {
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (suppressAddressWatch) {
+                    return;
+                }
+                String typed = s.toString().trim();
+                // Partial input is normal while typing; only refuse what could
+                // never be a host, so the preference is not poisoned mid-edit.
+                if (!typed.isEmpty() && !isAddressLike(typed)) {
+                    return;
+                }
+                setTarget(typed.isEmpty() ? null : typed, false);
+            }
+        });
+        card.addView(addressField);
+
+        TextView hint = Ui.micro(this,
+                "Type an address when the network blocks the broadcast sweep. Saved as you type.");
+        hint.setPadding(0, Ui.dp(this, 6), 0, 0);
+        card.addView(hint);
+
+        return card;
+    }
+
+    private void refreshAddress() {
+        if (addressValue == null) {
+            return;
+        }
+        String ip = prefs.getString(KEY_IP, null);
+        addressValue.setText(ip == null ? "not set" : ip);
+        addressValue.setTextColor(ip == null ? Ui.MUTED : Ui.TEXT);
+    }
+
+    /** Hostnames and IPv4 addresses only: the UDP client cannot resolve anything else. */
+    private static boolean isAddressLike(String value) {
+        return value.matches("[A-Za-z0-9][A-Za-z0-9._-]*") && value.length() <= 253;
+    }
+
+    private void setTarget(String ip, boolean syncField) {
+        if (ip == null) {
+            prefs.edit().remove(KEY_IP).apply();
+        } else {
+            prefs.edit().putString(KEY_IP, ip).apply();
+        }
+        if (syncField && addressField != null) {
+            suppressAddressWatch = true;
+            addressField.setText(ip == null ? "" : ip);
+            suppressAddressWatch = false;
+        }
+        refreshAddress();
+    }
+
+    private void scan() {
+        if (scanning) {
+            return;
+        }
+        scanning = true;
+        foundList.removeAllViews();
+        setScanStatus("scanning...", false);
+        net.execute(() -> {
+            String local = localIpv4();
+            String prefix = Protocol.subnetPrefixFrom(local);
+            if (prefix == null) {
+                ui.post(() -> {
+                    scanning = false;
+                    setScanStatus("no Wi-Fi IPv4 address", true);
+                });
+                return;
+            }
+            List<String> found = Protocol.scan(prefix, SCAN_WINDOW_MS);
+            ui.post(() -> {
+                scanning = false;
+                foundList.removeAllViews();
+                if (found.isEmpty()) {
+                    setScanStatus("no Kindle answered on " + prefix + "0/24", true);
+                    return;
+                }
+                String current = prefs.getString(KEY_IP, null);
+                if (current == null || !found.contains(current)) {
+                    // A sweep that finds one device has already answered the
+                    // question, so selecting it is not a second decision.
+                    setTarget(found.get(0), true);
+                }
+                setScanStatus(found.size() + " found · tap one to use it", false);
+                for (String ip : found) {
+                    foundList.addView(deviceRow(ip));
+                }
+            });
+        });
+    }
+
+    private View deviceRow(String ip) {
+        TextView row = Ui.body(this, ip);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(Ui.dp(this, 52));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        row.setBackground(Ui.tappableCard(this, 14));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = Ui.dp(this, 8);
+        row.setLayoutParams(params);
+        row.setOnClickListener(v -> {
+            setTarget(ip, true);
+            setScanStatus("selected " + ip, false);
+        });
+        return row;
+    }
+
+    private void setScanStatus(String text, boolean error) {
+        if (scanStatus == null) {
+            return;
+        }
+        boolean empty = text == null || text.isEmpty();
+        // Gone rather than invisible: an empty caption still reserved a line of
+        // space and left the section looking unfinished.
+        scanStatus.setVisibility(empty ? View.GONE : View.VISIBLE);
+        scanStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
+        scanStatus.setText(empty ? "" : text);
+    }
+
+    /** First non-loopback IPv4 address, or null. */
+    private static String localIpv4() {
+        try {
+            for (NetworkInterface nif
+                    : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()) {
+                    continue;
+                }
+                for (java.net.InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (!addr.isLoopbackAddress() && addr.getAddress().length == 4) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------- turn pad
+
+    private View padCard(int pad) {
+        LinearLayout card = card(pad);
+        card.addView(Ui.micro(this, "AXIS"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.topMargin = Ui.dp(this, 8);
+        card.addView(row, rowParams);
+
+        horizontalCell = axisCell("Horizontal", false);
+        verticalCell = axisCell("Vertical", true);
+        row.addView(horizontalCell, new LinearLayout.LayoutParams(0, Ui.dp(this, 52), 1f));
+        LinearLayout.LayoutParams verticalParams = new LinearLayout.LayoutParams(
+                0, Ui.dp(this, 52), 1f);
+        verticalParams.leftMargin = Ui.dp(this, Ui.GAP);
+        row.addView(verticalCell, verticalParams);
+
+        TextView hint = Ui.micro(this,
+                "Horizontal suits landscape and page-like gestures; vertical suits one-handed reading.");
+        hint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(hint);
+
+        return card;
+    }
+
+    private TextView axisCell(String text, boolean vertical) {
+        TextView cell = Ui.title(this, text);
+        cell.setGravity(Gravity.CENTER);
+        cell.setClickable(true);
+        cell.setFocusable(true);
+        cell.setOnClickListener(v -> setAxis(vertical));
+        return cell;
+    }
+
+    private void setAxis(boolean vertical) {
+        if (padVertical == vertical) {
+            return;
+        }
+        padVertical = vertical;
+        prefs.edit().putBoolean(KEY_PAD_VERTICAL, padVertical).apply();
+        refreshAxis();
+    }
+
+    private void refreshAxis() {
+        if (horizontalCell == null || verticalCell == null) {
+            return;
+        }
+        // The accent marks the active choice here: this screen has no primary
+        // action for it to compete with.
+        styleChoice(horizontalCell, !padVertical);
+        styleChoice(verticalCell, padVertical);
+    }
+
+    private void styleChoice(TextView cell, boolean selected) {
+        cell.setBackground(selected ? Ui.primarySurface(this) : Ui.secondarySurface(this));
+        cell.setTextColor(selected ? Ui.ACCENT_INK : Ui.TEXT);
+    }
+
+    // ------------------------------------------------------------------ cwa
+
+    private View cwaCard(int pad) {
+        LinearLayout card = card(pad);
+        prefField(card, "URL", "https://books.example.dev", KEY_CWA_URL, false, true);
+        prefField(card, "User", "username", KEY_CWA_USER, false, true);
+        prefField(card, "Password", "password", KEY_CWA_PASS, true, false);
+        prefField(card, "Access client ID", "xxxx.access", KEY_CF_ID, false, true);
+        prefField(card, "Access client secret", "cfast_...", KEY_CF_SECRET, true, false);
+
+        TextView hint = Ui.micro(this,
+                "The service token belongs to the /ingest drop point. Uploads otherwise "
+                        + "require the tailnet.");
+        hint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(hint);
+        return card;
+    }
+
+    private void prefField(LinearLayout card, String caption, String hint, String key,
+                           boolean secret, boolean trim) {
+        TextView label = Ui.micro(this, caption.toUpperCase(java.util.Locale.ROOT));
+        label.setPadding(0, Ui.dp(this, 12), 0, 0);
+        card.addView(label);
+
+        EditText input = field(hint, prefs.getString(key, ""));
+        if (secret) {
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        input.addTextChangedListener(new Watcher() {
+            @Override
+            public void afterTextChanged(Editable s) {
+                String value = s.toString();
+                prefs.edit().putString(key, trim ? value.trim() : value).apply();
+            }
+        });
+        card.addView(input);
+    }
+
+    private EditText field(String hint, String value) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setText(value);
+        input.setSingleLine(true);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        input.setTextColor(Ui.TEXT);
+        input.setHintTextColor(Ui.MUTED);
+        // The platform underline is drawn in the theme's accent, which is not
+        // this palette and reads louder than the value above it. A raised box
+        // is the same surface the buttons use.
+        input.setBackground(Ui.secondarySurface(this));
+        int horizontal = Ui.dp(this, 12);
+        int vertical = Ui.dp(this, 10);
+        input.setPadding(horizontal, vertical, horizontal, vertical);
+        return input;
+    }
+
+    /** TextWatcher with only the callback this screen ever needs. */
+    private abstract static class Watcher implements TextWatcher {
+        @Override
+        public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+        }
+
+        @Override
+        public void onTextChanged(CharSequence s, int start, int before, int count) {
+        }
+    }
+}

@@ -3,14 +3,16 @@ package dev.pageturner.app;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -19,52 +21,57 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.net.NetworkInterface;
-import java.util.Collections;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import dev.pageturner.core.Protocol;
 
 /**
- * Remote control: scan the LAN for a Kindle running pageturn.koplugin, then
- * turn pages.
+ * Remote control for a Kindle running pageturn.koplugin.
  *
- * <p>Two input modes: two large buttons, or a swipe pad where dragging left or
- * right turns a page. The layout adapts to orientation — buttons sit side by
- * side in landscape, stacked in portrait.
+ * <p>The screen answers one question before anything else: is the Kindle there?
+ * The badge under the title says so, and the pad is the only thing left to
+ * touch. Discovery, the axis choice and the CWA credentials all moved to
+ * {@link SettingsActivity}, which is where a reader goes when something is
+ * wrong, not while turning pages.
  *
  * <p>An active {@link MediaSession} is held so media commands from a paired
  * wearable (e.g. a band's music controls) are routed here instead of to a music
- * app.
+ * app. It answers skip commands only: this screen owns no audio, and the
+ * read-along screen owns its own session while it is on screen.
  */
 public class MainActivity extends Activity {
+
+    private static final String TAG = "PageTurner/media";
 
     private static final String PREFS = "pageturn";
     private static final String KEY_IP = "kindle_ip";
     /** Shared with the read-along screen: one axis choice for both pads. */
     private static final String KEY_PAD_VERTICAL = "pad_vertical";
 
-    private static final int SWIPE_THRESHOLD_DP = 56;
+    /** Long enough for a busy device to answer, short enough to stay invisible. */
+    private static final int PING_TIMEOUT_MS = 900;
 
     private final ExecutorService net = Executors.newSingleThreadExecutor();
+    /** Pings run apart from page turns so a probe never delays a turn. */
+    private final ExecutorService probe = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private SharedPreferences prefs;
     private String target;
     private MediaSession mediaSession;
 
+    /** Last contact with the Kindle succeeded. Not the same as "has an address". */
+    private boolean connected;
+    private boolean pingInFlight;
+
     private TextView deviceLabel;
     private TextView mediaLabel;
     private TextView statusLabel;
-    private LinearLayout deviceList;
     private LinearLayout mainArea;
-    /** Current value of the two-line mode cell in the action row. */
-    private TextView modeValue;
     private boolean padVertical;
     private Button readAlongButton;
-    /** The swipe surface currently shown, or null in button mode. */
+    /** The swipe surface currently shown, or null while the area is disabled. */
     private View padView;
 
     @Override
@@ -77,9 +84,28 @@ public class MainActivity extends Activity {
         renderMainArea();
         refreshDeviceUi();
         setupMediaSession();
-        if (target == null) {
-            scan();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Settings can change the address or the axis while this screen is
+        // paused, so both are re-read rather than cached in a field.
+        String stored = prefs.getString(KEY_IP, null);
+        boolean addressChanged = stored == null ? target != null : !stored.equals(target);
+        target = stored;
+        boolean axisNow = prefs.getBoolean(KEY_PAD_VERTICAL, false);
+        if (axisNow != padVertical) {
+            padVertical = axisNow;
+            renderMainArea();
         }
+        if (addressChanged) {
+            // An address is a claim, not a fact: the badge stays disconnected
+            // until this address answers.
+            connected = false;
+        }
+        refreshDeviceUi();
+        refreshConnection();
     }
 
     @Override
@@ -91,6 +117,7 @@ public class MainActivity extends Activity {
             mediaSession = null;
         }
         net.shutdownNow();
+        probe.shutdownNow();
     }
 
     @Override
@@ -102,10 +129,20 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------- media session
 
     /**
-     * Claim the media session so wearable transport controls arrive here.
+     * Claim the media session so a paired band's two buttons turn pages.
      *
-     * <p>Reports PLAYING without playing anything: that is what puts this
-     * session at the top of Android's media-button routing.
+     * <p>Only skip commands are handled, and only skip actions are advertised.
+     * Transport (play/pause) is deliberately absent: this screen plays nothing,
+     * so a pause pressed on a Bluetooth speaker must not be answered here. It
+     * used to be mapped to {@code prev}, which turned the Kindle's page back
+     * and made read-along re-seek to the start of that page.
+     *
+     * <p>The state is PAUSED, not PLAYING. PLAYING was a claim about audio that
+     * does not exist, and Android's media-button routing is driven by the app
+     * that actually plays: read-along publishes a real PLAYING state and wins
+     * while its audio runs, while this session stays in the stack and keeps
+     * receiving skip keys when nothing is playing. A playing session would only
+     * make this screen compete with read-along for a button it cannot honour.
      */
     private void setupMediaSession() {
         mediaSession = new MediaSession(this, "PageTurner");
@@ -119,27 +156,15 @@ public class MainActivity extends Activity {
             public void onSkipToPrevious() {
                 onMediaCommand("skip_prev", Protocol.CMD_PREV);
             }
-
-            @Override
-            public void onPlay() {
-                onMediaCommand("play", Protocol.CMD_NEXT);
-            }
-
-            @Override
-            public void onPause() {
-                onMediaCommand("pause", Protocol.CMD_PREV);
-            }
         });
 
         mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
                 | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
 
         mediaSession.setPlaybackState(new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY
-                        | PlaybackState.ACTION_PAUSE
-                        | PlaybackState.ACTION_SKIP_TO_NEXT
+                .setActions(PlaybackState.ACTION_SKIP_TO_NEXT
                         | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                .setState(PlaybackState.STATE_PLAYING, 0, 1.0f)
+                .setState(PlaybackState.STATE_PAUSED, 0, 1.0f)
                 .build());
 
         mediaSession.setActive(true);
@@ -147,6 +172,7 @@ public class MainActivity extends Activity {
     }
 
     private void onMediaCommand(String name, String pageCommand) {
+        Log.i(TAG, "media: " + name);
         ui.post(() -> mediaLabel.setText("media: " + name));
         turn(pageCommand);
     }
@@ -160,8 +186,8 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
 
-        // Header: identity on the left, the device it is paired with on the
-        // right, so the address answers "what am I controlling?" at a glance.
+        // Header: identity on the left, the one entry to configuration on the
+        // right. Nothing here turns a page, so nothing here competes with the pad.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -170,44 +196,46 @@ public class MainActivity extends Activity {
         header.addView(Ui.display(this, "PageTurner"), new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        deviceLabel = Ui.pill(this, "no device");
-        header.addView(deviceLabel);
+        TextView settingsButton = Ui.textButton(this, "Settings");
+        settingsButton.setBackground(headerEntryBackground());
+        settingsButton.setOnClickListener(v ->
+                startActivity(new android.content.Intent(this, SettingsActivity.class)));
+        header.addView(settingsButton);
 
         root.addView(header);
 
-        // The media session is plumbing, not an action. One micro line under the
-        // address, with a dot that carries the state instead of a full sentence.
+        // The badge replaced the address pill: an address says where the app
+        // would send a packet, the badge says whether anything is listening.
+        LinearLayout badgeRow = new LinearLayout(this);
+        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        badgeRow.setPadding(pad, Ui.dp(this, 8), pad, 0);
+
+        deviceLabel = Ui.pill(this, "");
+        badgeRow.addView(deviceLabel);
+
+        // The media session is plumbing, not an action. It keeps its own line,
+        // without a second dot next to the connection one.
         mediaLabel = Ui.micro(this, "");
-        LinearLayout mediaRow = new LinearLayout(this);
-        mediaRow.setOrientation(LinearLayout.HORIZONTAL);
-        mediaRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        mediaRow.setPadding(pad, Ui.dp(this, 8), pad, 0);
+        LinearLayout.LayoutParams mediaParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        mediaParams.leftMargin = Ui.dp(this, Ui.GAP);
+        mediaLabel.setGravity(Gravity.END);
+        badgeRow.addView(mediaLabel, mediaParams);
 
-        View mediaDot = Ui.dot(this, Ui.OK);
-        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(
-                Ui.dp(this, 8), Ui.dp(this, 8));
-        dotParams.rightMargin = Ui.dp(this, 6);
-        mediaRow.addView(mediaDot, dotParams);
-        mediaRow.addView(mediaLabel);
+        root.addView(badgeRow);
 
-        root.addView(mediaRow);
-
-        // Three equally sized secondary actions. They share one row and one
-        // height so none of them reads as more important than the others.
+        // Library is the only secondary action left: Scan and the axis cell
+        // moved to Settings, so it gets the full row instead of a third of it.
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(pad, Ui.dp(this, 16), pad, 0);
 
-        Button scanButton = Ui.secondaryButton(this, "Scan");
-        scanButton.setOnClickListener(v -> scan());
-        actions.addView(scanButton, actionParams(0));
-        actions.addView(buildAxisCell(), actionParams(Ui.GAP));
-
-
         Button libraryButton = Ui.secondaryButton(this, "Library");
         libraryButton.setOnClickListener(v ->
                 startActivity(new android.content.Intent(this, LibraryActivity.class)));
-        actions.addView(libraryButton, actionParams(Ui.GAP));
+        actions.addView(libraryButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52)));
 
         root.addView(actions);
 
@@ -221,14 +249,6 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52)));
 
         root.addView(readAlongRow);
-
-        deviceList = new LinearLayout(this);
-        deviceList.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams listParams =
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        listParams.setMargins(pad, Ui.dp(this, Ui.GAP), pad, 0);
-        root.addView(deviceList, listParams);
 
         mainArea = new LinearLayout(this);
         mainArea.setOrientation(LinearLayout.VERTICAL);
@@ -253,61 +273,16 @@ public class MainActivity extends Activity {
         return scroll;
     }
 
-    private LinearLayout.LayoutParams actionParams(int startGapDp) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                0, Ui.dp(this, 52), 1f);
-        params.leftMargin = Ui.dp(this, startGapDp);
-        return params;
-    }
-
     /**
-     * Rebuilds the turn surface; called on start and on rotation.
-     *
-     * <p>There is no mode toggle any more: tapping a half and swiping towards it
-     * are the same action, so two modes were two names for one control.
+     * Rebuilds the turn surface; called on start and on rotation, and whenever
+     * the axis changed in Settings.
      */
-    /**
-     * The axis toggle as a two-line secondary cell.
-     *
-     * <p>Three equal cells on a 360 dp screen leave about 77 dp for text, so a
-     * micro caption over the value keeps the row equal-height and avoids
-     * truncation that "Axis: Horizontal" would hit.
-     */
-    private View buildAxisCell() {
-        LinearLayout cell = new LinearLayout(this);
-        cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(Gravity.CENTER);
-        cell.setBackground(Ui.secondarySurface(this));
-        cell.setClickable(true);
-        cell.setFocusable(true);
-        cell.setOnClickListener(v -> toggleAxis());
-
-        TextView caption = Ui.micro(this, "axis");
-        caption.setGravity(Gravity.CENTER);
-        cell.addView(caption);
-
-        modeValue = Ui.title(this, padVertical ? "Vertical" : "Horizontal");
-        modeValue.setGravity(Gravity.CENTER);
-        cell.addView(modeValue);
-
-        return cell;
-    }
-
-    private void toggleAxis() {
-        padVertical = !padVertical;
-        prefs.edit().putBoolean(KEY_PAD_VERTICAL, padVertical).apply();
-        renderMainArea();
-    }
-
     private void renderMainArea() {
         if (mainArea == null) {
             return;
         }
         mainArea.removeAllViews();
         padView = null;
-        if (modeValue != null) {
-            modeValue.setText(padVertical ? "Vertical" : "Horizontal");
-        }
 
         // Without explicit MATCH_PARENT params the child measures to WRAP_CONTENT,
         // so the pad collapses instead of filling the area.
@@ -320,11 +295,25 @@ public class MainActivity extends Activity {
         refreshDeviceUi();
     }
 
+    /**
+     * The badge is the only place connection state is shown, so it has to
+     * distinguish three things that read very differently to a waiting reader:
+     * nothing configured, configured but silent, and answering.
+     */
     private void refreshDeviceUi() {
         boolean ready = target != null;
-        // A MUTED dot only when there is an address; "no device" needs no
-        // decoration, and the pill is already the quietest element in the row.
-        deviceLabel.setText(ready ? "\u25CF  " + target : "no device");
+        boolean live = ready && connected;
+        String text;
+        if (!ready) {
+            text = "no Kindle set";
+        } else {
+            text = live ? "Kindle connected" : "Kindle disconnected";
+        }
+        // The dot is part of the label, not a separate glyph: at 11 sp a bullet
+        // in the same colour is enough, and a screen reader does not say "dot".
+        deviceLabel.setText("\u25CF  " + text);
+        deviceLabel.setTextColor(live ? Ui.OK : Ui.MUTED);
+
         readAlongButton.setEnabled(ready);
         setEnabledRecursive(mainArea, ready);
         // The buttons carry their own disabled fill. The pad has no state
@@ -345,6 +334,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Touch feedback for the header entry, without a ripple.
+     *
+     * <p>A ripple whose animation is cut short by this screen pausing can stay
+     * painted at full alpha, turning the quiet label into a grey block. The
+     * entry only needs to acknowledge a touch, and a flat pressed tint carries
+     * no animation state to leave behind.
+     */
+    private Drawable headerEntryBackground() {
+        GradientDrawable pressed = new GradientDrawable();
+        pressed.setColor(Ui.RAISED);
+        pressed.setCornerRadius(Ui.dp(this, 14));
+
+        GradientDrawable rest = new GradientDrawable();
+        rest.setColor(0x00000000);
+        rest.setCornerRadius(Ui.dp(this, 14));
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        states.addState(new int[]{}, rest);
+        return states;
+    }
+
     private void status(String text) {
         status(text, false);
     }
@@ -363,59 +375,6 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ actions
 
-    private void scan() {
-        status("scanning...");
-        net.execute(() -> {
-            String local = localIpv4();
-            String prefix = Protocol.subnetPrefixFrom(local);
-            if (prefix == null) {
-                ui.post(() -> status("no Wi-Fi IPv4 address"));
-                return;
-            }
-            List<String> found = Protocol.scan(prefix, 1200);
-            ui.post(() -> {
-                deviceList.removeAllViews();
-                if (found.isEmpty()) {
-                    status("no Kindle answered on " + prefix + "0/24");
-                } else {
-                    status(found.size() + " found");
-                    for (String ip : found) {
-                        deviceList.addView(deviceRow(ip));
-                    }
-                    if (target == null || !found.contains(target)) {
-                        select(found.get(0));
-                    }
-                }
-                refreshDeviceUi();
-            });
-        });
-    }
-
-    private View deviceRow(String ip) {
-        TextView row = Ui.body(this, ip);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinHeight(Ui.dp(this, 52));
-        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
-        // Rows are buttons too: the pressed fill is what makes a naked surface
-        // feel selectable without adding an icon or a chevron.
-        row.setBackground(Ui.tappableCard(this, 14));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.bottomMargin = Ui.dp(this, 8);
-        row.setLayoutParams(p);
-        row.setOnClickListener(v -> {
-            select(ip);
-            status("selected " + ip);
-        });
-        return row;
-    }
-
-    private void select(String ip) {
-        target = ip;
-        prefs.edit().putString(KEY_IP, ip).apply();
-        refreshDeviceUi();
-    }
-
     private void openReadAlong() {
         if (target == null) {
             return;
@@ -432,36 +391,64 @@ public class MainActivity extends Activity {
         status(command + "...");
         net.execute(() -> {
             String message;
+            boolean failed;
             try {
                 String reply = Protocol.send(ip, command, 1500);
                 message = command + " -> " + reply;
+                failed = false;
             } catch (Exception e) {
                 message = command + " failed: " + e.getClass().getSimpleName();
+                failed = true;
             }
             final String finalMessage = message;
-            final boolean failed = finalMessage.contains(" failed: ");
-            ui.post(() -> status(finalMessage, failed));
+            final boolean finalFailed = failed;
+            ui.post(() -> {
+                status(finalMessage, finalFailed);
+                setConnected(!finalFailed);
+                // Every turn is a contact point, and a failed one is the
+                // signal: no polling loop, no timer, just events that already
+                // happened.
+                refreshConnection();
+            });
         });
     }
 
-    // ------------------------------------------------------------- utils
+    // ---------------------------------------------------------- connection
 
-    /** First non-loopback IPv4 address, or null. */
-    private static String localIpv4() {
-        try {
-            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!nif.isUp() || nif.isLoopback()) {
-                    continue;
-                }
-                for (java.net.InetAddress addr : Collections.list(nif.getInetAddresses())) {
-                    if (!addr.isLoopbackAddress() && addr.getAddress().length == 4) {
-                        return addr.getHostAddress();
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-            // fall through
+    /**
+     * Sends one ping and records the result.
+     *
+     * <p>Guarded so a burst of events (resume plus a turn) cannot queue a
+     * stack of probes, and run on its own executor so a dead Kindle's timeout
+     * never delays the next page turn.
+     */
+    private void refreshConnection() {
+        final String ip = target;
+        if (ip == null) {
+            setConnected(false);
+            return;
         }
-        return null;
+        if (pingInFlight) {
+            return;
+        }
+        pingInFlight = true;
+        probe.execute(() -> {
+            boolean alive = Protocol.isAlive(ip, PING_TIMEOUT_MS);
+            ui.post(() -> {
+                pingInFlight = false;
+                // The address may have changed while the probe was in flight.
+                if (ip.equals(target)) {
+                    setConnected(alive);
+                }
+            });
+        });
+    }
+
+    private void setConnected(boolean alive) {
+        if (connected == alive) {
+            return;
+        }
+        connected = alive;
+        refreshDeviceUi();
     }
 }
