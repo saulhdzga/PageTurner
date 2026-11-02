@@ -634,6 +634,57 @@ public class LibraryActivity extends Activity {
         return collator;
     }
 
+    /** "Dune #3" for a series title, empty for a standalone one. */
+    private String seriesTag(String title) {
+        CwaClient.MetaEntry meta = metaFor(title);
+        if (meta == null || meta.series == null || meta.series.isEmpty()) {
+            return "";
+        }
+        if (meta.seriesIndex <= 0) {
+            return meta.series;
+        }
+        double index = meta.seriesIndex;
+        String position = index == Math.floor(index)
+                ? String.valueOf((int) index)
+                : String.valueOf(index);
+        return meta.series + " #" + position;
+    }
+
+    /** Series name for grouping, or "" when the title belongs to none. */
+    private String seriesOf(String title) {
+        CwaClient.MetaEntry meta = metaFor(title);
+        return meta == null || meta.series == null ? "" : meta.series;
+    }
+
+    /**
+     * The group label for the ordering currently in force, or null when the
+     * ordering needs none.
+     *
+     * <p>Headers follow the sort, so they never cut across it: authors under an
+     * author sort, series under a series sort, years under a date sort. Title
+     * order gets none, because an alphabetical list already reads as its own
+     * grouping and a header per letter is noise in a small library.
+     */
+    private String sectionLabel(String title, String author, String updated) {
+        switch (sortMode) {
+            case SORT_SERIES: {
+                // Without /ingest/meta every title looks standalone, which would
+                // label the whole library with a confident lie.
+                if (metaByTitle == null || metaByTitle.isEmpty()) {
+                    return null;
+                }
+                String series = seriesOf(title);
+                return series.isEmpty() ? "Standalone" : series.toUpperCase();
+            }
+            case SORT_AUTHOR:
+                return author == null || author.isEmpty() ? "Unknown author" : author.toUpperCase();
+            case SORT_DATE:
+                return updated == null || updated.length() < 4 ? "No date" : updated.substring(0, 4);
+            default:
+                return null;
+        }
+    }
+
     /** Series/publication data for a title, or null when unknown. */
     private CwaClient.MetaEntry metaFor(String title) {
         return metaByTitle.get(normalize(title));
@@ -1078,11 +1129,37 @@ public class LibraryActivity extends Activity {
                         titles.get(b.path),
                         mb == null ? "" : mb.author, mb == null ? "" : mb.updated);
             });
+            java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+            for (BookEntry book : sorted) {
+                CwaClient.CwaBook match = matches.get(book.path);
+                String label = sectionLabel(titles.get(book.path),
+                        match == null ? "" : match.author,
+                        match == null ? "" : match.updated);
+                if (label != null) {
+                    counts.put(label, counts.containsKey(label) ? counts.get(label) + 1 : 1);
+                }
+            }
+            String previousLabel = null;
             for (BookEntry book : sorted) {
                 CwaClient.CwaBook match = matches.get(book.path);
                 String author = match == null ? "" : match.author;
-                String subtitle = showPaths ? book.path : author;
-                rows.add(Row.book(titles.get(book.path), subtitle, book.path, true,
+                String title = titles.get(book.path);
+                String label = sectionLabel(title, author, match == null ? "" : match.updated);
+                if (label != null && !label.equals(previousLabel)) {
+                    Integer n = counts.get(label);
+                    rows.add(Row.header(n != null && n > 1 ? label + " \u00b7 " + n + " books" : label));
+                    previousLabel = label;
+                }
+                String tag = seriesTag(title);
+                String subtitle;
+                if (showPaths) {
+                    subtitle = book.path;
+                } else if (tag.isEmpty()) {
+                    subtitle = author;
+                } else {
+                    subtitle = author.isEmpty() ? tag : author + " \u00b7 " + tag;
+                }
+                rows.add(Row.book(title, subtitle, book.path, true,
                         match == null ? "" : match.coverHref, false));
             }
         }
@@ -1106,8 +1183,26 @@ public class LibraryActivity extends Activity {
             rows.add(Row.header("CWA catalogue (" + catalog.size() + ")"));
             List<CwaClient.CwaBook> allSorted = new ArrayList<>(catalog);
             sortCatalog(allSorted);
+            java.util.Map<String, Integer> catCounts = new java.util.HashMap<>();
             for (CwaClient.CwaBook book : allSorted) {
-                String subtitle = showPaths ? book.href : book.author;
+                String label = sectionLabel(book.title, book.author, book.updated);
+                if (label != null) {
+                    catCounts.put(label, catCounts.containsKey(label) ? catCounts.get(label) + 1 : 1);
+                }
+            }
+            String previousCat = null;
+            for (CwaClient.CwaBook book : allSorted) {
+                String catLabel = sectionLabel(book.title, book.author, book.updated);
+                if (catLabel != null && !catLabel.equals(previousCat)) {
+                    Integer n = catCounts.get(catLabel);
+                    rows.add(Row.header(n != null && n > 1 ? catLabel + " \u00b7 " + n + " books" : catLabel));
+                    previousCat = catLabel;
+                }
+                String tag = seriesTag(book.title);
+                String subtitle = showPaths
+                        ? book.href
+                        : (tag.isEmpty() ? book.author
+                            : (book.author.isEmpty() ? tag : book.author + " \u00b7 " + tag));
                 rows.add(Row.book(book.title, subtitle, book.href, false,
                         book.coverHref, false));
             }
