@@ -56,3 +56,22 @@ def test_failure_removes_the_partial_file_and_names_the_text(tmp_path, monkeypat
 
     assert not target.exists()
     assert not target.with_suffix(target.suffix + ".part").exists()
+
+
+def test_edge_punctuation_only_produces_a_silent_unit(tmp_path):
+    """Edge returns no audio for "?", which used to abort a whole book.
+
+    The guard runs before any network call, so this test needs none.
+    """
+    import asyncio
+
+    import generate
+
+    target = tmp_path / "unit.wav"
+    asyncio.run(generate._edge_unit("?", str(target), "es-MX-JorgeNeural",
+                                   asyncio.Semaphore(1)))
+
+    assert target.is_file()
+    with wave.open(str(target), "rb") as handle:
+        assert handle.getframerate() == generate.EDGE_SAMPLE_RATE
+        assert handle.getnframes() == 0

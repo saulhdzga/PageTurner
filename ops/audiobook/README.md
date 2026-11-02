@@ -152,6 +152,26 @@ Passing one engine's name to the other is rejected before any work starts.
 `alignment.json` records which engine produced a book, and `--resume` refuses a
 work directory built by a different one.
 
+## Publishing for the phone
+
+`publish.py` copies the two artefacts into the served directory and rewrites
+`index.json`; the phone then discovers what exists instead of guessing URLs:
+
+```bash
+python3 publish.py --out /tmp/ab-daemon-edge --dest ~/docker/calibre-web-automated/audiobooks \
+    --slug daniel-su-rez-daemon
+```
+
+On the lab that directory is mounted read-only into the public Caddy container
+and served at `/ingest/audiobooks/*` via `handle_path`, deliberately under
+`/ingest` so the existing Cloudflare Access policy protects it too. The app
+fetches `index.json` with the same service-token headers it already uses for
+`/ingest/meta`, downloads on demand into its own directory, and offers a Delete
+action to reclaim space.
+
+Range requests work through Caddy, so streaming could be added later without
+changing the layout — the app currently downloads and plays a local file.
+
 ## Getting artefacts onto the phone
 
 The read-along player reads both files from the app's own directory, so nothing

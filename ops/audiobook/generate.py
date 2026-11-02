@@ -59,6 +59,9 @@ VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES}
 EDGE_SAMPLE_RATE = 24000
 EDGE_RETRIES = 3
 
+# Anything with a letter or a digit is worth speaking; punctuation alone is not.
+_SPEAKABLE = re.compile(r"[^\W_]", re.UNICODE)
+
 # AAC needs a fixed frame size, so the encoder pads the last frame and the
 # muxer may keep the priming samples. The decoded file can therefore be a few
 # dozen milliseconds longer than the sum of the inputs; we do not compensate,
@@ -189,6 +192,19 @@ async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
     target = Path(wav_path)
     partial = target.with_suffix(target.suffix + ".part")
     mp3 = target.with_suffix(".mp3.part")
+
+    # A unit with no letters or digits (a lone "?", a rule of dashes) has
+    # nothing to say. Edge answers with an empty stream and the retry loop would
+    # treat that as a transient failure and abort the whole book. Write the legal
+    # zero-frame WAV instead: the timeline already models it as start == end and
+    # the alignment drops it.
+    if not _SPEAKABLE.search(text):
+        with wave.open(str(partial), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(EDGE_SAMPLE_RATE)
+        os.replace(partial, target)
+        return
 
     async with semaphore:
         last: BaseException | None = None

@@ -1,6 +1,7 @@
 package dev.pageturner.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -20,11 +21,13 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -53,6 +56,10 @@ public class ReadAlongActivity extends Activity {
     private static final String PREFS = "pageturn";
     private static final String KEY_IP = "kindle_ip";
     private static final String KEY_SPEED = "playback_speed";
+    /** Shared with the library screen: the lab host and its Access token. */
+    private static final String KEY_CWA_URL = "cwa_url";
+    private static final String KEY_CF_ID = "cf_access_id";
+    private static final String KEY_CF_SECRET = "cf_access_secret";
     /** Shared with MainActivity: one interaction mode for both screens. */
     private static final String KEY_TOUCH_MODE = "touch_mode";
     private static final int SWIPE_THRESHOLD_DP = 56;
@@ -111,7 +118,21 @@ public class ReadAlongActivity extends Activity {
     private Button speedButton;
     private LinearLayout turnArea;
     private Button modeButton;
+    private Button deleteButton;
+    private LinearLayout downloadArea;
+    private Button downloadButton;
+    private ProgressBar downloadBar;
     private boolean touchMode;
+
+    /** Current book's slug under {@code audiobooks/}, also its download URL. */
+    private String slug = "";
+    private String bookTitle = "";
+    private File bookDir;
+    /** Catalogue entry waiting to be downloaded; null while checking or unlisted. */
+    private AudiobookCatalog.Entry pending;
+    private volatile boolean downloading;
+    /** Last percent pushed to the UI, so chunks do not flood the main thread. */
+    private int reportedPercent = -2;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -178,6 +199,20 @@ public class ReadAlongActivity extends Activity {
         hostLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         header.addView(hostLabel);
 
+        deleteButton = new Button(this);
+        deleteButton.setText("Delete");
+        deleteButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        deleteButton.setAllCaps(false);
+        deleteButton.setTextColor(MUTED);
+        deleteButton.setBackgroundColor(Color.TRANSPARENT);
+        // Only meaningful once a local copy exists; shown by begin().
+        deleteButton.setVisibility(View.GONE);
+        deleteButton.setOnClickListener(v -> confirmDelete());
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        deleteParams.setMargins(dp(8), 0, 0, 0);
+        header.addView(deleteButton, deleteParams);
+
         modeButton = new Button(this);
         modeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         modeButton.setAllCaps(false);
@@ -223,6 +258,42 @@ public class ReadAlongActivity extends Activity {
         statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusLabel.setPadding(pad, 0, pad, dp(6));
         root.addView(statusLabel);
+
+        // Shown only when the audiobook is not on this phone: one action button
+        // (Download, then Retry after a failure) and the transfer bar.
+        downloadArea = new LinearLayout(this);
+        downloadArea.setOrientation(LinearLayout.VERTICAL);
+        downloadArea.setVisibility(View.GONE);
+
+        downloadButton = new Button(this);
+        downloadButton.setAllCaps(false);
+        downloadButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        downloadButton.setTextColor(TEXT);
+        downloadButton.setBackgroundColor(ACCENT);
+        downloadButton.setText("Download");
+        downloadButton.setOnClickListener(v -> {
+            if (pending != null) {
+                startDownload();
+            } else {
+                // The catalogue was unreachable, so the button only retries it.
+                refreshCatalog();
+            }
+        });
+        downloadArea.addView(downloadButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        downloadBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        downloadBar.setMax(100);
+        downloadBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        barParams.setMargins(0, dp(6), 0, 0);
+        downloadArea.addView(downloadBar, barParams);
+
+        LinearLayout.LayoutParams areaParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        areaParams.setMargins(pad, 0, pad, dp(8));
+        root.addView(downloadArea, areaParams);
 
         playButton = new Button(this);
         playButton.setText("Play");
@@ -380,10 +451,14 @@ public class ReadAlongActivity extends Activity {
 
     private void fail(String message) {
         halt();
-        statusLabel.setTextColor(ERROR);
-        statusLabel.setText(message);
+        errorStatus(message);
         playButton.setText("Play");
         playButton.setEnabled(false);
+    }
+
+    private void errorStatus(String message) {
+        statusLabel.setTextColor(ERROR);
+        statusLabel.setText(message);
     }
 
     private void halt() {
@@ -410,11 +485,19 @@ public class ReadAlongActivity extends Activity {
                 }
 
                 String slug = PageMatcher.slugFor(state.book);
+                if (slug.isEmpty()) {
+                    // The folder is named after the slug, so an empty one would
+                    // point the download at the whole audiobooks directory.
+                    ui.post(() -> fail("Cannot read a file name from the open book: "
+                            + state.book));
+                    return;
+                }
                 File dir = new File(getFilesDir(), "audiobooks" + File.separator + slug);
                 File alignmentFile = new File(dir, "alignment.json");
                 if (!alignmentFile.isFile()) {
-                    ui.post(() -> fail("No audiobook for " + state.title()
-                            + ".\nExpected: " + alignmentFile.getAbsolutePath()));
+                    // Not a dead end any more: the lab may have published this
+                    // book, and the phone can pull it from the catalogue.
+                    ui.post(() -> showDownload(slug, state.title(), dir));
                     return;
                 }
 
@@ -428,8 +511,9 @@ public class ReadAlongActivity extends Activity {
 
                 File audio = new File(dir, loaded.audioName);
                 if (!audio.isFile()) {
-                    ui.post(() -> fail("Audio file missing.\nExpected: "
-                            + audio.getAbsolutePath()));
+                    // Alignment present but audio gone: same download state, and
+                    // downloading again overwrites both files.
+                    ui.post(() -> showDownload(slug, state.title(), dir));
                     return;
                 }
 
@@ -450,9 +534,14 @@ public class ReadAlongActivity extends Activity {
         }
         alignment = loaded;
         matcher = built;
+        bookTitle = loaded.title;
+        bookDir = audio.getParentFile();
         bookLabel.setText(loaded.title);
         pageLabel.setText("Page " + page.page + " / " + page.pages);
         playButton.setEnabled(true);
+        // A local copy exists now, so it can be deleted to free space.
+        deleteButton.setVisibility(View.VISIBLE);
+        downloadArea.setVisibility(View.GONE);
 
         if (range == null) {
             fail("Page " + page.page + " is not in the audiobook text. "
@@ -479,6 +568,280 @@ public class ReadAlongActivity extends Activity {
         applySpeed();
         playButton.setText("Pause");
         startPolling();
+    }
+
+    // ------------------------------------------------------------- download
+
+    /**
+     * Puts the screen into the download state for a book whose files are not on
+     * this phone, then asks the lab whether it has them.
+     */
+    private void showDownload(String slug, String title, File dir) {
+        if (released) {
+            return;
+        }
+        releasePlayer();
+        this.slug = slug;
+        bookTitle = title;
+        bookDir = dir;
+        deleteButton.setVisibility(View.GONE);
+        downloadArea.setVisibility(View.VISIBLE);
+        downloadBar.setVisibility(View.GONE);
+        bookLabel.setText(title);
+        pageLabel.setText("");
+        sentenceLabel.setText("");
+        playButton.setText("Play");
+        playButton.setEnabled(false);
+        refreshCatalog();
+    }
+
+    /** Reads the lab's index and resolves the current book's slug in it. */
+    private void refreshCatalog() {
+        final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
+        final String cfId = prefs.getString(KEY_CF_ID, "");
+        final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
+        downloading = false;
+        pending = null;
+        downloadButton.setText("Checking the catalog...");
+        downloadButton.setEnabled(false);
+        downloadBar.setVisibility(View.GONE);
+        status("Checking the audiobook catalog...");
+        net.execute(() -> {
+            List<AudiobookCatalog.Entry> books;
+            try {
+                books = AudiobookCatalog.fetch(cwaUrl, cfId, cfSecret);
+            } catch (IOException e) {
+                final String detail = e.getMessage();
+                ui.post(() -> catalogFailed(detail));
+                return;
+            }
+            AudiobookCatalog.Entry found = null;
+            for (AudiobookCatalog.Entry entry : books) {
+                if (entry.slug.equals(slug)) {
+                    found = entry;
+                    break;
+                }
+            }
+            final AudiobookCatalog.Entry match = found;
+            ui.post(() -> onCatalog(match));
+        });
+    }
+
+    private void onCatalog(AudiobookCatalog.Entry entry) {
+        if (released) {
+            return;
+        }
+        if (entry == null) {
+            // A button that cannot work is worse than a plain answer, and the
+            // slug is what the operator has to type into the publish command.
+            pending = null;
+            downloadButton.setVisibility(View.GONE);
+            errorStatus("No audiobook is published for this book (slug " + slug
+                    + ") yet. Publish it from the lab, then reopen this screen.");
+            return;
+        }
+        pending = entry;
+        downloadButton.setVisibility(View.VISIBLE);
+        downloadButton.setText(entry.megabytes() > 0
+                ? "Download (" + entry.megabytes() + " MB)"
+                : "Download");
+        downloadButton.setEnabled(true);
+        status("Not on this phone yet"
+                + (entry.bytes > 0 ? " (" + mbLabel(entry.bytes) + ")" : "") + ".");
+    }
+
+    private void catalogFailed(String detail) {
+        if (released) {
+            return;
+        }
+        pending = null;
+        downloadButton.setVisibility(View.VISIBLE);
+        downloadButton.setText("Retry");
+        downloadButton.setEnabled(true);
+        errorStatus("Cannot reach the audiobook catalog: " + detail);
+    }
+
+    private void startDownload() {
+        final AudiobookCatalog.Entry entry = pending;
+        if (entry == null || downloading) {
+            return;
+        }
+        final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
+        final String cfId = prefs.getString(KEY_CF_ID, "");
+        final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
+        downloading = true;
+        reportedPercent = -2;
+        downloadButton.setEnabled(false);
+        downloadBar.setVisibility(View.VISIBLE);
+        downloadBar.setIndeterminate(true);
+        status("Downloading...");
+        net.execute(() -> {
+            try {
+                AudiobookCatalog.download(cwaUrl, cfId, cfSecret, entry.slug, bookDir,
+                        this::onDownloadProgress);
+            } catch (IOException e) {
+                final String detail = e.getMessage();
+                ui.post(() -> downloadFailed(detail));
+                return;
+            }
+            ui.post(this::downloadFinished);
+        });
+    }
+
+    /**
+     * Runs on the network executor once per chunk.
+     *
+     * <p>Only a changed whole percent is posted: a 200 MB file arrives in
+     * thousands of chunks, and one runnable each would swamp the main thread
+     * that is also polling playback.
+     */
+    private void onDownloadProgress(long done, long total) {
+        int percent = total <= 0 ? -1 : (int) Math.min(100, (done * 100) / total);
+        if (percent == reportedPercent) {
+            return;
+        }
+        reportedPercent = percent;
+        ui.post(() -> showProgress(percent, done, total));
+    }
+
+    private void showProgress(int percent, long done, long total) {
+        if (released || !downloading) {
+            return;
+        }
+        if (percent < 0) {
+            // No Content-Length: a spinner is the only honest answer.
+            downloadBar.setIndeterminate(true);
+            status("Downloading... " + mbLabel(done) + " so far.");
+            return;
+        }
+        downloadBar.setIndeterminate(false);
+        downloadBar.setProgress(percent);
+        status("Downloading " + percent + "% (" + mbLabel(done) + " of "
+                + mbLabel(total) + ").");
+    }
+
+    private void downloadFinished() {
+        downloading = false;
+        if (released) {
+            // The screen went away mid-transfer. The files are on disk and the
+            // next visit will find them; touching views here would crash.
+            return;
+        }
+        downloadBar.setVisibility(View.GONE);
+        downloadArea.setVisibility(View.GONE);
+        downloadButton.setEnabled(true);
+        pending = null;
+        status("Downloaded. Starting...");
+        // Same path a book that was already local takes: re-read the Kindle,
+        // load the alignment, start playback.
+        load();
+    }
+
+    private void downloadFailed(String detail) {
+        downloading = false;
+        if (released) {
+            return;
+        }
+        downloadBar.setVisibility(View.GONE);
+        downloadButton.setVisibility(View.VISIBLE);
+        downloadButton.setText("Retry");
+        downloadButton.setEnabled(true);
+        // pending is kept, so Retry downloads again instead of re-reading the
+        // catalogue; the failure is usually the transfer, not the index.
+        errorStatus("Download failed: " + detail);
+    }
+
+    private void confirmDelete() {
+        if (bookDir == null) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Delete audiobook")
+                .setMessage("Removes the downloaded audiobook for "
+                        + (bookTitle.isEmpty() ? "this book" : bookTitle)
+                        + " from this phone. It can be downloaded again from the lab.")
+                .setPositiveButton("Delete", (dialog, which) -> deleteLocal())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /**
+     * Drops the local copy and returns the screen to the download state.
+     *
+     * <p>Deleting the whole folder rather than individual files means a failed
+     * delete cannot leave an audio file without its alignment, which would look
+     * like a corrupt download on the next visit.
+     */
+    private void deleteLocal() {
+        final File dir = bookDir;
+        if (dir == null) {
+            return;
+        }
+        // Release first: deleting a file the player still holds open can fail
+        // on some devices, and the player would then read a truncated file.
+        releasePlayer();
+        deleteButton.setVisibility(View.GONE);
+        downloadArea.setVisibility(View.VISIBLE);
+        downloadButton.setVisibility(View.VISIBLE);
+        downloadButton.setEnabled(false);
+        downloadButton.setText("Checking the catalog...");
+        playButton.setEnabled(false);
+        status("Deleting...");
+        net.execute(() -> {
+            final String error = deleteTree(dir);
+            ui.post(() -> {
+                if (released) {
+                    return;
+                }
+                if (error != null) {
+                    errorStatus("Could not delete the audiobook: " + error);
+                    deleteButton.setVisibility(View.VISIBLE);
+                    downloadArea.setVisibility(View.GONE);
+                    return;
+                }
+                showDownload(dir.getName(), bookTitle, dir);
+            });
+        });
+    }
+
+    /** Deletes a file or a directory tree; returns what failed, or null. */
+    private static String deleteTree(File file) {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                String error = deleteTree(child);
+                if (error != null) {
+                    return error;
+                }
+            }
+        }
+        return file.delete() || !file.exists() ? null : "could not delete " + file.getName();
+    }
+
+    /**
+     * Full teardown of playback, used before deleting the files it reads.
+     * Kept separate from {@link #halt()} because it also clears the alignment
+     * and the per-page state.
+     */
+    private void releasePlayer() {
+        stopPolling();
+        if (player != null) {
+            try {
+                player.release();
+            } catch (IllegalStateException ignored) {
+                // already released
+            }
+            player = null;
+        }
+        alignment = null;
+        matcher = null;
+        startUnit = -1;
+        endUnit = -1;
+        lastPage = -1;
+        heardStart = false;
+        turning = false;
+        awaitingText = false;
+        failures = 0;
     }
 
     // -------------------------------------------------------------- playback
@@ -909,5 +1272,13 @@ public class ReadAlongActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** Whole decimal megabytes; 0 reads as "unknown" rather than "0 MB". */
+    private static String mbLabel(long bytes) {
+        if (bytes <= 0) {
+            return "unknown size";
+        }
+        return Math.max(1, Math.round(bytes / 1_000_000.0)) + " MB";
     }
 }
