@@ -1,6 +1,7 @@
 package dev.pageturner.core;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -14,13 +15,36 @@ import java.util.Locale;
  * whitespace. Whitespace is removed rather than collapsed, so a different
  * line-break or hyphenation decision on the device cannot break the match.
  *
+ * <p>An exact prefix is preferred. When no prefix is found, a word-window
+ * fallback can still place the page approximately: the first few words are
+ * compared against the stream at coarse strides. That keeps a page from a
+ * slightly different edition (or one with a heading the narrator skipped)
+ * usable instead of stopping the session.
+ *
  * <p>Pure Java: no Android imports, so the matching can be reasoned about and
  * tested without a device.
  */
 public final class PageMatcher {
 
-    /** Prefix lengths tried, longest first, before declaring the page unknown. */
+    /** Prefix lengths tried, longest first, before the fallback runs. */
     private static final int[] PROBE_LENGTHS = {150, 120, 80, 60, 40};
+
+    /** Words of the page used by the approximate fallback. */
+    private static final int FALLBACK_WORDS = 8;
+    /** Fewer words than this cannot identify a page. */
+    private static final int FALLBACK_MIN_WORDS = 5;
+    /**
+     * Stream words skipped between fallback candidates. One word is already a
+     * coarse step (several characters) and, unlike a larger stride, cannot
+     * miss the only window that aligns with the page.
+     */
+    private static final int FALLBACK_STRIDE = 1;
+    /** Leading words that may be skipped: chapter headings, image captions. */
+    private static final int[] FALLBACK_SKIPS = {0, 2, 4};
+    /** Share of the word window that must agree to accept a fallback match. */
+    private static final double FALLBACK_THRESHOLD = 0.65;
+    /** A shared prefix this long is a partial word match, not a miss. */
+    private static final int PARTIAL_PREFIX = 4;
 
     private static final char SOFT_HYPHEN = '\u00ad';
 
@@ -29,11 +53,18 @@ public final class PageMatcher {
     private final int[] starts;
     /** Compacted offset just past each unit. */
     private final int[] ends;
+    /**
+     * Compacted offset where each stream word starts, plus one sentinel at the
+     * end. Words are contiguous after {@link #compact(String)}, so word
+     * {@code i} spans {@code [wordStarts[i], wordStarts[i + 1])}.
+     */
+    private final int[] wordStarts;
 
-    private PageMatcher(String stream, int[] starts, int[] ends) {
+    private PageMatcher(String stream, int[] starts, int[] ends, int[] wordStarts) {
         this.stream = stream;
         this.starts = starts;
         this.ends = ends;
+        this.wordStarts = wordStarts;
     }
 
     /**
@@ -44,12 +75,63 @@ public final class PageMatcher {
         StringBuilder builder = new StringBuilder();
         int[] starts = new int[texts.size()];
         int[] ends = new int[texts.size()];
+        WordStarts words = new WordStarts();
         for (int i = 0; i < texts.size(); i++) {
             starts[i] = builder.length();
-            builder.append(compact(texts.get(i)));
+            appendCompacted(texts.get(i), builder, words);
             ends[i] = builder.length();
         }
-        return new PageMatcher(builder.toString(), starts, ends);
+        int[] wordStarts = words.toArray(builder.length());
+        return new PageMatcher(builder.toString(), starts, ends, wordStarts);
+    }
+
+    /** Growable list of compacted word offsets. */
+    private static final class WordStarts {
+        private int[] data = new int[64];
+        private int size;
+
+        void add(int offset) {
+            if (size == data.length) {
+                data = Arrays.copyOf(data, data.length * 2);
+            }
+            data[size++] = offset;
+        }
+
+        int[] toArray(int end) {
+            int[] out = Arrays.copyOf(data, size + 1);
+            out[size] = end;
+            return out;
+        }
+    }
+
+    /**
+     * Appends one unit and records where each of its words starts.
+     *
+     * <p>Splitting on whitespace before {@link #compact(String)} yields the same
+     * compacted stream — that method removes whitespace character by character —
+     * while preserving word boundaries the fallback needs.
+     */
+    private static void appendCompacted(String text, StringBuilder out, WordStarts words) {
+        if (text == null) {
+            return;
+        }
+        int from = 0;
+        for (int i = 0; i <= text.length(); i++) {
+            boolean boundary = i == text.length()
+                    || Character.isWhitespace(text.charAt(i))
+                    || Character.isSpaceChar(text.charAt(i));
+            if (!boundary) {
+                continue;
+            }
+            if (i > from) {
+                String word = compact(text.substring(from, i));
+                if (!word.isEmpty()) {
+                    words.add(out.length());
+                    out.append(word);
+                }
+            }
+            from = i + 1;
+        }
     }
 
     public int unitCount() {
@@ -99,19 +181,26 @@ public final class PageMatcher {
         public final int lastUnit;
         /** Offset into {@code firstUnit} where the page starts, in {@code [0, 1)}. */
         public final double firstFraction;
+        /**
+         * True when the page was placed by the word-window fallback rather than
+         * by an exact prefix. The UI can say "matched approximately" so the
+         * listener knows a page may be off by a sentence or two.
+         */
+        public final boolean approximate;
 
-        Range(int firstUnit, int lastUnit, double firstFraction) {
+        Range(int firstUnit, int lastUnit, double firstFraction, boolean approximate) {
             this.firstUnit = firstUnit;
             this.lastUnit = lastUnit;
             this.firstFraction = firstFraction;
+            this.approximate = approximate;
         }
     }
 
     /**
      * Finds the unit range covered by a rendered page.
      *
-     * @return {@code {firstUnit, lastUnit}}, or {@code null} when no prefix of
-     *         the page appears in the audiobook text
+     * @return {@code {firstUnit, lastUnit}}, or {@code null} when neither an
+     *         exact prefix nor an approximate word window can place the page
      */
     public int[] locate(String pageText) {
         Range range = locateRange(pageText);
@@ -122,8 +211,12 @@ public final class PageMatcher {
      * Finds the unit range covered by a rendered page, including the position
      * of the page's first character inside its first unit.
      *
-     * @return the range, or {@code null} when no prefix of the page appears in
-     *         the audiobook text
+     * <p>An exact prefix is tried first. If none appears, the page may still be
+     * locatable approximately: {@link #approximate(String)} slides its first
+     * few words across the stream and accepts a strong enough window. The
+     * result says which kind of match it was.
+     *
+     * @return the range, or {@code null} when neither match succeeds
      */
     public Range locateRange(String pageText) {
         String page = compact(pageText);
@@ -143,9 +236,174 @@ public final class PageMatcher {
             }
         }
         if (at < 0) {
+            return approximate(pageText);
+        }
+        return rangeAt(at, page, false);
+    }
+
+    /**
+     * Rough placement for a page whose exact prefix is missing.
+     *
+     * <p>The page's leading words are compared, word for word, with windows of
+     * the stream taken every {@link #FALLBACK_STRIDE} words. Comparing words
+     * rather than characters keeps this cheap and tolerant of the punctuation
+     * and hyphenation differences that make an exact prefix fail; skipping the
+     * first two and four page words lets a chapter heading or caption that the
+     * narration omits fall outside the window.
+     *
+     * <p>Only the best window above {@link #FALLBACK_THRESHOLD} is accepted. A
+     * page from a different edition still matches most content words, while a
+     * page from a different book does not.
+     */
+    private Range approximate(String pageText) {
+        List<String> pageWords = compactedWords(pageText);
+        int count = pageWords.size();
+        if (count < FALLBACK_MIN_WORDS) {
             return null;
         }
 
+        // Concatenating the words without a separator is exactly
+        // compact(pageText), which is what rangeAt needs.
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            joined.append(pageWords.get(i));
+        }
+        String page = joined.toString();
+
+        int streamWords = wordStarts.length - 1;
+        double bestScore = 0.0;
+        Range best = null;
+
+        for (int skip : FALLBACK_SKIPS) {
+            int window = Math.min(FALLBACK_WORDS, count - skip);
+            if (window < FALLBACK_MIN_WORDS) {
+                break;
+            }
+            for (int start = 0; start + window <= streamWords; start += FALLBACK_STRIDE) {
+                double score = windowScore(pageWords, skip, start, window);
+                if (score <= bestScore) {
+                    continue;
+                }
+                bestScore = score;
+                // The window is where the audible part of the page begins.
+                // Leading words were skipped precisely because they may not be
+                // narrated (a heading or caption), so the page start is the
+                // window start rather than a guess before it.
+                int at = wordStarts[start];
+                if (at >= stream.length()) {
+                    at = stream.length() - 1;
+                }
+                best = rangeAt(at, page, true);
+            }
+        }
+
+        // All skips are compared: a heading shifts the page by a word or two,
+        // and a window that starts on the heading can still clear the bar with
+        // the following words while pointing at the wrong unit. The skip that
+        // aligns the page exactly scores higher and wins.
+        return bestScore >= FALLBACK_THRESHOLD ? best : null;
+    }
+
+    /** Share of {@code window} page words that agree with the stream window. */
+    private double windowScore(List<String> pageWords, int pageWord, int streamWord, int window) {
+        double total = 0.0;
+        for (int i = 0; i < window; i++) {
+            int at = streamWord + i;
+            int end = wordStarts[at + 1];
+            total += wordScore(wordStarts[at], end, pageWords.get(pageWord + i));
+        }
+        return total / window;
+    }
+
+    /**
+     * Similarity of one page word to one stream word, in {@code [0, 1]}.
+     *
+     * <p>Punctuation is ignored (a compacted word keeps its commas); a shared
+     * prefix of {@link #PARTIAL_PREFIX} characters earns half credit, which is
+     * enough for hyphenation or an inflected form without letting unrelated
+     * words through. No allocation: this runs on every candidate window.
+     */
+    private double wordScore(int from, int to, String pageWord) {
+        if (sameWord(from, to, pageWord)) {
+            return 1.0;
+        }
+        int streamAt = from;
+        int pageAt = 0;
+        int common = 0;
+        while (streamAt < to && pageAt < pageWord.length()) {
+            char a = stream.charAt(streamAt);
+            char b = pageWord.charAt(pageAt);
+            if (!isWordChar(a)) {
+                streamAt++;
+                continue;
+            }
+            if (!isWordChar(b)) {
+                pageAt++;
+                continue;
+            }
+            if (a != b) {
+                break;
+            }
+            common++;
+            streamAt++;
+            pageAt++;
+        }
+        return common >= PARTIAL_PREFIX ? 0.5 : 0.0;
+    }
+
+    /** Equality of a stream word span and a page word, ignoring punctuation. */
+    private boolean sameWord(int from, int to, String pageWord) {
+        int streamAt = from;
+        int pageAt = 0;
+        while (true) {
+            while (streamAt < to && !isWordChar(stream.charAt(streamAt))) {
+                streamAt++;
+            }
+            while (pageAt < pageWord.length() && !isWordChar(pageWord.charAt(pageAt))) {
+                pageAt++;
+            }
+            if (streamAt >= to || pageAt >= pageWord.length()) {
+                return streamAt >= to && pageAt >= pageWord.length();
+            }
+            if (stream.charAt(streamAt) != pageWord.charAt(pageAt)) {
+                return false;
+            }
+            streamAt++;
+            pageAt++;
+        }
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c);
+    }
+
+    /** The page's words, each already compacted. */
+    private static List<String> compactedWords(String text) {
+        List<String> words = new ArrayList<>();
+        if (text == null) {
+            return words;
+        }
+        int from = 0;
+        for (int i = 0; i <= text.length(); i++) {
+            boolean boundary = i == text.length()
+                    || Character.isWhitespace(text.charAt(i))
+                    || Character.isSpaceChar(text.charAt(i));
+            if (!boundary) {
+                continue;
+            }
+            if (i > from) {
+                String word = compact(text.substring(from, i));
+                if (!word.isEmpty()) {
+                    words.add(word);
+                }
+            }
+            from = i + 1;
+        }
+        return words;
+    }
+
+    /** Builds a range from a compacted stream offset. */
+    private Range rangeAt(int at, String page, boolean approximate) {
         int first = unitAt(at);
         if (first < 0) {
             return null;
@@ -173,7 +431,7 @@ public final class PageMatcher {
             // A page cannot start past the end of the unit that contains it.
             fraction = 0.999999;
         }
-        return new Range(first, last, fraction);
+        return new Range(first, last, fraction, approximate);
     }
 
     /**

@@ -4,11 +4,13 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Wire protocol for the KOReader page-turn plugin.
@@ -40,6 +42,32 @@ public final class Protocol {
     /** JSON replies: `ls` over a full library is a few KB. */
     public static final int MAX_REPLY_JSON = 65535;
     private static final int READ_SLICE_MS = 120;
+
+    /**
+     * Errno text that means the platform refused to let the datagram out:
+     * no network, or an app policy (screen off on MIUI, radio off, MDM).
+     * A Kindle that is merely unreachable answers with a timeout instead,
+     * which is a real failure and is deliberately not listed here.
+     */
+    private static final String[] BLOCKED_TEXT = {
+            "eperm", "operation not permitted",
+            "eacces", "permission denied",
+            "enetunreach", "network is unreachable",
+            "enetdown", "network is down",
+            "ehostunreach", "no route to host",
+    };
+
+    /**
+     * A send the phone refused, as opposed to one the Kindle never answered.
+     *
+     * <p>Kept as its own type so callers do not have to parse a message to
+     * tell an environmental block from a page that failed to turn.
+     */
+    public static final class NetworkBlockedException extends IOException {
+        NetworkBlockedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     private Protocol() {
     }
@@ -75,7 +103,51 @@ public final class Protocol {
             DatagramPacket reply = new DatagramPacket(buffer, buffer.length);
             socket.receive(reply);
             return new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            if (blockedText(e.getMessage())) {
+                throw new NetworkBlockedException(e.getMessage(), e);
+            }
+            throw e;
         }
+    }
+
+    /**
+     * True when a transport failure is the phone refusing network access rather
+     * than the Kindle being unreachable or the command being wrong.
+     *
+     * <p>Read-along treats these as environmental: the screen going off is not
+     * a broken page turn, so such failures must not count toward a retry cap.
+     * The message is the marker, not the class: the platform raises this as a
+     * {@link SocketException} on some builds and as a plain {@link IOException}
+     * carrying the same errno text on others. A receive timeout ("Poll timed
+     * out" / "Receive timed out") deliberately matches nothing here, so a dead
+     * Kindle still counts against the cap.
+     */
+    public static boolean isNetworkBlocked(IOException e) {
+        Throwable current = e;
+        for (int depth = 0; current != null && depth < 4; depth++) {
+            if (current instanceof NetworkBlockedException) {
+                return true;
+            }
+            if (blockedText(current.getMessage())) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static boolean blockedText(String message) {
+        if (message == null) {
+            return false;
+        }
+        String text = message.toLowerCase(Locale.ROOT);
+        for (String token : BLOCKED_TEXT) {
+            if (text.contains(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

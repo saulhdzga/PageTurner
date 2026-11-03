@@ -26,6 +26,8 @@ final class AudiobookAlignment {
     private static final String DEFAULT_AUDIO = "audio.m4b";
 
     final String title;
+    /** Primary language subtag of the source EPUB, e.g. {@code en} or {@code es}. */
+    final String language;
     final String audioName;
     final List<Unit> units;
     /** Narration rate of the source audio, for the speed control's label. */
@@ -53,8 +55,10 @@ final class AudiobookAlignment {
         }
     }
 
-    private AudiobookAlignment(String title, String audioName, List<Unit> units) {
+    private AudiobookAlignment(String title, String language, String audioName,
+                               List<Unit> units) {
         this.title = title;
+        this.language = language;
         this.audioName = audioName;
         this.units = units;
         this.wordsPerMinute = countWordsPerMinute(units);
@@ -97,6 +101,7 @@ final class AudiobookAlignment {
         JSONObject audio = json.optJSONObject("audio");
         return new AudiobookAlignment(
                 book == null ? "" : book.optString("title", ""),
+                book == null ? "" : book.optString("language", ""),
                 audio == null ? DEFAULT_AUDIO : audio.optString("file", DEFAULT_AUDIO),
                 units);
     }

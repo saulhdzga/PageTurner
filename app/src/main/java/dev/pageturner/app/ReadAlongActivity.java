@@ -21,6 +21,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -85,6 +86,12 @@ public class ReadAlongActivity extends Activity {
     private static final long PAGE_CHECK_MS = 2500;
     /** A page turn that fails this many times in a row stops with an error. */
     private static final int MAX_FAILURES = 3;
+    /**
+     * Backoff for failures the phone caused, not the page turn: 2 s, 5 s,
+     * 15 s, then every 30 s. These never count toward {@link #MAX_FAILURES},
+     * because a screen that switched off is not a broken page.
+     */
+    private static final long[] NET_BACKOFF_MS = {2000, 5000, 15000, 30000};
 
     private static final float[] SPEEDS = {1.0f, 1.25f, 1.5f, 2.0f};
     private static final String[] SPEED_LABELS = {"1.0x", "1.25x", "1.5x", "2.0x"};
@@ -116,7 +123,24 @@ public class ReadAlongActivity extends Activity {
     private boolean turning;
     /** The Kindle advanced but its new page text has not arrived yet. */
     private boolean awaitingText;
+    /** Real failures in a row (page turn, HTTP, dead Kindle); capped below. */
     private int failures;
+    /** The phone is refusing sends: retry on {@link #NET_BACKOFF_MS}, never cap. */
+    private boolean netBlocked;
+    /** Environmental failures in a row, which pick the backoff step. */
+    private int netFailures;
+    /** Playback was suspended to survive a block and should resume by itself. */
+    private boolean resumeAfterBlock;
+    /** The page on screen whose text no probe could place; non-null in the miss state. */
+    private PageText missedPage;
+    /**
+     * The audio is playing a page we deliberately skipped. Page checks are
+     * suppressed meanwhile: they would see the same unplaceable page and put
+     * the screen straight back into the miss state.
+     */
+    private boolean skipActive;
+    /** The title/language check said the audiobook came from another edition. */
+    private boolean editionMismatch;
     private boolean polling;
     private boolean released;
 
@@ -128,6 +152,10 @@ public class ReadAlongActivity extends Activity {
     private TextView sentenceLabel;
     private TextView statusLabel;
     private Button playButton;
+    /** Shown only while the current page cannot be placed in the audiobook. */
+    private LinearLayout missArea;
+    private Button skipButton;
+    private Button resyncButton;
     private LinearLayout turnArea;
     private TextView axisButton;
     private TextView deleteButton;
@@ -184,8 +212,11 @@ public class ReadAlongActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
         released = true;
+        // The flag outlives the activity otherwise: the window keeps it until
+        // the process does, and the next screen would stay lit for no reason.
+        setKeepScreenOn(false);
+        super.onDestroy();
         stopPolling();
         releaseMediaSession();
         if (player != null) {
@@ -371,6 +402,31 @@ public class ReadAlongActivity extends Activity {
         statusLabel.setPadding(pad, 0, pad, statusBottom);
         root.addView(statusLabel);
 
+        // A page the audiobook text does not contain is a recoverable state,
+        // not a dead end: pause, show why, and let the reader choose between
+        // losing the page (Skip) and trying the same page again (Re-sync).
+        missArea = new LinearLayout(this);
+        missArea.setOrientation(LinearLayout.HORIZONTAL);
+        missArea.setVisibility(View.GONE);
+
+        skipButton = Ui.secondaryButton(this, "Skip page");
+        skipButton.setOnClickListener(v -> skipMissedPage());
+        resyncButton = Ui.primaryButton(this, "Re-sync");
+        resyncButton.setOnClickListener(v -> resyncMissedPage());
+
+        LinearLayout.LayoutParams skipParams = new LinearLayout.LayoutParams(
+                0, Ui.dp(this, 48), 1f);
+        missArea.addView(skipButton, skipParams);
+        LinearLayout.LayoutParams resyncParams = new LinearLayout.LayoutParams(
+                0, Ui.dp(this, 48), 1f);
+        resyncParams.leftMargin = Ui.dp(this, Ui.GAP);
+        missArea.addView(resyncButton, resyncParams);
+
+        LinearLayout.LayoutParams missParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        missParams.setMargins(pad, 0, pad, Ui.dp(this, Ui.GAP));
+        root.addView(missArea, missParams);
+
         // Shown only when the audiobook is not on this phone: one primary
         // action (Download, then Retry after a failure) and the transfer bar.
         downloadArea = new LinearLayout(this);
@@ -502,6 +558,8 @@ public class ReadAlongActivity extends Activity {
 
     private void halt() {
         stopPolling();
+        clearNetworkError();
+        setKeepScreenOn(false);
         if (player != null) {
             try {
                 player.pause();
@@ -510,6 +568,281 @@ public class ReadAlongActivity extends Activity {
             }
         }
         updatePlaybackState();
+    }
+
+    /**
+     * Stops for a real, repeatable failure: the page turn itself is broken, so
+     * retrying forever would only hide it.
+     */
+    private void haltWithError(String message) {
+        halt();
+        statusLabel.setTextColor(Ui.ERROR);
+        statusLabel.setText(message);
+        playButton.setText("Play");
+        playButton.setEnabled(false);
+    }
+
+    /** A warning that needs attention but does not stop playback. */
+    private void warnStatus(String message) {
+        statusLabel.setTextColor(Ui.ACCENT);
+        statusLabel.setText(message);
+    }
+
+    // ------------------------------------------------------------ page misses
+
+    /**
+     * Handles a page the audiobook text does not contain.
+     *
+     * <p>This used to call {@link #fail(String)}, which disabled Play and
+     * abandoned the session at the first unmatched page. A page that is mostly
+     * images, a heading the narrator skipped, or a text difference between two
+     * editions is local damage, not a reason to stop the book. The screen
+     * pauses, keeps its controls alive, and offers Skip or Re-sync.
+     */
+    private void enterMiss(PageText page, boolean again) {
+        if (released || page == null) {
+            return;
+        }
+        missedPage = page;
+        skipActive = false;
+        turning = false;
+        awaitingText = false;
+        // A miss is not a transport failure: the device answered fine. Counting
+        // it towards MAX_FAILURES would stop the book for the wrong reason.
+        failures = 0;
+        clearNetworkError();
+        stopPolling();
+        if (player != null && playing()) {
+            try {
+                player.pause();
+            } catch (IllegalStateException ignored) {
+                // already stopped
+            }
+        }
+        playButton.setText("Play");
+        // Play would restart the audio under a page we cannot sync to. Skip and
+        // Re-sync are the two actions that can resolve this state.
+        playButton.setEnabled(false);
+        // Stay lit: Re-sync needs the network, and the screen going off is what
+        // blocks it on the devices this app runs on.
+        setKeepScreenOn(true);
+        updatePlaybackState();
+        showMiss(page, again);
+    }
+
+    private void showMiss(PageText page, boolean again) {
+        if (missArea == null) {
+            return;
+        }
+        missArea.setVisibility(View.VISIBLE);
+        // The miss panel and the turn pad compete for the little vertical
+        // space landscape has; Skip and Re-sync are the only actions that can
+        // resolve this state, so the pad steps aside while they are shown.
+        if (turnArea != null) {
+            turnArea.setVisibility(View.GONE);
+        }
+        skipButton.setEnabled(true);
+        resyncButton.setEnabled(true);
+        skipButton.setText("Skip page");
+        resyncButton.setText("Re-sync");
+
+        StringBuilder message = new StringBuilder();
+        message.append("Page ").append(page.page);
+        message.append(again
+                ? " is still not in the audiobook text."
+                : " is not in the audiobook text.");
+        if (lastPage >= 0 && lastPage != page.page) {
+            message.append(" Last synced page: ").append(lastPage).append('.');
+        }
+        String preview = preview(page.text);
+        message.append("\n\u201c").append(preview).append("\u201d");
+        if (editionMismatch) {
+            message.append("\nThis audiobook is from a different edition, so some pages may not line up.");
+        }
+        warnStatus(message.toString());
+    }
+
+    /** Leaves the miss state; safe to call when it was never entered. */
+    private void hideMiss() {
+        missedPage = null;
+        if (missArea != null) {
+            missArea.setVisibility(View.GONE);
+        }
+        if (turnArea != null) {
+            turnArea.setVisibility(View.VISIBLE);
+        }
+        playButton.setEnabled(true);
+    }
+
+    /**
+     * First ~60 characters of the page, whitespace collapsed. The point is to
+     * make the cause visible: a heading, an image caption, or prose that
+     * clearly came from another edition.
+     */
+    private static String preview(String text) {
+        if (text == null) {
+            return "(no text on this page)";
+        }
+        String flat = text.trim().replaceAll("\\s+", " ");
+        if (flat.isEmpty()) {
+            return "(no text on this page)";
+        }
+        return flat.length() <= 60 ? flat : flat.substring(0, 60) + "\u2026";
+    }
+
+    /**
+     * Skips the unusable page and keeps the book moving.
+     *
+     * <p>The audio resumes at the closest unit to where the last placed page
+     * ended: {@code lastUnit + 1}, or — when no page has been placed yet — the
+     * unit at the Kindle's page fraction. Only one unit is scheduled before the
+     * next page turn, so the bad page costs one page of narration rather than
+     * the rest of the book.
+     */
+    private void skipMissedPage() {
+        if (missedPage == null || turning || released || matcher == null || alignment == null) {
+            return;
+        }
+        final PageText page = missedPage;
+        int resume = resumeUnit(page);
+        if (resume < 0 || resume >= matcher.unitCount()) {
+            hideMiss();
+            playButton.setText("Play");
+            playButton.setEnabled(false);
+            status("Skipped page " + page.page + ". End of the audiobook.");
+            updatePlaybackState();
+            return;
+        }
+
+        hideMiss();
+        skipActive = true;
+        startUnit = resume;
+        endUnit = resume;
+        heardStart = true;
+        long targetMs = alignment.units.get(resume).startMs();
+        seekAt = SystemClock.elapsedRealtime();
+        if (player != null) {
+            player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0, targetMs)));
+            try {
+                player.start();
+            } catch (IllegalStateException e) {
+                skipActive = false;
+                fail("Playback failed: " + e.getMessage());
+                return;
+            }
+            applySpeed();
+        }
+        playButton.setText("Pause");
+        playButton.setEnabled(true);
+        setKeepScreenOn(true);
+        status("Skipped page " + page.page
+                + " \u2014 playing on. The next page turn will re-sync.");
+        updatePlaybackState();
+        updateSentence(targetMs);
+        startPolling();
+    }
+
+    /**
+     * Where to resume after a bad page.
+     *
+     * <p>{@code endUnit + 1} is exact when a previous page was placed. Before
+     * the first placement there is no last unit; the Kindle's page fraction is
+     * the next best hint, so a book opened mid-way does not start from unit 0.
+     */
+    private int resumeUnit(PageText page) {
+        if (endUnit >= 0) {
+            // May equal unitCount: skipMissedPage reports the end of the book
+            // instead of wrapping around to an earlier unit.
+            return endUnit + 1;
+        }
+        if (page != null && page.pages > 0 && page.page > 0
+                && !alignment.units.isEmpty()) {
+            double fraction = Math.min(1.0, (double) page.page / page.pages);
+            long span = alignment.units.get(alignment.units.size() - 1).endMs();
+            long target = Math.round(span * fraction);
+            int at = alignment.unitAt(target);
+            if (at >= 0) {
+                return Math.min(matcher.unitCount() - 1, at);
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Re-reads the page text and retries the match without moving the Kindle.
+     * The device often settles on a text page a moment after a turn.
+     */
+    private void resyncMissedPage() {
+        if (missedPage == null || turning || released || matcher == null) {
+            return;
+        }
+        final PageText failed = missedPage;
+        turning = true;
+        skipActive = false;
+        skipButton.setEnabled(false);
+        resyncButton.setEnabled(false);
+        resyncButton.setText("Re-syncing...");
+        status("Re-reading page " + failed.page + "...");
+        net.execute(() -> {
+            PageText page;
+            try {
+                page = KindleClient.pageText(host);
+            } catch (IOException e) {
+                ui.post(() -> onResyncFailed(e));
+                return;
+            }
+            PageMatcher.Range range = matcher.locateRange(page.text);
+            ui.post(() -> onResynced(page, range));
+        });
+    }
+
+    private void onResynced(PageText page, PageMatcher.Range range) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        if (range == null) {
+            enterMiss(page, true);
+            return;
+        }
+        hideMiss();
+        skipActive = false;
+        status(pageStatus(page, range) + " \u2014 resuming.");
+        applyRange(page, range, true);
+        play();
+    }
+
+    private void onResyncFailed(IOException e) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        skipButton.setEnabled(true);
+        resyncButton.setEnabled(true);
+        resyncButton.setText("Re-sync");
+        // Deliberately not counted towards MAX_FAILURES: the reader can press
+        // the button again, and the miss itself is still recoverable.
+        errorStatus("Re-sync failed: " + e.getMessage()
+                + ". The page is still paused.");
+    }
+
+    /** The status line for a placed page, naming an approximate match. */
+    private String pageStatus(PageText page, PageMatcher.Range range) {
+        return "Page " + page.page + " / " + page.pages
+                + (range.approximate ? " (matched approximately)" : "");
+    }
+
+    /**
+     * The phone is the remote and the speaker here, so the screen is meant to
+     * stay lit: Android — and MIUI in particular — blocks UDP sends once the
+     * app is no longer foreground, which stops the page turns.
+     */
+    private void setKeepScreenOn(boolean on) {
+        if (on) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     // ------------------------------------------------------------- loading
@@ -560,7 +893,8 @@ public class ReadAlongActivity extends Activity {
                 PageMatcher built = PageMatcher.of(loaded.texts());
                 PageText page = KindleClient.pageText(host);
                 PageMatcher.Range range = built.locateRange(page.text);
-                ui.post(() -> begin(loaded, built, audio, page, range));
+                String editionWarning = EditionWarning.check(loaded, state.book, page.text);
+                ui.post(() -> begin(loaded, built, audio, page, range, editionWarning));
             } catch (IOException e) {
                 ui.post(() -> fail("Kindle at " + host + ": " + e.getMessage()));
             }
@@ -568,13 +902,14 @@ public class ReadAlongActivity extends Activity {
     }
 
     private void begin(AudiobookAlignment loaded, PageMatcher built, File audio,
-                       PageText page, PageMatcher.Range range) {
+                       PageText page, PageMatcher.Range range, String editionWarning) {
         if (released) {
             return;
         }
         alignment = loaded;
         matcher = built;
         bookTitle = loaded.title;
+        editionMismatch = editionWarning != null;
         renderTurnArea();
         bookDir = audio.getParentFile();
         bookLabel.setText(loaded.title);
@@ -584,12 +919,8 @@ public class ReadAlongActivity extends Activity {
         deleteButton.setVisibility(View.VISIBLE);
         downloadArea.setVisibility(View.GONE);
 
-        if (range == null) {
-            fail("Page " + page.page + " is not in the audiobook text. "
-                    + "Start from a page the generator covered.");
-            return;
-        }
-
+        // The player is built even when the page cannot be placed: Skip and
+        // Re-sync both need it, and a miss is now recoverable.
         try {
             player = new MediaPlayer();
             player.setDataSource(audio.getAbsolutePath());
@@ -604,10 +935,23 @@ public class ReadAlongActivity extends Activity {
             return;
         }
 
+        if (range == null) {
+            enterMiss(page, false);
+            return;
+        }
+
         applyRange(page, range, true);
+        // The edition warning goes up before `start` so the first thing the
+        // reader sees is not a normal page status that hides the caveat.
+        if (editionWarning != null) {
+            warnStatus(editionWarning);
+        } else {
+            status(pageStatus(page, range));
+        }
         player.start();
         applySpeed();
         playButton.setText("Pause");
+        setKeepScreenOn(true);
         startPolling();
     }
 
@@ -892,6 +1236,8 @@ public class ReadAlongActivity extends Activity {
      */
     private void releasePlayer() {
         stopPolling();
+        clearNetworkError();
+        setKeepScreenOn(false);
         if (player != null) {
             try {
                 player.release();
@@ -909,6 +1255,15 @@ public class ReadAlongActivity extends Activity {
         turning = false;
         awaitingText = false;
         failures = 0;
+        missedPage = null;
+        skipActive = false;
+        editionMismatch = false;
+        if (missArea != null) {
+            missArea.setVisibility(View.GONE);
+        }
+        if (turnArea != null) {
+            turnArea.setVisibility(View.VISIBLE);
+        }
         updatePlaybackState();
     }
 
@@ -938,6 +1293,7 @@ public class ReadAlongActivity extends Activity {
             return;
         }
         if (playing()) {
+            setKeepScreenOn(true);
             updatePlaybackState();
             return;
         }
@@ -946,6 +1302,7 @@ public class ReadAlongActivity extends Activity {
             // Some devices drop the rate when playback restarts.
             applySpeed();
             playButton.setText("Pause");
+            setKeepScreenOn(true);
             startPolling();
         } catch (IllegalStateException e) {
             fail("Playback failed: " + e.getMessage());
@@ -956,6 +1313,10 @@ public class ReadAlongActivity extends Activity {
 
     /** Pauses playback. Never turns a page: a pause is not navigation. */
     private void pause() {
+        // Playback is what needs the screen awake; a paused reader can let it
+        // sleep, and a deliberate pause also ends any blocked-network retry.
+        setKeepScreenOn(false);
+        clearNetworkError();
         if (player == null || released) {
             return;
         }
@@ -981,6 +1342,18 @@ public class ReadAlongActivity extends Activity {
         setPage(page.page, page.pages);
 
         long startMs = alignment.units.get(startUnit).startMs();
+
+        if (!seek) {
+            int position = position();
+            // A page we turned ourselves normally starts at the boundary the
+            // audio is already sitting on, so seeking would replay words the
+            // listener heard. After a Skip, though, the audio can be one page
+            // behind the page the Kindle just showed; continuing would narrate
+            // the old page under the new one, so that case must seek.
+            if (position >= 0 && position + 750 < startMs) {
+                seek = true;
+            }
+        }
 
         if (!seek) {
             // The page turned because we sent `next`: the player is already
@@ -1038,6 +1411,96 @@ public class ReadAlongActivity extends Activity {
         ui.removeCallbacks(pageCheck);
     }
 
+    // ------------------------------------------------------ network blocked
+
+    /**
+     * Handles a failure the phone caused, not the page turn.
+     *
+     * <p>{@code EPERM} on {@code sendto} is Android/MIUI refusing network
+     * access once the app is not foreground. Three of those used to count as a
+     * broken page turn and stop the screen, which is the failure this retry
+     * exists to prevent. Audio is paused meanwhile: it must not run a minute
+     * ahead of a page that cannot turn, and it resumes by itself when the
+     * network comes back.
+     */
+    private void enterNetworkBlock(String detail) {
+        if (netBlocked) {
+            netFailures++;
+        } else {
+            netBlocked = true;
+            netFailures = 0;
+            // The page text the loop was waiting for is re-read by the retry,
+            // so a pending fetch would only race it.
+            awaitingText = false;
+            resumeAfterBlock = playing();
+            if (resumeAfterBlock && player != null) {
+                try {
+                    player.pause();
+                } catch (IllegalStateException ignored) {
+                    // already stopped
+                }
+                playButton.setText("Play");
+                updatePlaybackState();
+            }
+            // The flag stays set while retrying: switching the screen off is
+            // exactly what blocked the network, so recovery depends on it.
+            setKeepScreenOn(true);
+        }
+        long delay = NET_BACKOFF_MS[Math.min(netFailures, NET_BACKOFF_MS.length - 1)];
+        Log.w(TAG, "read-along: network blocked (" + detail + "); retrying in " + delay + " ms");
+        errorStatus("Network blocked while the screen was off \u2014 retrying in "
+                + (delay / 1000) + "s.");
+        ui.removeCallbacks(networkRetry);
+        ui.postDelayed(networkRetry, delay);
+    }
+
+    /** Any successful exchange proves the network is back. */
+    private void clearNetworkError() {
+        ui.removeCallbacks(networkRetry);
+        netBlocked = false;
+        netFailures = 0;
+        resumeAfterBlock = false;
+    }
+
+    /**
+     * Ends a recovery: resumes the audio the block interrupted, and leaves the
+     * screen awake only if something is actually playing. A block that started
+     * from a manual turn while paused has nothing to resume.
+     */
+    private void finishRecovery(boolean resume) {
+        if (resume) {
+            play();
+        } else {
+            // Playback is the reason to stay lit; a paused screen that was
+            // only retrying must let go of the flag.
+            setKeepScreenOn(playing());
+        }
+    }
+
+    /**
+     * Re-reads the page while the network is blocked.
+     *
+     * <p>It only reads; it never turns a page, because a turn whose reply was
+     * lost may or may not have happened. Success re-syncs the audio to the
+     * page actually on the Kindle's screen, which is also how a page turned
+     * during the gap gets picked up.
+     */
+    private final Runnable networkRetry = new Runnable() {
+        @Override
+        public void run() {
+            if (released || !netBlocked) {
+                return;
+            }
+            if (turning) {
+                // A command from before the block is still in flight.
+                ui.postDelayed(this, PAGE_CHECK_MS);
+                return;
+            }
+            turning = true;
+            net.execute(ReadAlongActivity.this::syncPageOnWorker);
+        }
+    };
+
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
@@ -1080,10 +1543,12 @@ public class ReadAlongActivity extends Activity {
                 return;
             }
             // awaitingText means our own turn already happened and only its
-            // text is missing; re-reading here would race that retry.
-            if (!turning && !awaitingText && matcher != null && playing()) {
+            // text is missing; re-reading here would race that retry. While a
+            // skipped page is playing, the Kindle still shows that page, so a
+            // check would only put the screen back into the same miss state.
+            if (!turning && !awaitingText && !skipActive && matcher != null && playing()) {
                 turning = true;
-                net.execute(ReadAlongActivity.this::checkPageOnWorker);
+                net.execute(ReadAlongActivity.this::syncPageOnWorker);
             }
             ui.postDelayed(this, PAGE_CHECK_MS);
         }
@@ -1129,7 +1594,7 @@ public class ReadAlongActivity extends Activity {
                     throw new IOException(reply);
                 }
             } catch (IOException e) {
-                ui.post(() -> turnFailed("next: " + e.getMessage(), false));
+                ui.post(() -> turnFailed(e, "next: ", false));
                 return;
             }
             fetchPageTextOnWorker(false);
@@ -1159,7 +1624,7 @@ public class ReadAlongActivity extends Activity {
                 }
             } catch (IOException e) {
                 String label = forward ? "next: " : "prev: ";
-                ui.post(() -> turnFailed(label + e.getMessage(), false));
+                ui.post(() -> turnFailed(e, label, false));
                 return;
             }
             fetchPageTextOnWorker(true);
@@ -1179,7 +1644,7 @@ public class ReadAlongActivity extends Activity {
         try {
             page = KindleClient.pageText(host);
         } catch (IOException e) {
-            ui.post(() -> turnFailed("text: " + e.getMessage(), true));
+            ui.post(() -> turnFailed(e, "text: ", true));
             return;
         }
         PageMatcher.Range range = matcher == null ? null : matcher.locateRange(page.text);
@@ -1190,84 +1655,128 @@ public class ReadAlongActivity extends Activity {
         turning = false;
         awaitingText = false;
         failures = 0;
+        boolean resume = resumeAfterBlock;
+        // A reply arrived, so whatever blocked the network is gone.
+        clearNetworkError();
         if (range == null) {
-            fail("Page " + page.page + " is not in the audiobook text. Stopped.");
+            enterMiss(page, false);
             return;
         }
-        status("Page " + page.page + " / " + page.pages);
+        hideMiss();
+        skipActive = false;
+        status(pageStatus(page, range));
         // Our own turn leaves the audio alone (it is already mid-sentence at
         // the boundary); a manual turn has to jump to the new page.
         applyRange(page, range, seek);
+        // A manual turn completed the recovery a retry was waiting for.
+        finishRecovery(resume);
     }
 
     /**
      * Reads the current page without touching the Kindle's navigation. Runs on
-     * the network executor; the reply is applied on the UI thread.
+     * the network executor; the reply is applied on the UI thread. Shared by
+     * the periodic check and the blocked-network retry.
      */
-    private void checkPageOnWorker() {
+    private void syncPageOnWorker() {
         PageText page;
         try {
             page = KindleClient.pageText(host);
         } catch (IOException e) {
-            ui.post(() -> pageCheckFailed(e.getMessage()));
+            ui.post(() -> onPageSyncFailed(e));
             return;
         }
         PageMatcher.Range range = matcher == null ? null : matcher.locateRange(page.text);
-        ui.post(() -> onPageChecked(page, range));
+        ui.post(() -> onPageSynced(page, range));
     }
 
-    private void onPageChecked(PageText page, PageMatcher.Range range) {
+    private void onPageSynced(PageText page, PageMatcher.Range range) {
         turning = false;
-        if (released || !polling) {
+        if (released) {
+            return;
+        }
+        boolean recovering = netBlocked;
+        if (!recovering && !polling) {
             // Paused or torn down while the read was in flight; the page will
             // be picked up again on the next check after resuming.
             return;
         }
         failures = 0;
-        if (page.page <= 0 || page.page == lastPage) {
+        boolean resume = resumeAfterBlock;
+        // Any answer at all means the transport works again.
+        clearNetworkError();
+        if (range == null) {
+            enterMiss(page, false);
             return;
         }
-        if (range == null) {
-            fail("Page " + page.page + " is not in the audiobook text. Stopped.");
+        if (recovering) {
+            // A page may have turned on the Kindle during the gap. Seeking only
+            // when the page actually moved re-syncs that without replaying the
+            // page the audio was already inside.
+            boolean samePage = page.page == lastPage;
+            hideMiss();
+            skipActive = false;
+            status(pageStatus(page, range)
+                    + (samePage ? " (network back)" : " (turned on the Kindle)"));
+            applyRange(page, range, !samePage);
+            finishRecovery(resume);
+            return;
+        }
+        if (page.page <= 0 || page.page == lastPage) {
             return;
         }
         // Turned on the Kindle: the audio has to jump to wherever the reader
         // went, so this one seeks. Nothing here ever turns a page.
-        status("Page " + page.page + " / " + page.pages + " (turned on the Kindle)");
+        hideMiss();
+        skipActive = false;
+        status(pageStatus(page, range) + " (turned on the Kindle)");
         applyRange(page, range, true);
     }
 
-    private void pageCheckFailed(String detail) {
+    private void onPageSyncFailed(IOException e) {
         turning = false;
-        if (released || !polling) {
+        if (released) {
             return;
         }
+        if (netBlocked || Protocol.isNetworkBlocked(e)) {
+            // Environmental: the screen going off is not a broken page turn, so
+            // this keeps backing off instead of counting toward the cap. While
+            // already blocked, even a timeout is retried rather than counted:
+            // with the radio off, sends fail in more than one way.
+            enterNetworkBlock("check: " + e.getMessage());
+            return;
+        }
+        if (!polling) {
+            return;
+        }
+        String detail = e.getMessage();
         failures++;
         status("Page check failed (" + failures + "/" + MAX_FAILURES + "): " + detail);
         if (failures >= MAX_FAILURES) {
-            halt();
-            statusLabel.setTextColor(Ui.ERROR);
-            statusLabel.setText("Stopped after " + MAX_FAILURES
+            haltWithError("Stopped after " + MAX_FAILURES
                     + " failed page checks: " + detail);
-            playButton.setText("Play");
-            playButton.setEnabled(false);
         }
     }
 
-    private void turnFailed(String detail, boolean textOnly) {
+    private void turnFailed(IOException e, String label, boolean textOnly) {
         turning = false;
+        if (released) {
+            return;
+        }
+        if (netBlocked || Protocol.isNetworkBlocked(e)) {
+            // A turn the phone refused: retry the sync, never the turn, because
+            // a reply that never arrived may still have moved the page.
+            enterNetworkBlock(label + e.getMessage());
+            return;
+        }
         // The page turn itself succeeded: retrying it would skip pages, so the
         // next poll only asks for the text again.
         awaitingText = textOnly;
+        String detail = label + e.getMessage();
         failures++;
         status("Page turn failed (" + failures + "/" + MAX_FAILURES + "): " + detail);
         if (failures >= MAX_FAILURES) {
-            halt();
-            statusLabel.setTextColor(Ui.ERROR);
-            statusLabel.setText("Stopped after " + MAX_FAILURES
+            haltWithError("Stopped after " + MAX_FAILURES
                     + " failed page turns: " + detail);
-            playButton.setText("Play");
-            playButton.setEnabled(false);
         }
     }
 
@@ -1283,6 +1792,8 @@ public class ReadAlongActivity extends Activity {
 
     private void onAudioEnded() {
         stopPolling();
+        clearNetworkError();
+        setKeepScreenOn(false);
         playButton.setText("Play");
         playButton.setEnabled(false);
         status("End of audiobook.");
