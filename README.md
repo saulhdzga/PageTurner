@@ -23,6 +23,7 @@ Mi Band 10 ──BLE──▶ phone (bridge) ──UDP──▶ Kindle (KOReader
 | `core/` | UDP protocol, discovery sweep, shared constants. No Android UI. |
 | `app/` | Phone remote: scan for the Kindle, next/prev buttons. |
 | `band/` | Placeholder: BLE bridge for the Mi Band. Not implemented. |
+| `ops/audiobook/` | EPUB -> audiobook generator (Piper / Edge) with per-sentence timings, and the publisher the phone downloads from. |
 | `tools/` | Build helpers. |
 
 ## Protocol
@@ -62,5 +63,7 @@ adb install -r build/PageTurner-debug.apk
 
 - [x] KOReader plugin: `next` / `prev` / `ping`, verified on device
 - [x] Web remote (lab relay) — `apps/web/` prototype, works
-- [ ] Android remote app
+- [x] Android remote app: page turns, CWA library, download-on-demand
+      audiobooks, and read-along playback synced to the page on screen
+- [x] Screenshot sharing: Kindle -> lab (`/shots`) -> phone
 - [ ] Mi Band bridge

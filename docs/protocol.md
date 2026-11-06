@@ -12,9 +12,12 @@ Default port **9099**.
 | `prev` | `ok` / `error: no document` | go back one page |
 | `ok` | `ok` | no-op, connectivity check |
 | `status` | JSON | reading state, battery, frontlight |
+| `text` | JSON | the text of the page on screen, for read-along |
 | `list` | JSON | up to 20 recent books (reading history) |
 | `ls [path]` | JSON | installed documents under `/mnt/us` |
 | `open <path>` | `ok:<api>` / `error: <reason>` | open a book by absolute path |
+| `shots` | JSON | screenshots in the screenshot directory |
+| `share <name\|last>` | `ok: <name>` / `error: <reason>` | upload one screenshot to the lab |
 | `diag` | JSON | which UI APIs exist on this build |
 | `help` | command summary | |
 
@@ -34,6 +37,29 @@ collecting `pong` replies.
 
 `in_book` is false and `book` empty when nothing is open. `battery` and `light`
 are `-1` when the device cannot report them.
+
+## `text`
+
+```json
+{"page":138,"pages":773,"chars":1109,
+ "pos0":"/body/DocFragment[18]/body/h2/text().0",
+ "pos1":"/body/DocFragment[18]/body/p[5]/text().0",
+ "text":"Capítulo 11: La voz ..."}
+```
+
+The words the reader is looking at, for audio that follows the page. Two
+details matter and both were measured on the device, not assumed:
+
+- `Document:getPageText(pageno)` is the PDF/DjVu path; it opens a page tile and
+  returns nothing for a crengine EPUB. A rolling document is read through its
+  page xpointers instead: the span from `getPageXPointer(page)` to
+  `getPageXPointer(page + 1)`.
+- The last page has no next-page xpointer, so it falls back to a screen-space
+  selection over the view's `dimen`. Note the opposite polarity of the two APIs:
+  `getTextFromPositions(..., true)` means *do not* draw the selection, while
+  `getTextFromXPointers(..., true)` means *do* draw it.
+
+Control characters are replaced with spaces, so the reply is single-line JSON.
 
 ## Progress authority (decision D1)
 
@@ -81,6 +107,70 @@ title and the two writers disagree.
 The request follows CWA's 302 with LuaSocket's own redirect handling in a single
 pass and buffers the body in memory: an EPUB is a few megabytes, and the earlier
 streaming version failed silently because the sink closed the file handle.
+
+## `shots` and `share`
+
+Screenshots go Kindle -> lab -> phone, with the phone reading an index rather
+than guessing URLs. The directory is resolved exactly as KOReader's
+`frontend/ui/widget/screenshoter.lua` does:
+
+1. `G_reader_settings:readSetting("screenshot_dir")`, trailing slash trimmed;
+2. otherwise `DataStorage:getFullDataDir() .. "/screenshots"`, which is
+   `/mnt/us/koreader/screenshots` on a Kindle.
+
+The screenshoter also creates a configured directory when it is missing; a
+read-only command does not, so a stale setting lists as empty instead of being
+repaired behind the reader's back.
+
+`shots` is a JSON array, newest first:
+
+```json
+[{"name":"Screenshot_2026-11-02_213000.png","bytes":3216}]
+```
+
+`share <name>` uploads one file from that directory; `share last` picks the
+newest. Replies are `ok: <name>` or `error: <reason>`. Names are accepted only
+as a single path segment ending in `.png` with the same character set the lab
+receiver accepts; anything else (`../x.png`, `a.txt`, a colon) is refused
+instead of being renamed, so a typo cannot upload the wrong file. Missing files,
+an unset token and an unset host all produce an error reply rather than a raise.
+
+Settings, stored in `G_reader_settings` next to the other PageTurn keys:
+
+| Key | Meaning |
+|---|---|
+| `pageturn_share_token` | shared token sent as `X-PageTurn-Token` |
+| `pageturn_share_url` | optional base, e.g. `https://books.example.dev` |
+| `cwasync.server` | fallback base when `pageturn_share_url` is unset |
+
+Both are editable from the plugin menu (PageTurn -> Screenshot upload), so the
+device does not need a cable just to set a token.
+
+### Why a shared token, and why reads are public
+
+The plugin has **no Cloudflare Access credentials**. Putting a service token on
+the Kindle would give anyone with filesystem access a way into the whole
+`/ingest` tree, which is a much larger surface than screenshots. `/shots*` is
+therefore a separate route:
+
+- `POST /shots` requires `X-PageTurn-Token`, compared in constant time by the
+  lab receiver; a missing or wrong token is `401`.
+- `GET /shots/index.json` and `GET /shots/<name>` are public, because the phone
+  fetches them through the public host with no Access headers and has no token
+  of its own.
+
+The tradeoff stated plainly: anyone who can reach the host can list and
+download the screenshots; only writes are gated. The route is published only
+through the Cloudflare tunnel, never bound publicly on the lab. Details and
+deployment live in `ops/shots/README.md`.
+
+### Upload is synchronous
+
+`share` reads the PNG and sends it in one request from the poll loop, exactly
+like `fetch` already downloads a book there. A Kindle screenshot is a few
+hundred KB, and a coroutine would hide failures that are easier to see in a
+single reply. While the request is in flight, the UDP poll pauses; the reply
+arrives when it finishes.
 
 ## `open`
 
@@ -143,9 +233,14 @@ there terminates KOReader (this happened; see the task doc).
 
 ## Security
 
-None. Anyone on the LAN can turn pages, open a book, or list the library, and
-there is no pairing. Acceptable for a reading device on a home network; do not
-expose port 9099 to the internet.
+None on the UDP side. Anyone on the LAN can turn pages, open a book, or list
+the library, and there is no pairing. Acceptable for a reading device on a home
+network; do not expose port 9099 to the internet.
+
+The screenshot upload is the one command that leaves the LAN. It is HTTPS with
+a shared token over the public host, as described under `share` above; the
+token is a write-only secret and screenshots are readable by anyone who
+reaches that host.
 
 ## Datagram size (important when testing)
 

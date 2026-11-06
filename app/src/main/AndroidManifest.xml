@@ -29,6 +29,19 @@
             android:label="Library"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="Settings"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".ReadAlongActivity"
+            android:exported="false"
+            android:label="Read along"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
         <!-- Receives an EPUB opened or shared from another app, so a book
              downloaded on the phone can go straight into the CWA library. -->
         <activity
@@ -48,6 +61,18 @@
                 <data android:mimeType="application/epub+zip" />
             </intent-filter>
         </activity>
+
+        <!-- Grants the system image viewer read access to one downloaded
+             screenshot; nothing else in the app is exported this way. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 </manifest>

@@ -32,6 +32,11 @@ public final class KindleClient {
         return KindleStatus.fromJson(parseObject(request(host, Protocol.CMD_STATUS)));
     }
 
+    /** The words visible on the page on screen, for read-along. */
+    public static PageText pageText(String host) throws IOException {
+        return PageText.fromJson(parseObject(request(host, Protocol.CMD_TEXT)));
+    }
+
     /** Books physically present under /mnt/us/documents. */
     public static List<BookEntry> installed(String host) throws IOException {
         return parseBooks(request(host, Protocol.CMD_LS));
