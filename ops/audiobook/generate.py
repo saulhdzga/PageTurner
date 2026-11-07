@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import epub_text
+import normalize
 import segment
 import timeline
 
@@ -765,12 +766,18 @@ def _check_source(
     engine: str,
     resume: bool,
     qwen_ref_sha: str | None = None,
+    normalizer_version: int = 0,
 ) -> None:
     """Refuse to resume a work directory that belongs to another book or voice.
 
     For Qwen the voice is the reference clip, and two clips can share a file
     stem; the reference hash is part of the identity so a swapped reference is
     caught instead of splicing two speakers into one book.
+
+    The normaliser version is part of the identity too: WAVs spoken from raw
+    text and WAVs spoken from normalised text are different performances, and
+    --resume trusts every existing file. Mixing them would be inaudible in the
+    manifest and audible in the book.
     """
     manifest_path = work / "source.json"
     if manifest_path.is_file():
@@ -778,13 +785,23 @@ def _check_source(
             recorded = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             recorded = {}
+        stale_normalizer = recorded.get("normalizer", 0) != normalizer_version
         same = (
             recorded.get("source_sha256") == source_sha
             and recorded.get("voice") == voice
             and recorded.get("engine", "piper") == engine
             and recorded.get("qwen_ref_sha256") == qwen_ref_sha
+            and not stale_normalizer
         )
         if not same and resume:
+            if stale_normalizer:
+                _fail(
+                    f"{work} was built with normalizer version "
+                    f"{recorded.get('normalizer', 0)}, this run uses "
+                    f"{normalizer_version}. --resume would splice sentences spoken "
+                    "from different text. Use a fresh --out directory or drop "
+                    "--resume."
+                )
             _fail(
                 f"{work} was built from a different source or voice "
                 f"(recorded {recorded.get('source_sha256', '?')[:12]} / "
@@ -793,7 +810,12 @@ def _check_source(
                 "or drop --resume."
             )
     work.mkdir(parents=True, exist_ok=True)
-    manifest = {"source_sha256": source_sha, "voice": voice, "engine": engine}
+    manifest = {
+        "source_sha256": source_sha,
+        "voice": voice,
+        "engine": engine,
+        "normalizer": normalizer_version,
+    }
     if qwen_ref_sha is not None:
         manifest["qwen_ref_sha256"] = qwen_ref_sha
     manifest_path.write_text(
@@ -858,7 +880,8 @@ def main(argv: list[str] | None = None) -> int:
     source_sha = _sha256(epub_path)
     qwen_ref_sha = _sha256(qwen_ref) if qwen_ref is not None else None
     _check_source(
-        work, source_sha, voice, args.engine, args.resume, qwen_ref_sha
+        work, source_sha, voice, args.engine, args.resume, qwen_ref_sha,
+        normalize.VERSION,
     )
 
     qwen_reference: Path | None = None
@@ -913,7 +936,12 @@ def main(argv: list[str] | None = None) -> int:
         for unit, unit_path in zip(item["units"], item["unit_paths"]):
             if args.resume and unit_path.is_file():
                 continue
-            pending.append((unit["text"], str(unit_path)))
+            # Normalise for the synthesiser only. unit["text"] is what
+            # alignment.json stores and what the app matches Kindle page text
+            # against, so it must stay byte-identical to the EPUB: normalising
+            # the stored text silently breaks read-along.
+            spoken = normalize.normalize(unit["text"], book["language"])
+            pending.append((spoken, str(unit_path)))
 
     if pending:
         _log(f"==> synthesizing {len(pending)} sentences with {args.jobs} job(s)")

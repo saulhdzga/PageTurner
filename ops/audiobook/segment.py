@@ -22,6 +22,8 @@ OPENERS = "\"'\u201c\u2018\u00ab\u2039(["
 # Matched lower-case, with and without the trailing dot. This is not meant to
 # be exhaustive: it covers the titles and connectives that actually appear
 # mid-sentence in prose. A missing entry only costs a wrong split, never data.
+# The Spanish entries are here because the splitter is language-agnostic and
+# "Sr. García empezó" or "EE. UU. firmaron" must not become two sentences.
 ABBREVIATIONS = {
     "mr", "mrs", "ms", "mx", "dr", "prof", "rev", "hon", "sr", "jr", "st",
     "mt", "ft", "gen", "col", "capt", "lt", "sgt", "gov", "sen", "rep",
@@ -29,6 +31,8 @@ ABBREVIATIONS = {
     "fig", "figs", "p", "pp", "cf", "al", "etc", "vs", "inc", "ltd", "co",
     "corp", "dept", "univ", "assn", "bros", "mfg", "ave", "blvd", "rd", "hwy",
     "approx", "est", "min", "max", "sec", "yr", "mo", "wk",
+    "srta", "sra", "sres", "sras", "dra", "profa", "ud", "uds", "vd", "vds",
+    "ee", "uu", "ej", "n", "núm", "pág", "págs", "art", "aprox",
 }
 
 _WORD_BEFORE = re.compile(r"([\w.'\u2019]*)$")
