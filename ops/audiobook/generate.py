@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Build a chaptered M4B audiobook from an EPUB with a Piper voice.
+"""Build a chaptered M4B audiobook from an EPUB.
 
-Pipeline: extract -> segment -> synthesize one WAV per sentence -> concatenate
-per chapter -> mux to M4B with chapter markers -> write alignment.json.
+Three engines share one pipeline: extract -> segment -> synthesize one WAV per
+sentence -> concatenate per chapter -> mux to M4B with chapter markers -> write
+alignment.json.
+
+Piper and Edge are name-based voices and run in the lab image. Qwen clones a
+speaker from a reference WAV; it needs a GPU, so it runs on the laptop in its
+own image (see README.md).
 
 Everything heavy runs one-shot per sentence but loads the voice once per
-process: the Piper CLI reloads its ONNX model on every call, which is unusable
-for a book with thousands of sentences.
+process: the Piper CLI reloads its ONNX model on every call, and Qwen's 2.4 GB
+weights are far too expensive to reload per sentence.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -21,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import wave
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -52,7 +59,11 @@ EDGE_LANGUAGE_VOICES = {
     "es": "es-MX-JorgeNeural",
 }
 
-VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES}
+# Qwen is not a name-based voice table: it clones whoever is in --qwen-ref, so
+# the "voice" is the reference clip itself. The empty table makes argparse
+# accept the engine while keeping resolve_voice honest about there being no
+# default name.
+VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES, "qwen": {}}
 
 # Edge always answers with 24 kHz mono MP3. Decoding straight to that rate keeps
 # the WAV headers, the per-chapter splice and the timeline in agreement without a
@@ -63,6 +74,52 @@ EDGE_SAMPLE_RATE = 24000
 # of a real book. Back off far enough to ride out a throttling window.
 EDGE_RETRIES = 6
 EDGE_BACKOFF_MAX = 20.0
+
+# Qwen3-TTS Base: Apache 2.0, 0.6B parameters, 12 Hz speech tokens at 24 kHz.
+# The sampler stops at roughly 1000 speech tokens (~40 s of audio), which is
+# well above a sentence and comfortably below a chapter, so the existing
+# per-sentence loop is the chunker and no text splitting is needed.
+QWEN_MODEL_DEFAULT = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+QWEN_SAMPLE_RATE = 24000
+# A quiet reference is not a quiet narration: measured on the target machine,
+# the -12.6 dBFS clip made the model invent 163 s of dialogue and run to the
+# token cap. Lifting the peak to -1 dBFS fixed it. See normalize_reference().
+QWEN_REF_PEAK_DBFS = -1.0
+# Below this the model is known to invent audio, so an explicit gain that
+# leaves the reference this quiet gets a warning even though it is applied.
+QWEN_REF_QUIET_WARN_DBFS = -6.0
+# 12 Hz codes; 1024 is the "~40 s" ceiling the model is documented around and
+# a hard stop on the runaway case above.
+QWEN_MAX_NEW_TOKENS = 1024
+# One seed for every sentence makes a regeneration reproduce the same audio,
+# which is what makes a resumed or repeated run comparable.
+QWEN_SEED = 1234
+QWEN_LANGUAGES = {
+    "en": "English",
+    "es": "Spanish",
+    "zh": "Chinese",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "ru": "Russian",
+}
+# Sampling parameters measured on the target machine for both the CustomVoice
+# and Base checkpoints; the sub-talker ones only apply to the v2 tokenizer.
+QWEN_GENERATE = {
+    "do_sample": True,
+    "top_k": 50,
+    "top_p": 1.0,
+    "temperature": 0.9,
+    "repetition_penalty": 1.05,
+    "subtalker_dosample": True,
+    "subtalker_top_k": 50,
+    "subtalker_top_p": 1.0,
+    "subtalker_temperature": 0.9,
+    "max_new_tokens": QWEN_MAX_NEW_TOKENS,
+}
 
 # Anything with a letter or a digit is worth speaking; punctuation alone is not.
 _SPEAKABLE = re.compile(r"[^\W_]", re.UNICODE)
@@ -76,6 +133,11 @@ FFMPEG_AUDIO_ARGS = ["-c:a", "aac", "-b:a", "32k", "-ac", "1"]
 _VOICE = None
 _VOICE_PATH: str | None = None
 
+_QWEN = None
+_QWEN_PATH: str | None = None
+_QWEN_PROMPT = None
+_QWEN_PROMPT_PATH: str | None = None
+
 
 def _fail(message: str) -> NoReturn:
     raise SystemExit(f"error: {message}")
@@ -86,9 +148,58 @@ def _voice_language(name: str) -> str:
     return re.split(r"[-_]", name, maxsplit=1)[0].lower()
 
 
+def parse_gain(text: str) -> float:
+    """argparse type for --qwen-ref-gain, in dB relative to the reference."""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"invalid gain {text!r}: expected dB such as -3 or 2.5"
+        ) from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"invalid gain {text!r}: must be finite")
+    return value
+
+
+def qwen_voice_name(reference: Path) -> str:
+    """Identity recorded in alignment.json for a cloned voice.
+
+    The clip is the voice, so its file stem is the only name that means
+    anything. The reference hash in work/source.json guards --resume against
+    two different clips that happen to share a name.
+    """
+    return reference.stem or "qwen-clone"
+
+
+def check_engine_args(
+    engine: str, voice: str | None, qwen_ref: str | None, jobs: int
+) -> None:
+    """Reject an argument combination that cannot work before any work starts.
+
+    All of these would otherwise fail after the EPUB was parsed, or much worse,
+    after hundreds of sentences had been synthesized.
+    """
+    if engine == "qwen":
+        if qwen_ref is None:
+            _fail("--engine qwen needs --qwen-ref PATH: the reference WAV to clone")
+        if voice is not None:
+            _fail(
+                f"--voice {voice!r} does not apply to --engine qwen; the speaker "
+                "cloned from --qwen-ref is the voice"
+            )
+        if jobs != 1:
+            _fail(
+                f"--engine qwen needs --jobs 1, got {jobs}: every worker loads its "
+                "own 2.4 GB copy of the model, which does not fit the target GPU"
+            )
+        return
+    if qwen_ref is not None:
+        _fail(f"--qwen-ref only applies to --engine qwen, not {engine}")
+
+
 def resolve_voice(
     requested: str | None, language: str, engine: str = "piper"
-) -> tuple[str, str | None]:
+) -> tuple[str | None, str | None]:
     """Pick the voice for a book, returning (voice, warning or None).
 
     An explicit --voice always wins: only the caller knows if a book is meant to
@@ -96,7 +207,19 @@ def resolve_voice(
     the choice, though: Piper names use '_' and Edge names use '-', and handing
     one engine the other's name fails deep inside the synth step with a useless
     message, so it is rejected here.
+
+    Qwen has no voice names at all: the reference WAV is the voice, so a name
+    is a caller mistake rather than an override, and the returned name is None
+    (main() uses the reference's stem for alignment.json).
     """
+    if engine == "qwen":
+        if requested:
+            _fail(
+                f"{requested!r} is a name-based voice; --engine qwen clones the "
+                "speaker in --qwen-ref. Drop --voice and pass a reference WAV."
+            )
+        return None, None
+
     table = VOICE_TABLES[engine]
 
     if requested:
@@ -181,6 +304,217 @@ def _synthesize(job: tuple[str, str, str]) -> str:
 def _frames(path: Path) -> tuple[int, int]:
     with wave.open(str(path), "rb") as handle:
         return handle.getnframes(), handle.getframerate()
+
+
+_MAX_VOLUME = re.compile(
+    r"max_volume:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dB", re.IGNORECASE
+)
+
+
+def parse_max_volume(stderr: str) -> float:
+    """Peak level from `ffmpeg -af volumedetect` output.
+
+    ffmpeg reports "-inf dB" for digital silence; treating that as a number
+    would turn a broken reference into an enormous gain.
+    """
+    match = _MAX_VOLUME.search(stderr)
+    if match is None:
+        raise ValueError("ffmpeg volumedetect did not report max_volume")
+    raw = match.group(1)
+    if raw.lower().endswith("inf"):
+        raise ValueError("reference is silent (max_volume -inf dBFS)")
+    return float(raw)
+
+
+def _reference_peak_dbfs(path: Path) -> float:
+    if shutil.which("ffmpeg") is None:
+        _fail("ffmpeg not found in PATH; the Qwen image installs it")
+    command = [
+        "ffmpeg", "-hide_banner", "-nostats",
+        "-i", str(path), "-af", "volumedetect", "-f", "null", "-",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg could not measure {path}: {result.stderr.strip()[-300:]}"
+        )
+    return parse_max_volume(result.stderr)
+
+
+def normalize_reference(
+    source: Path, target: Path, gain_db: float | None
+) -> float:
+    """Write the reference as 24 kHz mono PCM, about -1 dBFS peak.
+
+    Returns the gain actually applied. With gain_db None the peak is measured
+    and lifted to QWEN_REF_PEAK_DBFS; an explicit value is applied verbatim
+    (0 dB still re-encodes, so the format contract holds).
+
+    The level matters: on the target machine a -12.6 dBFS clip made the model
+    invent 163 s of audio and hit the token cap, while the same clip at -1.1
+    dBFS produced the sentence it was given.
+    """
+    peak = _reference_peak_dbfs(source)
+    if gain_db is None:
+        gain_db = QWEN_REF_PEAK_DBFS - peak
+    _log(f"==> reference peak {peak:.1f} dBFS; applying gain {gain_db:+.1f} dB")
+    resulting_peak = peak + gain_db
+    if resulting_peak < QWEN_REF_QUIET_WARN_DBFS:
+        _log(
+            f"warning: reference will sit at {resulting_peak:.1f} dBFS peak; "
+            "a quiet reference can make Qwen invent audio (use the default gain)"
+        )
+
+    partial = target.with_suffix(target.suffix + ".part")
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(source),
+        "-af", f"volume={gain_db}dB",
+        "-ar", str(QWEN_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le",
+        # The .part suffix hides the container from ffmpeg, so name the format.
+        "-f", "wav", str(partial),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        partial.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"ffmpeg could not normalize {source} (exit {result.returncode}): "
+            f"{result.stderr.strip()[-300:]}"
+        )
+    if not partial.is_file() or partial.stat().st_size == 0:
+        partial.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg produced no audio for reference {source}")
+    os.replace(partial, target)
+    return gain_db
+
+
+def qwen_language(subtag: str) -> str:
+    """Map an EPUB primary subtag to the name Qwen wants ('Spanish')."""
+    name = QWEN_LANGUAGES.get(subtag)
+    if name is None:
+        _log(f"warning: no Qwen language for {subtag!r}; the model will auto-detect")
+        return "Auto"
+    return name
+
+
+def _load_qwen(model_path: str):
+    """Load the 2.4 GB model once per process and keep it on the GPU."""
+    global _QWEN, _QWEN_PATH
+    if _QWEN is not None and _QWEN_PATH == model_path:
+        return _QWEN
+
+    try:
+        import torch
+        from qwen_tts import Qwen3TTSModel
+    except ImportError as exc:
+        _fail(
+            "--engine qwen needs torch and qwen-tts in the runtime; the lab image "
+            f"has neither ({exc}). Run it on the laptop, with the command in README.md"
+        )
+    if not torch.cuda.is_available():
+        _fail(
+            "--engine qwen needs a CUDA device; none is visible in this container "
+            "(pass --gpus all, and check the host driver)"
+        )
+
+    _log(f"==> loading {model_path} on {torch.cuda.get_device_name(0)}")
+    started = time.perf_counter()
+    _QWEN = Qwen3TTSModel.from_pretrained(
+        model_path, device_map="cuda:0", dtype=torch.bfloat16
+    )
+    _QWEN_PATH = model_path
+    _log(f"==> model loaded in {time.perf_counter() - started:.1f} s")
+    return _QWEN
+
+
+def _qwen_prompt(model, reference: Path):
+    """Embed the reference once; every sentence reuses the same speaker vector."""
+    global _QWEN_PROMPT, _QWEN_PROMPT_PATH
+    path = str(reference)
+    if _QWEN_PROMPT is None or _QWEN_PROMPT_PATH != path:
+        _log("==> embedding the reference speaker")
+        started = time.perf_counter()
+        _QWEN_PROMPT = model.create_voice_clone_prompt(
+            ref_audio=path,
+            # Speaker embedding only. Measured on the target machine with an
+            # English reference: ICL mode (with the transcript) drags English
+            # phonetics into Spanish and produces wrong words (ASR 0.909 vs
+            # 1.000), so x-vector is the mode this engine ships with.
+            x_vector_only_mode=True,
+        )
+        _QWEN_PROMPT_PATH = path
+        _log(f"==> reference embedded in {time.perf_counter() - started:.1f} s")
+    return _QWEN_PROMPT
+
+
+def _qwen_unit(text: str, wav_path: str, model, prompt, language: str) -> None:
+    """One sentence through Qwen, as a 24 kHz mono 16-bit WAV.
+
+    The .part discipline is the same as Piper and Edge. A speakable sentence
+    that produces no audio is an error, not a silent unit: silence in the
+    middle of a narration is indistinguishable from a bug to the listener.
+    """
+    import numpy as np
+    import torch
+
+    target = Path(wav_path)
+    partial = target.with_suffix(target.suffix + ".part")
+
+    if not _SPEAKABLE.search(text):
+        with wave.open(str(partial), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(QWEN_SAMPLE_RATE)
+        os.replace(partial, target)
+        return
+
+    try:
+        # A fixed seed per sentence makes a re-run reproduce the same audio.
+        torch.manual_seed(QWEN_SEED)
+        wavs, rate = model.generate_voice_clone(
+            text=text,
+            language=language,
+            voice_clone_prompt=prompt,
+            **QWEN_GENERATE,
+        )
+        if rate != QWEN_SAMPLE_RATE:
+            raise RuntimeError(
+                f"model returned {rate} Hz, expected {QWEN_SAMPLE_RATE} Hz"
+            )
+        raw = wavs[0]
+        if hasattr(raw, "detach"):
+            raw = raw.detach().float().cpu().numpy()
+        audio = np.asarray(raw, dtype=np.float32).reshape(-1)
+        if audio.size == 0 or not np.any(audio):
+            raise RuntimeError("model returned no audio")
+        if not np.isfinite(audio).all():
+            raise RuntimeError("model returned non-finite samples")
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(partial), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(QWEN_SAMPLE_RATE)
+            handle.writeframes(pcm.tobytes())
+        os.replace(partial, target)
+    except BaseException as exc:
+        partial.unlink(missing_ok=True)
+        raise RuntimeError(f"qwen synthesis failed for {text[:70]!r}: {exc}") from exc
+
+
+def _qwen_synthesize_all(
+    jobs: list[tuple[str, str]], reference: Path, model_path: str, language: str
+) -> None:
+    model = _load_qwen(model_path)
+    prompt = _qwen_prompt(model, reference)
+    total = len(jobs)
+    started = time.perf_counter()
+    for done, (text, path) in enumerate(jobs, 1):
+        _qwen_unit(text, path, model, prompt, language)
+        if done % 25 == 0 or done == total:
+            _log(f"    {done}/{total}")
+    elapsed = time.perf_counter() - started
+    _log(f"==> qwen synthesized {total} sentences in {elapsed:.1f} s "
+         f"({elapsed / total:.2f} s/sentence)")
 
 
 async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
@@ -381,7 +715,35 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--engine",
         choices=sorted(VOICE_TABLES),
         default="piper",
-        help="synthesis engine (default piper; edge needs network access)",
+        help=(
+            "synthesis engine (default piper; edge needs network access; qwen "
+            "clones --qwen-ref and needs a GPU)"
+        ),
+    )
+    parser.add_argument(
+        "--qwen-ref",
+        default=None,
+        metavar="PATH",
+        help="reference WAV to clone; required by --engine qwen",
+    )
+    parser.add_argument(
+        "--qwen-ref-gain",
+        type=parse_gain,
+        default=None,
+        metavar="DB",
+        help=(
+            "gain applied to the reference, in dB; default lifts its peak to "
+            f"{QWEN_REF_PEAK_DBFS:g} dBFS (a quiet reference makes Qwen invent audio)"
+        ),
+    )
+    parser.add_argument(
+        "--qwen-model",
+        default=os.environ.get("QWEN_MODEL", QWEN_MODEL_DEFAULT),
+        metavar="PATH_OR_ID",
+        help=(
+            "Qwen3-TTS Base checkpoint directory or Hugging Face id "
+            f"(default {QWEN_MODEL_DEFAULT})"
+        ),
     )
     parser.add_argument(
         "--resume",
@@ -397,9 +759,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _check_source(
-    work: Path, source_sha: str, voice: str, engine: str, resume: bool
+    work: Path,
+    source_sha: str,
+    voice: str,
+    engine: str,
+    resume: bool,
+    qwen_ref_sha: str | None = None,
 ) -> None:
-    """Refuse to resume a work directory that belongs to another book or voice."""
+    """Refuse to resume a work directory that belongs to another book or voice.
+
+    For Qwen the voice is the reference clip, and two clips can share a file
+    stem; the reference hash is part of the identity so a swapped reference is
+    caught instead of splicing two speakers into one book.
+    """
     manifest_path = work / "source.json"
     if manifest_path.is_file():
         try:
@@ -410,6 +782,7 @@ def _check_source(
             recorded.get("source_sha256") == source_sha
             and recorded.get("voice") == voice
             and recorded.get("engine", "piper") == engine
+            and recorded.get("qwen_ref_sha256") == qwen_ref_sha
         )
         if not same and resume:
             _fail(
@@ -420,10 +793,11 @@ def _check_source(
                 "or drop --resume."
             )
     work.mkdir(parents=True, exist_ok=True)
+    manifest = {"source_sha256": source_sha, "voice": voice, "engine": engine}
+    if qwen_ref_sha is not None:
+        manifest["qwen_ref_sha256"] = qwen_ref_sha
     manifest_path.write_text(
-        json.dumps({"source_sha256": source_sha, "voice": voice, "engine": engine}, indent=2)
-        + "\n",
-        encoding="utf-8",
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
 
 
@@ -435,17 +809,32 @@ def main(argv: list[str] | None = None) -> int:
         _fail(f"EPUB not found: {epub_path}")
     if args.jobs < 1:
         _fail(f"--jobs must be at least 1, got {args.jobs}")
+    check_engine_args(args.engine, args.voice, args.qwen_ref, args.jobs)
+
+    qwen_ref: Path | None = None
+    if args.engine == "qwen":
+        qwen_ref = Path(args.qwen_ref)
+        if not qwen_ref.is_file():
+            _fail(f"reference WAV not found: {qwen_ref}")
 
     try:
         book = epub_text.read_epub(str(epub_path))
     except epub_text.EpubError as exc:
         _fail(str(exc))
 
-    voice, voice_warning = resolve_voice(args.voice, book["language"], args.engine)
-    if voice_warning:
-        _log(f"warning: {voice_warning}")
-    if args.voice is None:
-        _log(f"==> no --voice given; language {book['language']!r} -> {voice}")
+    qwen_lang = ""
+    if args.engine == "qwen":
+        assert qwen_ref is not None
+        voice = qwen_voice_name(qwen_ref)
+        voice_warning = None
+        qwen_lang = qwen_language(book["language"])
+        _log(f"==> cloning {voice!r} from {qwen_ref}; narrating as {qwen_lang}")
+    else:
+        voice, voice_warning = resolve_voice(args.voice, book["language"], args.engine)
+        if voice_warning:
+            _log(f"warning: {voice_warning}")
+        if args.voice is None:
+            _log(f"==> no --voice given; language {book['language']!r} -> {voice}")
 
     model_path: Path | None = None
     if args.engine == "piper":
@@ -455,13 +844,28 @@ def main(argv: list[str] | None = None) -> int:
                 f"voice {voice!r} not found at {model_path}. "
                 "Build the image with the voice baked in, or pass --data-dir."
             )
+    elif args.engine == "qwen":
+        # A Hugging Face id downloads on first use; an explicit path that does
+        # not exist is a typo and should fail now, not after the EPUB parse.
+        candidate = Path(args.qwen_model)
+        if candidate.is_absolute() and not candidate.is_dir():
+            _fail(f"Qwen model directory not found: {candidate}")
 
     out_dir = Path(args.out)
     work = out_dir / "work"
     work.mkdir(parents=True, exist_ok=True)
 
     source_sha = _sha256(epub_path)
-    _check_source(work, source_sha, voice, args.engine, args.resume)
+    qwen_ref_sha = _sha256(qwen_ref) if qwen_ref is not None else None
+    _check_source(
+        work, source_sha, voice, args.engine, args.resume, qwen_ref_sha
+    )
+
+    qwen_reference: Path | None = None
+    if qwen_ref is not None:
+        qwen_reference = work / "qwen_ref.wav"
+        gain = normalize_reference(qwen_ref, qwen_reference, args.qwen_ref_gain)
+        _log(f"==> reference ready: {QWEN_SAMPLE_RATE} Hz mono ({gain:+.1f} dB)")
 
     chapters = book["chapters"]
     units: list[dict] = []
@@ -515,6 +919,12 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"==> synthesizing {len(pending)} sentences with {args.jobs} job(s)")
         if args.engine == "edge":
             _edge_synthesize_all(pending, voice, args.jobs)
+            pending_jobs = []
+        elif args.engine == "qwen":
+            assert qwen_reference is not None
+            _qwen_synthesize_all(
+                pending, qwen_reference, args.qwen_model, qwen_lang
+            )
             pending_jobs = []
         else:
             pending_jobs = [(text, path, str(model_path)) for text, path in pending]
