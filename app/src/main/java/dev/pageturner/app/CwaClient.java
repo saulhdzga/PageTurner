@@ -3,6 +3,8 @@ package dev.pageturner.app;
 import android.util.Base64;
 import android.util.Xml;
 
+import dev.pageturner.core.OpdsLinks;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
@@ -364,6 +366,10 @@ public final class CwaClient {
             String title = null;
             String author = null;
             String href = null;
+            // Best acquisition link seen so far for this entry. One entry can
+            // carry a link per format, so href is the best-ranked one, not the
+            // last one parsed.
+            int hrefRank = OpdsLinks.NOT_READABLE;
             String cover = null;
             String subsection = null;
             String updated = null;
@@ -380,6 +386,7 @@ public final class CwaClient {
                             title = null;
                             author = null;
                             href = null;
+                            hrefRank = OpdsLinks.NOT_READABLE;
                             cover = null;
                             subsection = null;
                             updated = null;
@@ -416,7 +423,15 @@ public final class CwaClient {
                                         && type.contains("opds-catalog"));
 
                             if (isAcquisition) {
-                                href = absolute(linkHref, baseUrl);
+                                // Calibre-Web emits one acquisition link per
+                                // format (EPUB, PDF, M4B, ...) inside one entry.
+                                // Keep the most readable one instead of letting
+                                // the last link — often the audiobook — win.
+                                int rank = OpdsLinks.rank(type);
+                                if (rank > hrefRank) {
+                                    href = absolute(linkHref, baseUrl);
+                                    hrefRank = rank;
+                                }
                             } else if (isNavigation) {
                                 subsection = absolute(linkHref, baseUrl);
                             } else if (THUMBNAIL_REL.equals(rel) || IMAGE_REL.equals(rel)
