@@ -32,18 +32,31 @@ final class AudiobookAlignment {
     final List<Unit> units;
     /** Narration rate of the source audio, for the speed control's label. */
     final int wordsPerMinute;
+    /**
+     * True when every unit carries chapter and paragraph coordinates.
+     *
+     * <p>The production renderer writes them; hand-written fixtures and older
+     * alignments may not. Without them a resume can still pick the closest
+     * sentence, but it must not pretend to know where a paragraph starts.
+     */
+    final boolean hasParagraphs;
 
     static final class Unit {
         final int index;
         final String text;
         final double start;
         final double end;
+        /** Chapter and paragraph coordinates, or -1 when the file omits them. */
+        final int chapter;
+        final int paragraph;
 
-        Unit(int index, String text, double start, double end) {
+        Unit(int index, String text, double start, double end, int chapter, int paragraph) {
             this.index = index;
             this.text = text;
             this.start = start;
             this.end = end;
+            this.chapter = chapter;
+            this.paragraph = paragraph;
         }
 
         long startMs() {
@@ -56,11 +69,12 @@ final class AudiobookAlignment {
     }
 
     private AudiobookAlignment(String title, String language, String audioName,
-                               List<Unit> units) {
+                               List<Unit> units, boolean hasParagraphs) {
         this.title = title;
         this.language = language;
         this.audioName = audioName;
         this.units = units;
+        this.hasParagraphs = hasParagraphs;
         this.wordsPerMinute = countWordsPerMinute(units);
     }
 
@@ -82,16 +96,24 @@ final class AudiobookAlignment {
             throw new IOException("alignment.json has no units");
         }
         List<Unit> units = new ArrayList<>();
+        boolean hasParagraphs = true;
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.optJSONObject(i);
             if (item == null) {
                 continue;
             }
+            int chapter = item.optInt("chapter", -1);
+            int paragraph = item.optInt("paragraph", -1);
+            if (chapter < 0 || paragraph < 0) {
+                hasParagraphs = false;
+            }
             units.add(new Unit(
                     item.optInt("index", units.size()),
                     item.optString("text", ""),
                     item.optDouble("start", 0),
-                    item.optDouble("end", 0)));
+                    item.optDouble("end", 0),
+                    chapter,
+                    paragraph));
         }
         if (units.isEmpty()) {
             throw new IOException("alignment.json has no units");
@@ -103,7 +125,8 @@ final class AudiobookAlignment {
                 book == null ? "" : book.optString("title", ""),
                 book == null ? "" : book.optString("language", ""),
                 audio == null ? DEFAULT_AUDIO : audio.optString("file", DEFAULT_AUDIO),
-                units);
+                units,
+                hasParagraphs);
     }
 
     /** Unit texts in order, for {@link dev.pageturner.core.PageMatcher}. */
@@ -113,6 +136,42 @@ final class AudiobookAlignment {
             texts.add(unit.text);
         }
         return texts;
+    }
+
+    long[] startTimesMs() {
+        long[] starts = new long[units.size()];
+        for (int i = 0; i < units.size(); i++) {
+            starts[i] = units.get(i).startMs();
+        }
+        return starts;
+    }
+
+    long[] endTimesMs() {
+        long[] ends = new long[units.size()];
+        for (int i = 0; i < units.size(); i++) {
+            ends[i] = units.get(i).endMs();
+        }
+        return ends;
+    }
+
+    /**
+     * Paragraph identity per unit, or {@code null} when the alignment has no
+     * paragraph coordinates.
+     *
+     * <p>Chapter and paragraph are separate counters, so they are packed into
+     * one key: comparing the pair as a whole is exactly what
+     * {@link dev.pageturner.core.Resume} needs to find a paragraph boundary.
+     */
+    long[] paragraphKeys() {
+        if (!hasParagraphs) {
+            return null;
+        }
+        long[] keys = new long[units.size()];
+        for (int i = 0; i < units.size(); i++) {
+            Unit unit = units.get(i);
+            keys[i] = ((long) unit.chapter << 32) | (unit.paragraph & 0xffffffffL);
+        }
+        return keys;
     }
 
     /** Index of the unit being spoken at {@code positionMs}. */

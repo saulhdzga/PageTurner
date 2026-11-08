@@ -147,6 +147,10 @@ def demo_alignment():
         for sentence in range(DEMO_SENTENCES_PER_PAGE):
             units.append({
                 "index": index,
+                # The production alignment carries both coordinates; the
+                # fixture mirrors them so a paragraph snap can be exercised.
+                "chapter": 0,
+                "paragraph": page - 1,
                 "text": demo_sentence(page, sentence),
                 "start": round(start, 3),
                 "end": round(start + DEMO_UNIT_SECONDS, 3),
