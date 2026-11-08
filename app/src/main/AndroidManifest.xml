@@ -63,7 +63,8 @@
         </activity>
 
         <!-- Grants the system image viewer read access to one downloaded
-             screenshot; nothing else in the app is exported this way. -->
+             screenshot, and a share target one reports.json, through the same
+             granted-URI mechanism; nothing else in the app is exported. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
