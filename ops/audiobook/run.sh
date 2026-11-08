@@ -75,7 +75,25 @@ done
 ssh "$LAB" "test -f '$EPUB'" || die "no such EPUB on $LAB: $EPUB"
 ssh "$LAB" "mkdir -p '$OUT'"
 
-RUN=(docker run --rm -v "$EPUB:$EPUB:ro" -v "$OUT:$OUT" "$IMAGE" "${ARGS[@]}")
+# --merge reads slice directories, so each has to be mounted too. Without this
+# the container sees only --out and every merge fails with "slice directory not
+# found", which is exactly what it looks like from the outside.
+MERGE_DIRS=()
+previous=""
+for argument in "${ARGS[@]}"; do
+    if [ "$previous" = "--merge" ]; then
+        IFS=',' read -r -a MERGE_DIRS <<< "$argument"
+    fi
+    previous="$argument"
+done
+SLICE_MOUNTS=()
+for directory in "${MERGE_DIRS[@]}"; do
+    [ -n "$directory" ] || continue
+    ssh "$LAB" "test -d '$directory'" || die "no such slice directory on $LAB: $directory"
+    SLICE_MOUNTS+=(-v "$directory:$directory:ro")
+done
+
+RUN=(docker run --rm -v "$EPUB:$EPUB:ro" -v "$OUT:$OUT" "${SLICE_MOUNTS[@]}" "$IMAGE" "${ARGS[@]}")
 echo "==> generating audiobook"
 ssh "$LAB" "$(quote_cmd "${RUN[@]}")"
 
