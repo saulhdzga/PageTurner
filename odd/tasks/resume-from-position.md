@@ -40,6 +40,14 @@ were reading is the useful one.
 
 `tools/build.sh` plus emulator.
 
+## Known gap (found during emulator testing)
+
+`Start over` cues unit 0 but does not move the Kindle back to page 1. If
+playback continues while the Kindle stays on a later page, automatic
+re-anchoring can pull the audio forward again. Full start-over semantics —
+either telling the plugin to return to the beginning, or suspending
+re-anchoring until the page matches — is a follow-up, not part of this feature.
+
 ## Forecast
 
 ~200 authored lines, mostly `ReadAlongActivity` and a small `core` helper.
