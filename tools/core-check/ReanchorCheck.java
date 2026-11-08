@@ -24,6 +24,7 @@ public final class ReanchorCheck {
     public static void main(String[] args) {
         windowSearch();
         policy();
+        seekPlacement();
         driftConvergesWithoutLooping();
         System.out.println();
         System.out.println(failures == 0
@@ -131,6 +132,95 @@ public final class ReanchorCheck {
         check("decision carries reason", back.reason != null && !back.reason.isEmpty());
         check("corrected is true only for a seek", back.corrected()
                 && !Reanchor.decide(20, 22, null, never, -1).corrected());
+    }
+
+    // ------------------------------------------------------- seek placement
+
+    /**
+     * The defect this models: a selection seek lands on one sentence, the page
+     * still shows a whole screen of text, and the old code treated the
+     * sentence as the page. The decision after the next page turn then looked
+     * like a forward drift and skipped the rest of the page.
+     */
+    private static void seekPlacement() {
+        // Inside the displayed page: the page's range replaces the seek's, so
+        // the turn loop cannot advance when the selected sentence ends.
+        Reanchor.SeekPlacement inside = Reanchor.placeSeek(
+                18, 20, range(12, 25, 1.0), 100);
+        check("seek inside page: fit", inside.fit == Reanchor.SeekFit.INSIDE_PAGE);
+        check("seek inside page: adopts page start", inside.firstUnit == 12);
+        check("seek inside page: adopts page end", inside.lastUnit == 25);
+        check("seek inside page: adoptPageRange", inside.adoptPageRange());
+        check("seek inside page: audio not authoritative", !inside.audioAuthoritative());
+
+        Reanchor.SeekPlacement edge = Reanchor.placeSeek(
+                12, 14, range(12, 25, 1.0), 100);
+        check("seek at page start is inside", edge.fit == Reanchor.SeekFit.INSIDE_PAGE
+                && edge.firstUnit == 12 && edge.lastUnit == 25);
+
+        // The selection is before the displayed page. A deliberate seek wins:
+        // the audio range stays, sized to one page so the turn loop keeps its
+        // cadence instead of firing after the selected sentence.
+        Reanchor.SeekPlacement before = Reanchor.placeSeek(
+                5, 7, range(12, 25, 1.0), 100);
+        check("seek before page: fit", before.fit == Reanchor.SeekFit.BEFORE_PAGE);
+        check("seek before page: keeps sought start", before.firstUnit == 5);
+        check("seek before page: page-sized end", before.lastUnit == 18);
+        check("seek before page: audio authoritative", before.audioAuthoritative());
+        check("seek before page: does not adopt the page",
+                !before.adoptPageRange());
+
+        // After the page: the same rule applies in the other direction.
+        Reanchor.SeekPlacement after = Reanchor.placeSeek(
+                40, 42, range(12, 25, 1.0), 100);
+        check("seek after page: fit", after.fit == Reanchor.SeekFit.AFTER_PAGE);
+        check("seek after page: keeps sought start", after.firstUnit == 40);
+        check("seek after page: page-sized end", after.lastUnit == 53);
+        check("seek after page: audio authoritative", after.audioAuthoritative());
+
+        // A page-shaped range never runs past the audiobook, nor shrinks below
+        // the selection itself.
+        Reanchor.SeekPlacement clamped = Reanchor.placeSeek(
+                95, 96, range(20, 25, 1.0), 100);
+        check("seek near end: clamped to unit count",
+                clamped.fit == Reanchor.SeekFit.AFTER_PAGE
+                        && clamped.lastUnit == 99);
+        Reanchor.SeekPlacement one = Reanchor.placeSeek(
+                30, 30, range(10, 10, 1.0), 100);
+        check("one-unit page: keeps single sought unit",
+                one.fit == Reanchor.SeekFit.AFTER_PAGE
+                        && one.firstUnit == 30 && one.lastUnit == 30);
+
+        Reanchor.SeekPlacement noPage = Reanchor.placeSeek(18, 20, null, 100);
+        check("seek without page: fit", noPage.fit == Reanchor.SeekFit.NO_PAGE);
+        check("seek without page: keeps the selection range",
+                noPage.firstUnit == 18 && noPage.lastUnit == 20);
+        check("seek without page: audio authoritative", noPage.audioAuthoritative());
+
+        // The suppression window: exactly one automatic correction is muted,
+        // and only while it is recent.
+        check("correction muted right after the seek",
+                Reanchor.muteCorrection(0, 0));
+        check("correction muted just inside the window",
+                Reanchor.muteCorrection(Reanchor.SEEK_SUPPRESS_MS - 1, 0));
+        check("correction allowed at the window edge",
+                !Reanchor.muteCorrection(Reanchor.SEEK_SUPPRESS_MS, 0));
+        check("correction allowed after the window",
+                !Reanchor.muteCorrection(Reanchor.SEEK_SUPPRESS_MS + 5_000, 0));
+        check("second correction allowed inside the window",
+                !Reanchor.muteCorrection(2_000, 1));
+        check("no seek means no suppression",
+                !Reanchor.muteCorrection(-1, 0));
+
+        // The page search around a seek must be wide enough for a full page
+        // and clamped to the book.
+        check("seek window clamps at the start", Reanchor.seekWindowFrom(5) == 0);
+        check("seek window clamps at the end",
+                Reanchor.seekWindowTo(90, 100) == 99);
+        check("seek window is wider than the drift window",
+                Reanchor.seekWindowFrom(100) == 100 - Reanchor.SEEK_PAGE_RADIUS
+                        && Reanchor.seekWindowTo(100, 1_000) == 140);
+        check("empty book has no seek window", Reanchor.seekWindowTo(10, 0) == -1);
     }
 
     // ----------------------------------------------------------- drift loop
