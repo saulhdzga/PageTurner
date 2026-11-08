@@ -125,8 +125,8 @@ QWEN_LEGACY_TEMPERATURE = 0.9
 # pauses or stretches a word can then use 1.8x its estimated tokens before the
 # cap is even considered, which is far cheaper than losing the take.
 QWEN_TOKEN_HZ = 12.0
-QWEN_CHARS_PER_SECOND = 14.0
-QWEN_TOKEN_BUDGET_FACTOR = 1.8
+QWEN_CHARS_PER_SECOND = 12.0
+QWEN_TOKEN_BUDGET_FACTOR = 2.5
 # 128 tokens is 10.7 s. That is generous for a two-word line ("—Al daemon.")
 # but small enough that a runaway cannot burn a minute of silence. The old flat
 # 1024-token cap let exactly that line produce 81.84 s of non-speech.
@@ -671,9 +671,13 @@ def _qwen_render_capped(
 
     The first budget comes from the sentence length. A sequence that reaches it
     may simply be a slow sentence rather than a runaway, so it is regenerated
-    once at double the budget. If that also reaches the cap the line is
-    rejected: writing 80 s of invented audio into a book is worse than failing
-    the render, and this is exactly the failure the old flat cap produced.
+    once at double the budget, and once more at the model's hard limit if the
+    doubled budget is still not enough.
+
+    Past that the line is kept and flagged rather than raising: one degenerate
+    sentence must not abort a twenty-hour render. The QA gate reports units
+    written at the ceiling, and because the work is resumable per sentence, a
+    flagged unit can be re-rendered from its chapter slice afterwards.
     """
     budget = qwen_token_budget(text)
     audio, rate = generate(budget)
@@ -687,12 +691,25 @@ def _qwen_render_capped(
         f"{retry_budget} tokens"
     )
     audio, rate = generate(retry_budget)
-    if qwen_reached_cap(len(audio), rate, retry_budget):
-        raise RuntimeError(
-            f"unit {index} reached the token cap twice ({budget} then "
-            f"{retry_budget} tokens) for {text!r}; the sentence is degenerate "
-            "and was not written"
+    if not qwen_reached_cap(len(audio), rate, retry_budget):
+        return audio, rate
+
+    # Still capped. Aborting a twenty-hour render over one sentence is the
+    # wrong failure mode: the run is resumable, a single unit is re-renderable
+    # from its chapter slice, and the QA gate flags anything written at the
+    # ceiling. So take one final attempt at the model's hard limit and keep the
+    # result, loudly, rather than refusing to finish the book.
+    if retry_budget < QWEN_MAX_NEW_TOKENS:
+        _log(
+            f"warning: unit {index} still capped at {retry_budget} tokens; "
+            f"final attempt at {QWEN_MAX_NEW_TOKENS}"
         )
+        audio, rate = generate(QWEN_MAX_NEW_TOKENS)
+    _log(
+        f"warning: unit {index} written at the {QWEN_MAX_NEW_TOKENS}-token "
+        f"ceiling ({len(audio) / rate:.1f} s) for {text[:60]!r}; "
+        "the QA gate will flag it for re-rendering"
+    )
     return audio, rate
 
 
