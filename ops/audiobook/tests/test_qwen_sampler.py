@@ -180,9 +180,9 @@ def test_budget_scales_with_sentence_length():
     assert short < medium < long
 
 
-def test_budget_is_one_point_eight_times_the_estimate():
-    # 140 characters at 14 chars/s = 10 s = 120 tokens; the headroom makes 216.
-    assert generate.qwen_token_budget("x" * 140) == 216
+def test_budget_is_the_headroom_multiple_of_the_estimate():
+    # 140 characters at 12 chars/s = 11.67 s = 140 tokens; headroom x2.5 = 350.
+    assert generate.qwen_token_budget("x" * 140) == 350
 
 
 def test_budget_never_exceeds_the_model_ceiling():
@@ -233,7 +233,12 @@ def test_a_capped_sentence_is_retried_once_at_double_the_budget():
     assert rate == RATE
 
 
-def test_hitting_the_cap_twice_fails_naming_the_text_and_index():
+def test_hitting_the_cap_twice_falls_back_to_the_hard_limit_instead_of_aborting():
+    """One degenerate sentence must not kill a twenty-hour render.
+
+    It is retried at double the budget, then at the model ceiling; the result
+    is kept and the QA gate is what reports it afterwards.
+    """
     budgets = []
 
     def fake_generate(max_new_tokens):
@@ -241,15 +246,13 @@ def test_hitting_the_cap_twice_fails_naming_the_text_and_index():
         frames = int(generate.qwen_cap_seconds(max_new_tokens) * RATE * 0.99)
         return FakeAudio(frames), RATE
 
-    with pytest.raises(RuntimeError) as excinfo:
-        generate._qwen_render_capped(
-            fake_generate, "—Al daemon.", 9840, generate.QwenSampler()
-        )
+    audio, rate = generate._qwen_render_capped(
+        fake_generate, "—Al daemon.", 9840, generate.QwenSampler()
+    )
 
-    message = str(excinfo.value)
-    assert "unit 9840" in message
-    assert "—Al daemon." in message
-    assert budgets == [128, 256]
+    assert budgets == [128, 256, generate.QWEN_MAX_NEW_TOKENS]
+    assert rate == RATE
+    assert len(audio) == int(generate.qwen_cap_seconds(generate.QWEN_MAX_NEW_TOKENS) * RATE * 0.99)
 
 
 def test_audio_below_the_cap_is_used_without_a_retry():
