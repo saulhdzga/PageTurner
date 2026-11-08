@@ -17,6 +17,14 @@
 ]]
 
 local hook_calls = 0
+local warnings = {}
+local function warn(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        parts[#parts + 1] = tostring(select(i, ...))
+    end
+    warnings[#warnings + 1] = table.concat(parts, " ")
+end
 
 -- The harness also exercises the screenshot path and upload. Those need a
 -- mutable settings table, a fake filesystem and a fake HTTP client, because a
@@ -95,7 +103,11 @@ package.loaded["ui/event"] = { new = function(_, name) return { name = name } en
 package.loaded["ui/widget/infomessage"] = { new = function() return {} end }
 package.loaded["ui/uimanager"] = UIManager
 package.loaded["ui/widget/container/widgetcontainer"] = WidgetContainer
-package.loaded["logger"] = { dbg = function() end, info = function() end, warn = function() end }
+package.loaded["logger"] = {
+    dbg = function() end,
+    info = function() end,
+    warn = warn,
+}
 package.loaded["socket"] = {}
 package.loaded["gettext"] = function(s) return s end
 package.loaded["apps/reader/readerui"] = { instance = reader }
@@ -231,7 +243,7 @@ check("status reports the battery", status:find('"battery":69', 1, true) ~= nil)
 check("status reports the cached title",
     status:find('"title":"A test book"', 1, true) ~= nil)
 check("status reports the plugin version",
-    status:find('"version":"2026-11-08-heartbeat1"', 1, true) ~= nil)
+    status:find('"version":"2026-11-08-udauth1"', 1, true) ~= nil)
 check("status defaults to awake", status:find('"screen":"awake"', 1, true) ~= nil)
 check("status defaults to not charging",
     status:find('"charging":false', 1, true) ~= nil)
@@ -367,6 +379,163 @@ plugin:handleCommand("share old.png")
 check("share falls back to the cwasync server",
     replied == "ok: old.png"
         and requested and requested.url == "https://books.example.dev/shots/")
+
+-- --------------------------------------------------------------- udp auth
+
+-- The crypto is checked against RFC 4231, not against the Java side: two
+-- implementations can agree on the same wrong bytes. The VECTOR lines are the
+-- three cases tools/auth-check.py and UdpAuthCheck.java also print.
+local Udauth = dofile("udauth.lua")
+local auth_key_hex = "000102030405060708090a0b0c0d0e0f"
+    .. "101112131415161718191a1b1c1d1e1f"
+local auth_key = Udauth.hex_to_bytes(auth_key_hex)
+
+local function check_hmac(label, key, data, expected)
+    local actual = Udauth.hmac_hex(key, data)
+    check("RFC4231 " .. label, actual == expected)
+end
+
+check_hmac("1", string.rep(string.char(11), 20), "Hi There",
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+check_hmac("2", "Jefe", "what do ya want for nothing?",
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+check_hmac("3", string.rep(string.char(170), 20), string.rep(string.char(221), 50),
+    "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+local long_key = {}
+for i = 1, 25 do
+    long_key[i] = string.char(i)
+end
+check_hmac("4", table.concat(long_key), string.rep(string.char(205), 50),
+    "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+check_hmac("6", string.rep(string.char(170), 131),
+    "Test Using Larger Than Block-Size Key - Hash Key First",
+    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+check_hmac("7", string.rep(string.char(170), 131),
+    "This is a test using a larger than block-size key and a larger than "
+        .. "block-size data. The key needs to be hashed before being used by "
+        .. "the HMAC algorithm.",
+    "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+
+for _, vector in ipairs({
+    { 1, "next" },
+    { 2, "status" },
+    { 4294967297, "text" },
+}) do
+    print(string.format("VECTOR %d %s %s", vector[1], vector[2],
+        Udauth.mac_hex(auth_key, vector[1], vector[2])))
+end
+
+-- Future state from the earlier sections must not leak into these cases.
+reader.document = { file = "/mnt/us/documents/auth.epub" }
+reader.handleEvent = function() end
+local function reset_settings()
+    for key in pairs(settings) do
+        settings[key] = nil
+    end
+end
+local function signed(counter, payload)
+    return Udauth.format(auth_key, counter, payload)
+end
+
+-- No key: exactly today's plain protocol.
+reset_settings()
+replied, warnings = nil, {}
+plugin:handleCommand("next", "10.0.0.1", 4000)
+check("no key: plain command is honoured", replied == "ok")
+check("no key: nothing is logged as unauthenticated", #warnings == 0)
+
+-- Pairing stores the key and resets the replay state. The message is
+-- unauthenticated; it is accepted because the plugin has no key yet.
+reset_settings()
+replied = nil
+plugin:handleCommand("pair pt1 " .. auth_key_hex, "10.0.0.2", 4000)
+check("pairing stores the key", settings["pageturn_udp_key"] == auth_key_hex)
+check("pairing replies ok: paired", replied == "ok: paired")
+
+replied = nil
+plugin:handleCommand("pair pt1 " .. string.rep("ab", 32), "10.0.0.2", 4000)
+check("pairing cannot replace an existing key", replied == "error: already paired")
+
+-- A well-signed packet is accepted and the payload is what runs.
+replied = nil
+plugin:handleCommand(signed(1, "ping"), "10.0.0.3", 4000)
+check("valid signed packet is accepted", replied == "pong")
+
+-- A wrong MAC is refused even with strict off.
+replied, warnings = nil, {}
+plugin:handleCommand("pt1 2 " .. string.rep("0", 64) .. " next", "10.0.0.4", 4000)
+check("bad MAC is refused", replied == "error: auth failed")
+check("bad MAC is logged", #warnings > 0)
+
+-- Replays are refused by counter, not by timestamp.
+replied = nil
+local replay_wire = signed(1, "next")
+plugin:handleCommand(replay_wire, "10.0.0.5", 4000)
+check("first signed datagram is accepted", replied == "ok")
+replied = nil
+plugin:handleCommand(replay_wire, "10.0.0.5", 4000)
+check("replayed counter is refused", replied == "error: auth replay")
+
+-- Out of order inside the window is accepted once; the same counter again is
+-- not. The window is what keeps a reordered UDP datagram from being lost.
+replied = nil
+plugin:handleCommand(signed(10, "next"), "10.0.0.6", 4000)
+check("high counter is accepted", replied == "ok")
+replied = nil
+plugin:handleCommand(signed(9, "next"), "10.0.0.6", 4000)
+check("out-of-order counter inside the window is accepted", replied == "ok")
+replied = nil
+plugin:handleCommand(signed(9, "next"), "10.0.0.6", 4000)
+check("the out-of-order counter cannot be reused", replied == "error: auth replay")
+
+-- Older than the window is a replay even though it was never seen.
+replied = nil
+plugin:handleCommand(signed(100, "next"), "10.0.0.7", 4000)
+check("window baseline is accepted", replied == "ok")
+replied = nil
+plugin:handleCommand(signed(20, "next"), "10.0.0.7", 4000)
+check("counter older than the window is refused", replied == "error: auth replay")
+
+-- Strict mode is the switch that stops an unsigned device.
+settings["pageturn_udp_strict"] = true
+replied, warnings = nil, {}
+plugin:handleCommand("next", "10.0.0.8", 4000)
+check("strict mode refuses an unsigned command", replied == "error: auth required")
+check("strict refusal is logged", #warnings > 0)
+replied = nil
+plugin:handleCommand(signed(1, "next"), "10.0.0.8", 4000)
+check("strict mode still accepts a signed command", replied == "ok")
+
+-- Non-strict with a key is the half-upgraded pair: honoured, but visible in
+-- the log so the rollout can be diagnosed from a distance.
+settings["pageturn_udp_strict"] = nil
+replied, warnings = nil, {}
+plugin:handleCommand("next", "10.0.0.9", 4000)
+check("non-strict honours an unsigned command", replied == "ok")
+local unsigned_logged = false
+for _, line in ipairs(warnings) do
+    if line:find("unsigned command honoured", 1, true) then
+        unsigned_logged = true
+    end
+end
+check("non-strict logs the unsigned command", unsigned_logged)
+
+-- A malformed pt1 packet must not fall through to the plain-command path.
+replied = nil
+plugin:handleCommand("pt1 not-a-counter", "10.0.0.10", 4000)
+check("malformed envelope is refused", replied == "error: auth malformed")
+
+-- Signed bytes with no key: the plugin can never verify them, so it says so
+-- rather than executing the payload.
+reset_settings()
+replied = nil
+plugin:handleCommand(signed(1, "next"), "10.0.0.11", 4000)
+check("signed packet without a key is refused", replied == "error: not paired")
+
+reset_settings()
+replied = nil
+plugin:handleCommand("pair pt1 abc", "10.0.0.12", 4000)
+check("pairing rejects a short key", replied == "error: pairing needs 64 hex characters")
 
 if failed > 0 then
     print(string.format("%d check(s) failed", failed))

@@ -709,6 +709,23 @@ public class ReadAlongActivity extends Activity {
         statusLabel.setText(message);
     }
 
+    /**
+     * Authentication is the one failure with no useful retry.
+     *
+     * <p>The page loops, the heartbeat and the re-anchor timer all stop here.
+     * Retrying would mean up to three failed turns plus a re-anchor and a
+     * heartbeat every few seconds against a device that has already said no,
+     * which is exactly the retry storm the failure path has to avoid.
+     */
+    private boolean haltIfAuthFailure(IOException e) {
+        if (!Protocol.isAuthFailure(e)) {
+            return false;
+        }
+        Log.w(TAG, "read-along: authentication rejected; all polling stopped");
+        haltWithError(Protocol.AUTH_REJECTED);
+        return true;
+    }
+
     // ------------------------------------------------------------ page misses
 
     /**
@@ -2071,7 +2088,7 @@ public class ReadAlongActivity extends Activity {
             try {
                 String reply = Protocol.send(host, Protocol.CMD_NEXT, 3000);
                 if (!Protocol.REPLY_OK.equals(reply)) {
-                    throw new IOException(reply);
+                    throw Protocol.failure(reply);
                 }
             } catch (IOException e) {
                 ui.post(() -> turnFailed(e, "next: ", false));
@@ -2106,7 +2123,7 @@ public class ReadAlongActivity extends Activity {
                 String reply = Protocol.send(host,
                         forward ? Protocol.CMD_NEXT : Protocol.CMD_PREV, 3000);
                 if (!Protocol.REPLY_OK.equals(reply)) {
-                    throw new IOException(reply);
+                    throw Protocol.failure(reply);
                 }
             } catch (IOException e) {
                 String label = forward ? "next: " : "prev: ";
@@ -2368,6 +2385,9 @@ public class ReadAlongActivity extends Activity {
         if (released) {
             return;
         }
+        if (haltIfAuthFailure(e)) {
+            return;
+        }
         Log.d(TAG, "read-along: reanchor skipped (" + e.getMessage() + ")");
     }
 
@@ -2423,6 +2443,14 @@ public class ReadAlongActivity extends Activity {
     private void onHeartbeatFailed(IOException e) {
         heartbeatInFlight = false;
         if (released) {
+            return;
+        }
+        if (Protocol.isAuthFailure(e)) {
+            heartbeatUnsupported = true;
+            heartbeatActive = false;
+            ui.removeCallbacks(heartbeat);
+            Log.w(TAG, "read-along: authentication rejected; heartbeat stopped");
+            haltWithError(Protocol.AUTH_REJECTED);
             return;
         }
         String detail = e.getMessage() == null ? "no reply" : e.getMessage();
@@ -2543,6 +2571,9 @@ public class ReadAlongActivity extends Activity {
     private void onWakeFailed(IOException e) {
         turning = false;
         if (released) {
+            return;
+        }
+        if (haltIfAuthFailure(e)) {
             return;
         }
         stopPolling();
@@ -2735,6 +2766,9 @@ public class ReadAlongActivity extends Activity {
         if (released) {
             return;
         }
+        if (haltIfAuthFailure(e)) {
+            return;
+        }
         if (netBlocked || Protocol.isNetworkBlocked(e)) {
             // Environmental: the screen going off is not a broken page turn, so
             // this keeps backing off instead of counting toward the cap. While
@@ -2758,6 +2792,9 @@ public class ReadAlongActivity extends Activity {
     private void turnFailed(IOException e, String label, boolean textOnly) {
         turning = false;
         if (released) {
+            return;
+        }
+        if (haltIfAuthFailure(e)) {
             return;
         }
         if (netBlocked || Protocol.isNetworkBlocked(e)) {

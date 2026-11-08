@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import androidx.core.content.FileProvider;
 
 import dev.pageturner.core.Protocol;
+import dev.pageturner.core.UdpAuth;
 
 /**
  * Everything that configures the remote instead of using it.
@@ -68,6 +69,9 @@ public class SettingsActivity extends Activity {
     private TextView scanStatus;
     private LinearLayout foundList;
     private EditText addressField;
+    private TextView pairStatus;
+    private Button pairButton;
+    private Button forgetButton;
     private TextView horizontalCell;
     private TextView verticalCell;
 
@@ -86,6 +90,7 @@ public class SettingsActivity extends Activity {
         padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
         setContentView(buildUi());
         refreshAddress();
+        refreshPairing();
         refreshAxis();
         loadShots();
     }
@@ -188,6 +193,24 @@ public class SettingsActivity extends Activity {
         foundList.setOrientation(LinearLayout.VERTICAL);
         card.addView(foundList);
 
+        pairStatus = Ui.micro(this, "");
+        pairStatus.setPadding(0, Ui.dp(this, 16), 0, 0);
+        card.addView(pairStatus);
+
+        pairButton = Ui.secondaryButton(this, "Pair this phone");
+        LinearLayout.LayoutParams pairParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52));
+        pairParams.topMargin = Ui.dp(this, 8);
+        pairButton.setOnClickListener(v -> pair());
+        card.addView(pairButton, pairParams);
+
+        forgetButton = Ui.secondaryButton(this, "Forget key on this phone");
+        LinearLayout.LayoutParams forgetParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52));
+        forgetParams.topMargin = Ui.dp(this, 8);
+        forgetButton.setOnClickListener(v -> forgetPairing());
+        card.addView(forgetButton, forgetParams);
+
         TextView manual = Ui.micro(this, "MANUAL ADDRESS");
         manual.setPadding(0, Ui.dp(this, 16), 0, 0);
         card.addView(manual);
@@ -244,6 +267,89 @@ public class SettingsActivity extends Activity {
             suppressAddressWatch = false;
         }
         refreshAddress();
+    }
+
+    // --------------------------------------------------------------- pairing
+
+    /**
+     * One-tap pairing: the phone invents the key, sends it once, and only
+     * stores it if the plugin says it accepted it.
+     *
+     * <p>The first message is unauthenticated by necessity. The plugin accepts
+     * it only while it has no key, so this cannot replace an existing pairing;
+     * the remaining risk is a race during the very first pairing on a shared
+     * LAN, which is acceptable for a reading device at home.
+     */
+    private void pair() {
+        final String ip = prefs.getString(KEY_IP, null);
+        if (ip == null) {
+            setPairStatus("Set the Kindle address first", true);
+            return;
+        }
+        final String hex = UdpAuth.bytesToHex(UdpAuth.randomKey());
+        pairButton.setEnabled(false);
+        forgetButton.setEnabled(false);
+        setPairStatus("pairing with " + ip + "...", false);
+        net.execute(() -> {
+            String message;
+            boolean failed;
+            try {
+                String reply = Protocol.pair(ip, hex, 3000);
+                if (reply != null && reply.startsWith("ok")) {
+                    PageTurnApp.session().saveKey(hex);
+                    message = "Paired. Commands are signed with key "
+                            + UdpAuth.fingerprint(hex) + ".";
+                    failed = false;
+                } else if (Protocol.isAuthError(reply)) {
+                    message = "The Kindle already has a different key. "
+                            + "Choose \"Paired phone - tap to forget\" in the PageTurn menu, "
+                            + "then pair again.";
+                    failed = true;
+                } else {
+                    message = "Pairing failed: " + reply;
+                    failed = true;
+                }
+            } catch (IOException e) {
+                message = "Pairing failed: " + e.getMessage();
+                failed = true;
+            }
+            final String finalMessage = message;
+            final boolean finalFailed = failed;
+            ui.post(() -> {
+                pairButton.setEnabled(true);
+                forgetButton.setEnabled(true);
+                refreshPairing();
+                setPairStatus(finalMessage, finalFailed);
+            });
+        });
+    }
+
+    private void forgetPairing() {
+        PageTurnApp.session().forgetKey();
+        refreshPairing();
+        setPairStatus("Key removed from this phone. Pair again to send commands.", false);
+    }
+
+    private void refreshPairing() {
+        if (pairStatus == null) {
+            return;
+        }
+        UdpSession session = PageTurnApp.session();
+        boolean paired = session != null && session.hasKey();
+        pairButton.setText(paired ? "Re-pair this phone" : "Pair this phone");
+        forgetButton.setVisibility(paired ? View.VISIBLE : View.GONE);
+        if (!paired) {
+            setPairStatus("Commands are unsigned. Anyone on the LAN can turn pages until "
+                    + "you pair; the plugin must be running.", true);
+        }
+    }
+
+    private void setPairStatus(String text, boolean error) {
+        if (pairStatus == null) {
+            return;
+        }
+        pairStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
+        pairStatus.setText(text == null ? "" : text);
     }
 
     private void scan() {

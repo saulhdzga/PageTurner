@@ -21,6 +21,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -384,11 +385,17 @@ public class MainActivity extends Activity {
             boolean failed;
             try {
                 String reply = Protocol.send(ip, command, 1500);
-                message = command + " -> " + reply;
-                failed = false;
+                if (Protocol.REPLY_OK.equals(reply)) {
+                    message = command + " -> " + reply;
+                    failed = false;
+                    Log.d(TAG, command + " -> " + reply);
+                } else {
+                    throw Protocol.failure(reply);
+                }
             } catch (Exception e) {
-                message = command + " failed: " + e.getClass().getSimpleName();
+                message = command + " failed: " + e.getMessage();
                 failed = true;
+                Log.w(TAG, command + " rejected: " + e.getMessage());
             }
             final String finalMessage = message;
             final boolean finalFailed = failed;

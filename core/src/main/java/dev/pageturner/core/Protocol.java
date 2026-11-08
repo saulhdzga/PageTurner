@@ -15,11 +15,17 @@ import java.util.Locale;
 /**
  * Wire protocol for the KOReader page-turn plugin.
  *
- * Plain text UDP on {@link #PORT}. No framing, no auth, LAN only.
+ * <p>Plain text UDP on {@link #PORT}, LAN only. Once a pairing key is installed
+ * through {@link #setAuth}, every request is wrapped in the HMAC envelope
+ * described by {@link UdpAuth}; discovery probes included, so a strict plugin
+ * still answers a sweep.
  */
 public final class Protocol {
 
     public static final int PORT = 9099;
+
+    /** What the reader sees when the plugin refuses the signature. */
+    public static final String AUTH_REJECTED = "Kindle rejected the command \u2014 re-pair";
 
     public static final String CMD_PING = "ping";
     public static final String CMD_NEXT = "next";
@@ -69,6 +75,37 @@ public final class Protocol {
         }
     }
 
+    /**
+     * The plugin refused the request's signature: wrong key, replayed counter,
+     * or an unsigned packet while it is strict. Retrying this is pointless and
+     * a retry loop would only hammer a device that will never agree.
+     */
+    public static final class AuthException extends IOException {
+        AuthException() {
+            super(AUTH_REJECTED);
+        }
+    }
+
+    /**
+     * Supplies the pairing key and the next counter.
+     *
+     * <p>The counter must be monotonic across process restarts; the app's
+     * store starts a window above the persisted value so a crash cannot reuse
+     * one the plugin has already seen. Returning a null key disables signing.
+     */
+    public interface Auth {
+        byte[] key();
+
+        long nextCounter();
+    }
+
+    private static volatile Auth auth;
+
+    /** Installs the pairing key used by every subsequent request. */
+    public static void setAuth(Auth value) {
+        auth = value;
+    }
+
     private Protocol() {
     }
 
@@ -83,6 +120,21 @@ public final class Protocol {
     }
 
     /**
+     * Sends the one datagram that establishes the shared key.
+     *
+     * <p>This is deliberately unauthenticated: there is no key to sign with
+     * yet. The plugin accepts it only while it has no key of its own, so an
+     * attacker cannot silently replace an existing pairing.
+     */
+    public static String pair(String host, String keyHex, int timeoutMs) throws IOException {
+        if (!UdpAuth.isKeyHex(keyHex)) {
+            throw new IOException("pairing key must be 64 hex characters");
+        }
+        String command = "pair pt1 " + keyHex.toLowerCase(Locale.ROOT);
+        return exchange(host, command, timeoutMs, MAX_REPLY, false);
+    }
+
+    /**
      * Send one command and wait for a reply of up to {@code maxBytes}.
      *
      * <p>JSON commands need the larger buffer: a 64-byte datagram buffer
@@ -90,13 +142,26 @@ public final class Protocol {
      */
     public static String request(String host, String command, int timeoutMs, int maxBytes)
             throws IOException {
+        return exchange(host, command, timeoutMs, maxBytes, true);
+    }
+
+    private static String exchange(String host, String command, int timeoutMs, int maxBytes,
+                                   boolean signed) throws IOException {
         if (host == null || host.trim().isEmpty()) {
             throw new IOException("no host");
         }
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.setSoTimeout(timeoutMs);
             InetAddress address = InetAddress.getByName(host.trim());
-            byte[] payload = command.getBytes(StandardCharsets.UTF_8);
+            String wire = command;
+            Auth current = signed ? auth : null;
+            if (current != null) {
+                byte[] key = current.key();
+                if (key != null && key.length == UdpAuth.KEY_BYTES) {
+                    wire = UdpAuth.envelope(key, current.nextCounter(), command);
+                }
+            }
+            byte[] payload = wire.getBytes(StandardCharsets.UTF_8);
             socket.send(new DatagramPacket(payload, payload.length, address, PORT));
 
             byte[] buffer = new byte[Math.max(MAX_REPLY, maxBytes)];
@@ -109,6 +174,39 @@ public final class Protocol {
             }
             throw e;
         }
+    }
+
+    /** True when a reply is the plugin refusing authentication. */
+    public static boolean isAuthError(String reply) {
+        if (reply == null) {
+            return false;
+        }
+        String text = reply.toLowerCase(Locale.ROOT);
+        return text.startsWith("error: auth") || text.startsWith("error: not paired")
+                || text.startsWith("error: already paired");
+    }
+
+    /**
+     * The exception a non-OK reply should become.
+     *
+     * <p>An auth refusal gets a stable, actionable message because the reader
+     * cannot act on {@code error: auth failed}; every other reply keeps the
+     * plugin's own wording.
+     */
+    public static IOException failure(String reply) {
+        return isAuthError(reply) ? new AuthException() : new IOException(reply);
+    }
+
+    /** True when a failure came from authentication, not transport. */
+    public static boolean isAuthFailure(Throwable error) {
+        Throwable current = error;
+        for (int depth = 0; current != null && depth < 4; depth++) {
+            if (current instanceof AuthException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     /**
@@ -183,10 +281,16 @@ public final class Protocol {
             socket.setSoTimeout(READ_SLICE_MS);
             socket.setBroadcast(true);
 
+            Auth current = auth;
+            byte[] key = current == null ? null : current.key();
             for (int i = 1; i <= 254; i++) {
                 try {
                     InetAddress address = InetAddress.getByName(subnetPrefix + i);
-                    socket.send(new DatagramPacket(payload, payload.length, address, PORT));
+                    byte[] datagram = key != null && key.length == UdpAuth.KEY_BYTES
+                            ? UdpAuth.envelope(key, current.nextCounter(), CMD_PING)
+                                    .getBytes(StandardCharsets.UTF_8)
+                            : payload;
+                    socket.send(new DatagramPacket(datagram, datagram.length, address, PORT));
                 } catch (IOException ignored) {
                     // unreachable address, keep sweeping
                 }

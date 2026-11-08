@@ -7,6 +7,11 @@ local socket = require("socket")
 local ltn12 = require("ltn12")
 local _ = require("gettext")
 
+-- Sibling module: KOReader's plugin loader dofile()s main.lua, so the chunk
+-- name carries the plugin directory while the working directory does not.
+local module_dir = debug.getinfo(1, "S").source:match("^@(.*[/\\])") or ""
+local Udauth = dofile(module_dir .. "udauth.lua")
+
 --[[
     Remote control over UDP, global scope.
 
@@ -30,6 +35,17 @@ local _ = require("gettext")
       diag                -> JSON describing which UI APIs exist
       help                -> command summary
 
+    Pairing is the one unauthenticated message the plugin accepts:
+
+      pair pt1 <64 hex chars>
+
+    It is honoured only while no key is stored, so it establishes the first
+    pairing but cannot silently replace an existing one. After that every
+    command may arrive as "pt1 <counter> <mac> <command>" (HMAC-SHA256 over
+    "pt1\n<counter>\n<command>"). With a key and the strict flag, unsigned
+    commands are refused; without strict they are logged and honoured, which
+    is what keeps a half-upgraded phone working.
+
     Screenshots go to the lab over HTTPS with a shared token, because the
     device has no Cloudflare Access credentials. The upload route (/shots*) is
     public for reads and token-gated for writes; see docs/protocol.md and
@@ -45,12 +61,19 @@ local MAX_HISTORY = 20
 local MAX_DOCUMENTS = 200
 local MAX_SCREENSHOTS = 200
 local DOCUMENTS_ROOT = "/mnt/us/documents"
+-- Out-of-order datagrams this far behind the high-water mark are still
+-- accepted, once. Older than that is indistinguishable from a replay.
+local COUNTER_WINDOW = 64
+-- The high-water mark is written to settings this many counters apart. One
+-- write per datagram would put a settings-file write on the poll loop; a gap
+-- of 32 bounds both the flash wear and the replay window across a crash.
+local COUNTER_PERSIST_DELTA = 32
 -- KOReader's data directory on a Kindle. Only a fallback: DataStorage knows
 -- the real one, and the screenshoter honours an explicit screenshot_dir.
 local DEFAULT_DATA_DIR = "/mnt/us/koreader"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-08-heartbeat1"
+local PLUGIN_VERSION = "2026-11-08-udauth1"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -68,6 +91,15 @@ local shared = {
     udp = nil,
     running = false,
     owner = nil,
+    -- Replay state is process-wide, like the socket: the reader and the file
+    -- manager can both instantiate the plugin but only one stream of counters
+    -- exists per source.
+    counterWindow = nil,
+    -- Highest counter seen, the value last written to settings, and the
+    -- persisted baseline each new source host starts from.
+    counterBase = nil,
+    counterPersisted = 0,
+    counterStart = nil,
 }
 
 -- Scheduled on UIManager, so it must never raise. Assigned below.
@@ -92,6 +124,59 @@ local function try(fn, default)
     end
     logger.warn("PageTurn: probe failed:", result)
     return default
+end
+
+-- ---------------------------------------------------------------- auth
+
+-- The key is stored as 64 hex characters, the same spelling the app uses, so
+-- the settings file is readable and a typo is caught by length/charset.
+local function authKeyHex()
+    local hex = G_reader_settings:readSetting("pageturn_udp_key")
+    if type(hex) ~= "string" or #hex ~= 64 or hex:find("[^%x]") then
+        return nil
+    end
+    return hex:lower()
+end
+
+local function authKey()
+    local hex = authKeyHex()
+    return hex and Udauth.hex_to_bytes(hex) or nil
+end
+
+local function strictEnabled()
+    return G_reader_settings:isTrue("pageturn_udp_strict")
+end
+
+-- High-water mark loaded once. The plugin writes it every
+-- COUNTER_PERSIST_DELTA accepted counters: after a crash at most that many
+-- already-accepted datagrams sit above the persisted mark and could be
+-- replayed, while the in-process window still refuses anything seen since the
+-- restart. Writing on every datagram would put a settings-file write on the
+-- poll loop, which is the wrong trade for a reading device.
+local function counterBase()
+    if shared.counterBase == nil then
+        local stored = tonumber(G_reader_settings:readSetting("pageturn_udp_counter")) or 0
+        shared.counterBase = stored
+        shared.counterPersisted = stored
+        -- A new source host starts from the persisted mark, not from the live
+        -- maximum some other host moved: hosts have independent counters.
+        shared.counterStart = stored
+    end
+    return shared.counterBase
+end
+
+local function resetAuthState()
+    shared.counterWindow = Udauth.new_counter_window(COUNTER_WINDOW)
+    shared.counterBase = 0
+    shared.counterPersisted = 0
+    shared.counterStart = 0
+end
+
+local function flushCounter()
+    if shared.counterBase and shared.counterBase > shared.counterPersisted then
+        G_reader_settings:saveSetting("pageturn_udp_counter", shared.counterBase)
+        shared.counterPersisted = shared.counterBase
+    end
 end
 
 local Device = nil
@@ -161,6 +246,79 @@ function PageTurn:init()
     end
 end
 
+-- Pairing is the one message that cannot carry a MAC, because there is no
+-- shared key yet. It is accepted only while no key is stored: that lets a
+-- fresh plugin pair in one step, while an attacker on the LAN cannot replace
+-- an existing pairing. The residual risk is a race during the first pairing,
+-- which is acceptable on a home LAN and is why the app reports the result.
+function PageTurn:pair(rest, host, port)
+    local hex = rest:match("^pt1%s+(%x+)$")
+    if not hex or #hex ~= 64 then
+        self:reply("error: pairing needs 64 hex characters", host, port)
+        return
+    end
+    if authKeyHex() then
+        logger.warn("PageTurn: pairing refused; a key is already stored")
+        self:reply("error: already paired", host, port)
+        return
+    end
+    G_reader_settings:saveSetting("pageturn_udp_key", hex:lower())
+    G_reader_settings:delSetting("pageturn_udp_counter")
+    resetAuthState()
+    logger.info("PageTurn: paired with", host)
+    self:reply("ok: paired", host, port)
+end
+
+-- Returns payload, error-reply, signed. Callers must not dispatch on the raw
+-- text: the payload is the only command that the MAC vouched for.
+function PageTurn:authenticate(text, host)
+    local key = authKey()
+    local envelope, malformed = Udauth.parse_envelope(text)
+    if envelope then
+        if not key then
+            logger.warn("PageTurn: signed command but no key is stored from", host)
+            return nil, "error: not paired"
+        end
+        local expected = Udauth.mac_hex(key, envelope.counter, envelope.payload)
+        if not Udauth.secure_equal(expected, envelope.mac) then
+            logger.warn("PageTurn: auth failed from", host, "counter", envelope.counter)
+            return nil, "error: auth failed"
+        end
+        if not shared.counterWindow then
+            shared.counterWindow = Udauth.new_counter_window(COUNTER_WINDOW)
+        end
+        counterBase()
+        local fresh, highest = Udauth.accept_counter(
+            shared.counterWindow, host, envelope.counter, shared.counterStart)
+        if not fresh then
+            logger.warn("PageTurn: replay rejected from", host, "counter", envelope.counter)
+            return nil, "error: auth replay"
+        end
+        if highest > counterBase() then
+            shared.counterBase = highest
+            if highest - shared.counterPersisted >= COUNTER_PERSIST_DELTA then
+                G_reader_settings:saveSetting("pageturn_udp_counter", highest)
+                shared.counterPersisted = highest
+            end
+        end
+        return envelope.payload, nil, true
+    end
+    if malformed then
+        -- A packet that claims to be pt1 but does not parse must never fall
+        -- through and be treated as a plain command.
+        logger.warn("PageTurn: malformed signed command from", host)
+        return nil, "error: auth malformed"
+    end
+    if key then
+        if strictEnabled() then
+            logger.warn("PageTurn: unsigned command rejected (strict) from", host)
+            return nil, "error: auth required"
+        end
+        logger.warn("PageTurn: unsigned command honoured (strict off) from", host)
+    end
+    return text, nil, false
+end
+
 function PageTurn:start()
     if shared.running then
         return
@@ -197,6 +355,7 @@ function PageTurn:stop()
         shared.udp = nil
     end
     shared.owner = nil
+    flushCounter()
     logger.info("PageTurn: stopped")
 end
 
@@ -616,7 +775,8 @@ function PageTurn:diagJson()
         '"reader_instance":%s,"reader_switchDocument":%s,"readhistory":%s,' ..
         '"input_hook":%s,"input_hook_subs":%d,"can_suspend":%s,"charging":%s,' ..
         '"suspend_timeout":%d,"pause_auto_suspend":%s,"keepalive":%s,' ..
-        '"has_frontlight":%s,"intensity":%s,"lfs":%s}',
+        '"has_frontlight":%s,"intensity":%s,"lfs":%s,' ..
+        '"auth":%s,"strict":%s,"auth_counter":%.0f}',
         jsonStr(PLUGIN_VERSION),
         jsonStr(ui and "yes" or "no"),
         jsonStr(ui and ui.name or ""),
@@ -634,7 +794,10 @@ function PageTurn:diagJson()
         tostring(keepalive),
         tostring(has_frontlight),
         intensity == "nil" and "null" or jsonStr(intensity),
-        jsonStr(lfsApiName()))
+        jsonStr(lfsApiName()),
+        jsonStr(authKeyHex() and "paired" or "unpaired"),
+        tostring(strictEnabled()),
+        counterBase())
 end
 
 -- Tries the reader first, then the file manager. Returns ok plus the name of
@@ -1161,7 +1324,26 @@ function PageTurn:handleCommand(raw, host, port)
     local text = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
     local cmd, rest = text:match("^(%S+)%s*(.*)$")
     cmd = (cmd or ""):lower()
-    logger.dbg("PageTurn: command", cmd, "from", host, port)
+
+    -- Pairing has to run before authentication: it is the message that has no
+    -- key to sign with yet. It only succeeds on an unpaired plugin.
+    if cmd == "pair" then
+        self:pair(rest, host, port)
+        return
+    end
+
+    local payload, authErr, signed = self:authenticate(text, host)
+    if not payload then
+        logger.warn("PageTurn: rejected", cmd, "from", host, "-", authErr)
+        self:reply(authErr, host, port)
+        return
+    end
+
+    -- From here on only the authenticated payload is parsed. An envelope's
+    -- outer "pt1" is never mistaken for a command.
+    cmd, rest = payload:match("^(%S+)%s*(.*)$")
+    cmd = (cmd or ""):lower()
+    logger.dbg("PageTurn: command", cmd, "from", host, port, signed and "signed" or "plain")
 
     if cmd == "ping" then
         self:reply("pong", host, port)
@@ -1347,6 +1529,41 @@ function PageTurn:addToMainMenu(menu_items)
                     if G_reader_settings:isTrue("pageturn_autostart") then
                         self:start()
                     end
+                end,
+            },
+            {
+                text_func = function()
+                    local hex = authKeyHex()
+                    if hex then
+                        return string.format(_("Paired phone (%s) - tap to forget"), hex:sub(1, 8))
+                    end
+                    return _("Not paired - pair from the app")
+                end,
+                callback = function()
+                    if not authKeyHex() then
+                        UIManager:show(InfoMessage:new{
+                            text = _("Open the app's settings and tap Pair this phone."),
+                        })
+                        return
+                    end
+                    G_reader_settings:delSetting("pageturn_udp_key")
+                    G_reader_settings:delSetting("pageturn_udp_counter")
+                    resetAuthState()
+                    UIManager:show(InfoMessage:new{
+                        text = _("Pairing forgotten. The phone must pair again."),
+                    })
+                end,
+            },
+            {
+                text = _("Require signed commands"),
+                checked_func = function()
+                    return strictEnabled()
+                end,
+                callback = function()
+                    -- Off by default: a plugin with a key and strict off still
+                    -- accepts an old phone, logging every unsigned packet, so a
+                    -- half-upgraded pair keeps reading.
+                    G_reader_settings:flipNilOrFalse("pageturn_udp_strict")
                 end,
             },
             {

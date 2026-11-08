@@ -1,7 +1,8 @@
 # PageTurner UDP protocol
 
-Plain text, UDP, no framing, no auth, LAN only. One port, one plugin, one
-listener for the whole KOReader session.
+Plain text, UDP, no framing, LAN only. One port, one plugin, one listener for
+the whole KOReader session. Commands can be HMAC-authenticated after pairing;
+see [Authentication](#authentication-optional).
 
 Default port **9099**.
 
@@ -28,13 +29,114 @@ Trailing whitespace is stripped, so `echo next | nc -u host 9099` works.
 A client sweeps the /24 by sending `ping` to every host on port 9099 and
 collecting `pong` replies.
 
+## Authentication (optional)
+
+Pairing gives the phone and the plugin a 32-byte shared key. After that a
+request may carry a counter and an HMAC-SHA256 over the command:
+
+```
+pt1 <counter> <64 hex chars of MAC> <command>
+```
+
+The MAC is computed over the UTF-8 bytes of
+
+```
+pt1
+<counter>
+<command>
+```
+
+Version, counter and command are all covered. The counter is inside the MAC so
+it cannot be edited to slip past the replay window, and the version is inside
+it so a future format cannot be replayed as this one.
+
+The plugin replies `error: auth failed`, `error: auth replay`,
+`error: auth required`, `error: not paired` or `error: auth malformed` and does
+not execute the payload. The app turns any of those into
+**"Kindle rejected the command — re-pair"** and stops its page, re-anchor and
+heartbeat loops instead of retrying.
+
+### Pairing
+
+The app generates the key and sends one unauthenticated message:
+
+```
+pair pt1 <64 hex chars>
+```
+
+This first message cannot be authenticated, because there is no shared key yet.
+The plugin accepts it **only while it stores no key**, so it can establish the
+first pairing but cannot silently replace an existing one. That leaves a race
+during the very first pairing on a shared LAN: an attacker present at that
+moment could pair instead of the phone. On a home reading device that is an
+acceptable tradeoff; the alternative is typing a 64-character secret on a
+Kindle keyboard, which is the friction this flow exists to remove. The app
+reports whether the plugin accepted the message.
+
+Re-pairing after a plugin reset works because the reset leaves no key. If the
+plugin still has a key, the PageTurn menu entry **"Paired phone (xxxxxxxx) —
+tap to forget"** clears it, and the app's **Pair this phone** button sends a new
+one. The same screen also has **Forget key on this phone** for the opposite
+case.
+
+### Replay window
+
+Counters are decimal and monotonic per source host. The plugin keeps a 64-wide
+sliding window: a datagram that overtook a newer one is accepted once, while a
+counter already seen or older than the window is `error: auth replay`. Replay
+is bounded by counter, not by timestamp, because the Kindle clock drifts and is
+often wrong after a suspend.
+
+The high-water mark is written to settings every 32 accepted counters and on
+plugin stop. After a plugin crash at most that gap of recent datagrams could be
+replayed before the persisted mark is passed again; the window still rejects
+anything already seen in the new process. This is a deliberate compromise
+between flash writes on the poll loop and reboot protection.
+
+### Strict mode and rollout
+
+Settings in `G_reader_settings`:
+
+| Key | Meaning |
+|---|---|
+| `pageturn_udp_key` | 64 hex characters, the pairing key |
+| `pageturn_udp_strict` | refuse unsigned datagrams when a key exists |
+| `pageturn_udp_counter` | persisted high-water mark |
+
+Strict mode is **off by default**, including after pairing. With a key and
+strict off, a signed packet is verified and an unsigned one is logged as
+`unsigned command honoured (strict off)` and still executed. That is what keeps
+a half-upgraded pair working: the new phone signs, an old phone keeps turning
+pages, and the log says which is which. Turning **Require signed commands** on
+in the PageTurn menu makes the plugin reject unsigned requests with
+`error: auth required`.
+
+A packet that starts with `pt1` but does not parse is never treated as a plain
+command; it is `error: auth malformed`.
+
+### Replies
+
+Replies stay plain text. They carry no authority: a forged reply can mislead
+the phone but cannot turn a page on the Kindle. Signing replies would need a
+second direction of state and a second replay window, and would not change what
+the device accepts.
+
+The key and counter live in `G_reader_settings`, which is the same trust domain
+as the plugin itself: anyone who can read that file already controls KOReader on
+the device. The key is not the `pageturn_share_token` used for screenshot
+uploads. That token authenticates an HTTPS upload to the lab and has nothing to
+do with UDP; the two are deliberately separate secrets.
+
+`diag` reports `"auth":"paired"|"unpaired"`, `"strict":true|false` and
+`"auth_counter":<n>` so a device can be checked without a cable.
+
 ## `status`
 
 ```json
 {"in_book":true,"book":"/mnt/us/documents/Calibre/x.epub",
  "title":"The Book","page":42,"pages":310,"percent":13,
  "battery":69,"charging":false,"light":0,"screen":"awake",
- "version":"2026-11-08-heartbeat1"}
+ "version":"2026-11-08-udauth1"}
 ```
 
 `in_book` is false and `book` empty when nothing is open. `battery` and `light`
@@ -232,6 +334,8 @@ suspended and the listener with it. The fix is to never get there.
 ## Server side
 
 `kindle/pageturn.koplugin/` — a single global plugin (`is_doc_only = false`).
+`main.lua` loads its sibling `udauth.lua` (the HMAC and replay window), so both
+files are part of the plugin; copying only `main.lua` leaves it unable to load.
 
 It was previously two plugins: a document-scoped page turner on 9099 and a
 global controller on 9098. They were merged because the document-scoped one
@@ -253,9 +357,15 @@ there terminates KOReader (this happened; see the task doc).
 
 ## Security
 
-None on the UDP side. Anyone on the LAN can turn pages, open a book, or list
-the library, and there is no pairing. Acceptable for a reading device on a home
-network; do not expose port 9099 to the internet.
+By default there is none on the UDP side: anyone on the LAN can turn pages,
+open a book, or list the library, and there is no pairing. Acceptable for a
+reading device on a home network; do not expose port 9099 to the internet.
+
+Pairing plus strict mode closes that: every request must then carry a valid
+HMAC and a counter newer than the plugin's window, so a second machine cannot
+forge a command or replay a captured one. The limits are stated above: the
+first pairing message is unauthenticated by nature, replies are not signed, and
+the replay high-water mark is persisted in batches.
 
 The screenshot upload is the one command that leaves the LAN. It is HTTPS with
 a shared token over the public host, as described under `share` above; the

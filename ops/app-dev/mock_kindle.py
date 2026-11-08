@@ -48,6 +48,25 @@ others keep working, which is how a sleeping Kindle looks to a single request.
 ``sleep``/``wake`` flip the reported screen state, and ``battery <n>`` changes
 the reported percentage, so the heartbeat can be driven without hardware.
 
+Auth
+----
+
+``--key HEX`` pairs the mock with a 32-byte key. It then verifies the same
+``pt1 <counter> <mac> <command>`` envelope as the plugin, rejects a wrong MAC
+with ``error: auth failed`` and a reused counter with ``error: auth replay``.
+``--strict`` also refuses unsigned commands; without it they are logged and
+honoured, matching the plugin's rollout mode. Pairing itself is accepted while
+the mock has no key:
+
+    python3 ops/app-dev/mock_kindle.py --demo-drift --key 000102...1f
+
+``--send COMMAND`` sends one datagram and prints the reply. With ``--key`` it is
+signed, and ``--counter`` is the value to sign, so the same command can be sent
+twice to demonstrate replay rejection:
+
+    python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key 000102...1f
+    python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key 000102...1f
+
 Examples
 --------
 
@@ -69,6 +88,8 @@ below, so extend it rather than forking this file.
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -84,6 +105,9 @@ DEMO_PAGES = 10
 DEMO_UNIT_SECONDS = 2.0
 DEMO_SAMPLE_RATE = 8000
 
+AUTH_PREFIX = "pt1"
+AUTH_WINDOW = 64
+
 
 class Step:
     """One scripted page: what status reports and what text returns."""
@@ -94,6 +118,36 @@ class Step:
         self.page = page
         self.pages = pages
         self.text = text
+
+
+def auth_envelope(key, counter, payload):
+    """The exact datagram the app sends for one authenticated request."""
+    body = f"{AUTH_PREFIX}\n{counter}\n{payload}".encode("utf-8")
+    mac = hmac.new(key, body, hashlib.sha256).hexdigest()
+    return f"{AUTH_PREFIX} {counter} {mac} {payload}"
+
+
+def parse_envelope(raw):
+    """Returns (envelope, None), (None, 'malformed') or (None, None).
+
+    The plugin takes the same three-way decision: a packet that claims to be
+    pt1 but does not parse never falls back to being a plain command.
+    """
+    if not raw.startswith(AUTH_PREFIX):
+        return None, None
+    if not raw.startswith(AUTH_PREFIX + " "):
+        return None, "malformed"
+    parts = raw.split(" ", 3)
+    if len(parts) != 4 or not parts[1].isdigit() or len(parts[2]) != 64:
+        return None, "malformed"
+    try:
+        bytes.fromhex(parts[2])
+    except ValueError:
+        return None, "malformed"
+    counter = int(parts[1])
+    if counter < 1 or counter >= 2 ** 53:
+        return None, "malformed"
+    return {"counter": counter, "mac": parts[2].lower(), "payload": parts[3]}, None
 
 
 def parse_script(path):
@@ -209,7 +263,8 @@ def write_fixtures(directory):
 
 class MockKindle:
     def __init__(self, steps, book, battery, light, title, version,
-                 charging=False, screen="awake", transcript=None):
+                 charging=False, screen="awake", transcript=None,
+                 key=None, strict=False):
         self.steps = steps
         self.book = book
         self.battery = battery
@@ -223,6 +278,54 @@ class MockKindle:
         self.transcript = transcript
         self.ended = False
         self.dropped = set()
+        self.key = bytes.fromhex(key) if key else None
+        self.strict = strict
+        # host -> {"highest": int, "seen": set()}
+        self.counters = {}
+
+    def describe(self, request):
+        envelope, _ = parse_envelope(request)
+        if envelope:
+            return f"pt1 {envelope['counter']} {envelope['payload']}"
+        return request
+
+    def accept_counter(self, host, counter):
+        state = self.counters.setdefault(host, {"highest": 0, "seen": set()})
+        if counter > state["highest"]:
+            state["highest"] = counter
+            state["seen"].add(counter)
+            cutoff = counter - AUTH_WINDOW
+            state["seen"] = {value for value in state["seen"] if value > cutoff}
+            return True
+        if counter <= state["highest"] - AUTH_WINDOW:
+            return False
+        if counter in state["seen"]:
+            return False
+        state["seen"].add(counter)
+        return True
+
+    def authenticate(self, command, host):
+        """Returns (payload, None), (None, reply), and whether it was signed."""
+        envelope, malformed = parse_envelope(command)
+        if envelope:
+            if self.key is None:
+                return None, "error: not paired", True
+            body = f"{AUTH_PREFIX}\n{envelope['counter']}\n{envelope['payload']}"
+            expected = hmac.new(self.key, body.encode("utf-8"),
+                                hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, envelope["mac"]):
+                return None, "error: auth failed", True
+            if not self.accept_counter(host, envelope["counter"]):
+                return None, "error: auth replay", True
+            return envelope["payload"], None, True
+        if malformed:
+            return None, "error: auth malformed", True
+        if self.key is not None:
+            if self.strict:
+                return None, "error: auth required", False
+            print(f"unsigned command honoured (strict off) from {host}",
+                  flush=True)
+        return command, None, False
 
     def current(self):
         return self.steps[self.index]
@@ -268,7 +371,35 @@ class MockKindle:
                 "text": text,
             }, ensure_ascii=False, separators=(",", ":"))
 
-    def command(self, raw):
+    def command(self, raw, host="client"):
+        command = raw.strip()
+        if not command:
+            return "error: empty command"
+        if command.split(None, 1)[0] == "pair":
+            pieces = command.split()
+            key = None
+            if len(pieces) == 3 and pieces[1] == AUTH_PREFIX and len(pieces[2]) == 64:
+                try:
+                    key = bytes.fromhex(pieces[2])
+                except ValueError:
+                    key = None
+            if key is None:
+                return "error: pairing needs 64 hex characters"
+            if self.key is not None:
+                print(f"pairing refused: already paired (from {host})", flush=True)
+                return "error: already paired"
+            self.key = key
+            self.counters.clear()
+            print(f"paired with {host} key {pieces[2][:8]}...", flush=True)
+            return "ok: paired"
+
+        payload, reply, signed = self.authenticate(command, host)
+        if payload is None:
+            print(f"auth rejected from {host}: {reply}", flush=True)
+            return reply
+        return self.dispatch(payload)
+
+    def dispatch(self, raw):
         command = raw.strip()
         if not command:
             return "error: empty command"
@@ -397,7 +528,8 @@ def serve(args):
     kindle = MockKindle(steps, book=args.book, battery=args.battery,
                         light=args.light, title=args.title,
                         version=args.version, charging=args.charging,
-                        screen=args.screen, transcript=args.transcript)
+                        screen=args.screen, transcript=args.transcript,
+                        key=args.key, strict=args.strict)
 
     if args.auto_advance_ms > 0:
         thread = threading.Thread(target=auto_advance,
@@ -415,20 +547,42 @@ def serve(args):
         while True:
             data, address = sock.recvfrom(65535)
             request = data.decode("utf-8", "replace")
-            reply = kindle.command(request)
+            reply = kindle.command(request, address[0])
             if reply is None:
                 if not args.quiet:
-                    print(f"{address[0]}:{address[1]}  {request.strip()!r} -> "
-                          f"(dropped)", flush=True)
+                    print(f"{address[0]}:{address[1]}  "
+                          f"{kindle.describe(request.strip())!r} -> (dropped)",
+                          flush=True)
                 kindle.append_transcript(request.strip(), "<dropped>")
                 continue
             if not args.quiet:
-                print(f"{address[0]}:{address[1]}  {request.strip()!r} -> "
-                      f"{reply[:120]!r}", flush=True)
+                print(f"{address[0]}:{address[1]}  "
+                      f"{kindle.describe(request.strip())!r} -> {reply[:120]!r}",
+                      flush=True)
             kindle.append_transcript(request.strip(), reply)
             sock.sendto(reply.encode("utf-8"), address)
     except KeyboardInterrupt:
         print("\nstopped", flush=True)
+    finally:
+        sock.close()
+
+
+def send_once(args):
+    """Send one datagram, signed when --key is given, and print the reply."""
+    key = bytes.fromhex(args.key) if args.key else None
+    wire = auth_envelope(key, args.counter, args.send) if key else args.send
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(args.timeout)
+    try:
+        sock.sendto(wire.encode("utf-8"), (args.host, args.port))
+        data, _ = sock.recvfrom(65535)
+        print(f"sent: {args.send!r} counter={args.counter} "
+              f"key={'set' if key else 'none'}")
+        print(f"reply: {data.decode('utf-8', 'replace').strip()}")
+    except socket.timeout:
+        print(f"sent: {args.send!r} counter={args.counter} "
+              f"key={'set' if key else 'none'}")
+        print("reply: <timeout>")
     finally:
         sock.close()
 
@@ -444,6 +598,18 @@ def main():
     parser.add_argument("--bind", default="0.0.0.0", help="address to bind (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"UDP port (default {DEFAULT_PORT})")
+    parser.add_argument("--key", metavar="HEX",
+                        help="32-byte pairing key as hex; enables HMAC verification")
+    parser.add_argument("--strict", action="store_true",
+                        help="with --key, refuse unsigned commands instead of honouring them")
+    parser.add_argument("--send", metavar="COMMAND",
+                        help="send one datagram to --host and print the reply, then exit")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="destination for --send (default 127.0.0.1)")
+    parser.add_argument("--counter", type=int, default=1,
+                        help="counter for --send; replay it to test rejection")
+    parser.add_argument("--timeout", type=float, default=2.0,
+                        help="reply timeout for --send in seconds")
     parser.add_argument("--book", default=DEFAULT_BOOK,
                         help="book path reported by status and text")
     parser.add_argument("--battery", type=int, default=100,
@@ -468,6 +634,9 @@ def main():
 
     if args.write_fixtures:
         write_fixtures(args.write_fixtures)
+        return
+    if args.send:
+        send_once(args)
         return
     try:
         serve(args)
