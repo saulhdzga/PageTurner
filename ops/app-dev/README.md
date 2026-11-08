@@ -98,7 +98,8 @@ is `exported="false"` and the shell gets a `Permission Denial`.
 `mock_kindle.py` answers the UDP protocol from a script, so the read-along
 screen can be driven with no Kindle. It is stdlib-only and speaks the same
 packets as `pageturn.koplugin`: `ping`, `next`, `prev`, `status`, `text`,
-plus `diag` for the heartbeat work.
+plus `diag` for the heartbeat work. `status` also carries the heartbeat fields
+`title`, `charging`, `screen` and `version`.
 
 Run it on the machine the emulator can reach. Inside `android-container`,
 `0.0.0.0` on port 9099 is reachable from the guest as **`10.0.2.2`** (the
@@ -135,6 +136,24 @@ Two commands are test controls, not part of the device protocol:
   chosen moment instead of waiting for the timer.
 - `drop <command>|none` stops answering one command while the rest keep
   working, which is how a sleeping Kindle looks to a single request.
+
+Three more drive the heartbeat:
+
+- `sleep` makes `status` report `"screen":"sleeping"` while still answering.
+  This is the pre-suspend window a real Kindle has; a truly suspended Kindle is
+  silent, which is what `drop status` models.
+- `wake` reports `"screen":"awake"` again.
+- `battery <n>` sets the reported percentage (`0..100`) without touching
+  playback, for the low-battery case.
+
+With the responder running, drive a session from another shell on the same
+container:
+
+```sh
+printf 'sleep\n' | nc -u -w1 127.0.0.1 9099
+printf 'wake\n'  | nc -u -w1 127.0.0.1 9099
+printf 'battery 8\n' | nc -u -w1 127.0.0.1 9099
+```
 
 `--transcript FILE` appends every request, reply and drop with a timestamp. A
 device session can be reviewed from that file the same way the app's logcat

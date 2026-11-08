@@ -21,7 +21,7 @@ local _ = require("gettext")
       ping                -> "pong"
       next / prev         -> "ok", or "error: no document"
       ok                  -> "ok" (no-op, kept for compatibility)
-      status              -> JSON: reading state, battery, frontlight
+      status              -> JSON: reading state, battery, screen, version
       list                -> JSON array of recent books (reading history)
       ls [path]           -> JSON array of installed documents
       open <path>         -> "ok:<api>" or "error: <reason>"
@@ -50,7 +50,7 @@ local DOCUMENTS_ROOT = "/mnt/us/documents"
 local DEFAULT_DATA_DIR = "/mnt/us/koreader"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-02-shots1"
+local PLUGIN_VERSION = "2026-11-08-heartbeat1"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -115,6 +115,34 @@ local function getReader()
         return instance
     end
     return nil
+end
+
+-- The title ReaderUI already cached when the book opened. getProps() re-reads
+-- the document's metadata, so it is only the fallback for the short window
+-- before ReaderReady, not the path a heartbeat takes.
+local function documentTitle(reader)
+    if not (reader and reader.document) then
+        return ""
+    end
+    local props = reader.doc_props
+    if type(props) == "table" then
+        local title = props.display_title
+        if type(title) ~= "string" or title == "" then
+            title = props.title
+        end
+        if type(title) == "string" and title ~= "" then
+            return title
+        end
+    end
+    local title = try(function() return reader.document:getProps().title end, nil)
+    if type(title) == "string" and title ~= "" then
+        return title
+    end
+    local file = reader.document.file
+    if type(file) == "string" then
+        return file:match("([^/]+)$") or file
+    end
+    return ""
 end
 
 local PageTurn = WidgetContainer:extend{
@@ -363,22 +391,45 @@ end
 
 function PageTurn:statusJson()
     local state = self:readingState()
+    local title = documentTitle(getReader())
     local battery = -1
+    local charging = false
     local light = -1
+    local screen = ""
     local device = getDevice()
     if device then
+        -- BasePowerD:getCapacity() caches the hardware read for 60 s, so a slow
+        -- heartbeat does not touch the battery gauge on every request.
         battery = try(function() return device:getPowerDevice():getCapacity() end, -1) or -1
+        charging = try(function()
+            local power = device:getPowerDevice()
+            -- A full battery on the charger is still external power, which is
+            -- what a reader means by "charging" and what a charger indicator
+            -- shows.
+            return (power:isCharging() or power:isCharged()) and true or false
+        end, false) and true or false
         light = try(function()
             if device:hasFrontlight() then
                 return device:getPowerDevice():getIntensity()
             end
             return -1
         end, -1) or -1
+        -- Device.screen_saver_mode is KOReader's awake/asleep flag: the generic
+        -- device defaults it to false, Screensaver:show()/close() set it, and
+        -- Kindle:intoScreenSaver()/outofScreenSaver() set it for the native
+        -- path. It is only observable until the device suspends; after that
+        -- the listener is suspended too and nothing answers.
+        local saver = try(function() return device.screen_saver_mode end, nil)
+        if saver ~= nil then
+            screen = saver and "sleeping" or "awake"
+        end
     end
     return string.format(
-        '{"in_book":%s,"book":%s,"page":%d,"pages":%d,"percent":%d,"battery":%d,"light":%d}',
-        tostring(state.in_book), jsonStr(state.book), state.page, state.pages,
-        state.percent, battery, light)
+        '{"in_book":%s,"book":%s,"title":%s,"page":%d,"pages":%d,"percent":%d,' ..
+        '"battery":%d,"charging":%s,"light":%d,"screen":%s,"version":%s}',
+        tostring(state.in_book), jsonStr(state.book), jsonStr(title),
+        state.page, state.pages, state.percent, battery, tostring(charging),
+        light, jsonStr(screen), jsonStr(PLUGIN_VERSION))
 end
 
 function PageTurn:listJson()

@@ -11,7 +11,7 @@ Default port **9099**.
 | `next` | `ok` / `error: no document` | advance one page |
 | `prev` | `ok` / `error: no document` | go back one page |
 | `ok` | `ok` | no-op, connectivity check |
-| `status` | JSON | reading state, battery, frontlight |
+| `status` | JSON | reading state, battery, frontlight, screen |
 | `text` | JSON | the text of the page on screen, for read-along |
 | `list` | JSON | up to 20 recent books (reading history) |
 | `ls [path]` | JSON | installed documents under `/mnt/us` |
@@ -32,11 +32,31 @@ collecting `pong` replies.
 
 ```json
 {"in_book":true,"book":"/mnt/us/documents/Calibre/x.epub",
- "page":42,"pages":310,"percent":13,"battery":69,"light":0}
+ "title":"The Book","page":42,"pages":310,"percent":13,
+ "battery":69,"charging":false,"light":0,"screen":"awake",
+ "version":"2026-11-08-heartbeat1"}
 ```
 
 `in_book` is false and `book` empty when nothing is open. `battery` and `light`
-are `-1` when the device cannot report them.
+are `-1` when the device cannot report them. `charging` means external power:
+actively charging or already full. `title` is the document metadata title,
+falling back to the file name. `version` is the plugin build, so a client can
+tell a heartbeat-capable plugin from an older one without a second request.
+
+`screen` is `"awake"` or `"sleeping"`, read from KOReader's
+`Device.screen_saver_mode` (the flag `Screensaver:show()`, `Screensaver:close()`
+and the Kindle's `intoScreenSaver`/`outofScreenSaver` maintain). It is only
+observable in the window between the screensaver appearing and the device
+actually suspending — 15 seconds by default on a Kindle. Once the device is
+suspended, KOReader and this listener are suspended with it, so a sleeping
+Kindle is also a silent Kindle. A client must therefore treat a `status`
+timeout as *no information*: it cannot tell sleep from a lost datagram, and
+only an explicit `"sleeping"` reply is a sleep signal. An old plugin omits
+`screen` entirely, which is neither state.
+
+The battery read is cached for 60 seconds inside KOReader's `BasePowerD`, so a
+slow heartbeat does not touch the battery gauge on every request; the page
+number is a cheap in-memory read.
 
 ## `text`
 
