@@ -106,6 +106,7 @@ EPUB and output paths — nothing else changes.
 ```
 generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
             [--jobs N] [--resume] [--data-dir DIR]
+            [--chapters A-B[,C-D...]] [--merge DIR[,DIR...]]
             [--qwen-ref PATH] [--qwen-ref-gain DB] [--qwen-model PATH_OR_ID]
             [--qwen-temperature T] [--qwen-subtalker-temperature T]
 ```
@@ -118,6 +119,8 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
 | `--voice` | Voice name, e.g. `es_ES-davefx-medium`. Default comes from the EPUB `dc:language`; the image bakes in one voice per supported language. Not valid with `qwen`. |
 | `--jobs` | Worker processes. Each worker loads its own copy of the voice. Default `1`; `4` is a good fit for the 8-core lab. Must be `1` with `qwen`. |
 | `--resume` | Reuse finished chapters from an earlier run in the same `--out`. |
+| `--chapters` | Render only these 1-based chapter ranges (`11-20`, `7`, `1-10,21-30`) and write `slice.json` instead of `audio.m4b`/`alignment.json`. |
+| `--merge` | Merge slice directories into one full audiobook in `--out`. Requires `--epub`; rejects gaps, overlaps and slices from another source/voice/reference. |
 | `--data-dir` | Directory holding `<voice>.onnx` and `<voice>.onnx.json`. Default `/voices`. |
 | `--qwen-ref` | Reference WAV to clone. Required by `--engine qwen`; its file stem becomes `voice.name` in `alignment.json`. |
 | `--qwen-ref-gain` | Gain in dB applied to the reference. Default measures the peak and lifts it to `-1 dBFS`; `0` keeps the level but still re-encodes to 24 kHz mono. |
@@ -138,12 +141,35 @@ sentence WAVs are present, because the sentence WAVs are what the timestamps
 are counted from. A work directory remembers the source EPUB hash and voice
 name and refuses to resume against a different book or voice.
 
+### Parallel chapter ranges
+
+Rendering is CPU-bound, so several containers can render disjoint chapter
+ranges of one book at once:
+
+```bash
+generate.py --epub book.epub --out /out/part-a --chapters 1-10
+generate.py --epub book.epub --out /out/part-b --chapters 11-20
+generate.py --epub book.epub --out /out/full  --merge /out/part-a,/out/part-b
+```
+
+A slice assigns unit indices over the whole book before filtering, so
+`unit_004821.wav` is the same sentence whether it was rendered alone or as
+part of the full book. It writes `slice.json` (source/voice identity, per-unit
+frame counts and relative paths) instead of the final artefacts.
+
+`--merge` orders the slices by chapter, refuses gaps, overlaps, duplicate
+units, and slices from a different EPUB digest, voice, engine or Qwen reference,
+then rebuilds `audio.m4b` and `alignment.json` with the same schema and the same
+timeline arithmetic as a whole-book run. It copies the sentence WAVs into the
+merge `--out`, so the result is self-contained and a re-run is idempotent.
+
 ## Output
 
 ```
 DIR/
   audio.m4b        AAC mono 32 kbps, chapter markers written from an FFMETADATA file
   alignment.json   sentence-level timings
+  slice.json       only with --chapters: the merge contract for this range
   work/
     units/chapter_0000/unit_000000.wav   one file per sentence
     chapters/chapter_0000.wav            per-chapter concatenation

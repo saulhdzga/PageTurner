@@ -40,6 +40,10 @@ import segment
 import timeline
 
 AUDIO_FILE = "audio.m4b"
+# A slice is a chapter range rendered on its own container. It writes this
+# manifest instead of audio.m4b/alignment.json so a merge can rebuild the full
+# book without re-synthesizing anything.
+SLICE_FILE = "slice.json"
 DEFAULT_DATA_DIR = "/voices"
 
 # A voice narrating the wrong language is not a wrong accent, it is nonsense:
@@ -300,6 +304,72 @@ def parse_temperature(text: str) -> float:
             f"invalid temperature {text!r}: expected 0 < value <= 1"
         )
     return value
+
+
+_CHAPTER_RANGE = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+def parse_chapter_ranges(text: str, chapter_count: int) -> list[int]:
+    """Parse --chapters into sorted, 0-based chapter indices.
+
+    The CLI is 1-based because that is how a human counts chapters; everything
+    downstream (work paths, alignment.json) uses the EPUB's 0-based index, so
+    the conversion happens here and nowhere else.
+
+    Overlapping ranges are rejected rather than deduplicated: a range that
+    names a chapter twice would make it ambiguous whether the slice rendered it
+    once or twice, and the merge relies on every unit index appearing in
+    exactly one slice.
+    """
+    if text is None or not text.strip():
+        _fail("--chapters is empty; expected N or A-B, e.g. 1-3 or 1-3,5")
+
+    selected: set[int] = set()
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            _fail(f"--chapters {text!r}: empty range")
+        match = _CHAPTER_RANGE.match(token)
+        if match is None:
+            _fail(f"--chapters {text!r}: {token!r} is not N or A-B")
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+        if start < 1 or end < 1:
+            _fail(
+                f"--chapters {text!r}: chapter numbers are 1-based, "
+                f"got {token!r}"
+            )
+        if start > end:
+            _fail(f"--chapters {text!r}: range {token!r} starts after it ends")
+        if end > chapter_count:
+            _fail(
+                f"--chapters {text!r}: chapter {end} does not exist; "
+                f"the book has {chapter_count}"
+            )
+        for number in range(start, end + 1):
+            if number in selected:
+                _fail(
+                    f"--chapters {text!r}: chapter {number} appears in more "
+                    "than one range"
+                )
+            selected.add(number)
+
+    return sorted(number - 1 for number in selected)
+
+
+def _compact_ranges(indices: list[int]) -> str:
+    """Render 0-based indices back as the 1-based A-B, C form the CLI takes."""
+    spans: list[tuple[int, int]] = []
+    for index in indices:
+        number = index + 1
+        if spans and number == spans[-1][1] + 1:
+            spans[-1] = (spans[-1][0], number)
+        else:
+            spans.append((number, number))
+    return ",".join(
+        str(start) if start == end else f"{start}-{end}"
+        for start, end in spans
+    )
 
 
 def qwen_voice_name(reference: Path) -> str:
@@ -891,6 +961,722 @@ def _write_m4b(
         raise RuntimeError(f"ffmpeg reported success but {target} is missing or empty")
 
 
+def _build_units(chapters: list[dict]) -> list[dict]:
+    """Every unit of the whole book, each with a global index.
+
+    Indices are assigned over ALL chapters before any slice filter is applied.
+    That is what makes unit_GGGGG.wav collide-free across containers and keeps
+    a slice traceable back to the same sentence in the whole-book alignment.
+    """
+    units: list[dict] = []
+    for chapter in chapters:
+        for unit in segment.split_chapter(chapter["paragraphs"]):
+            unit["chapter"] = chapter["index"]
+            unit["index"] = len(units)
+            units.append(unit)
+    return units
+
+
+def _build_plan(work: Path, chapters: list[dict], units: list[dict]) -> list[dict]:
+    """Group units into the per-chapter plan the synthesis loop consumes.
+
+    Units already carry their global index, so a slice plan uses exactly the
+    filenames a whole-book run would use for the same sentences.
+    """
+    plan: list[dict] = []
+    for chapter in chapters:
+        index = chapter["index"]
+        chapter_dir = work / "units" / f"chapter_{index:04d}"
+        chapter_dir.mkdir(parents=True, exist_ok=True)
+        chapter_units = [unit for unit in units if unit["chapter"] == index]
+        unit_paths = [
+            chapter_dir / f"unit_{unit['index']:05d}.wav"
+            for unit in chapter_units
+        ]
+        plan.append(
+            {
+                "index": index,
+                "title": chapter["title"],
+                "units": chapter_units,
+                "unit_paths": unit_paths,
+                "wav": work / "chapters" / f"chapter_{index:04d}.wav",
+            }
+        )
+    (work / "chapters").mkdir(parents=True, exist_ok=True)
+    return plan
+
+
+def _synthesize_plan(
+    plan: list[dict],
+    *,
+    resume: bool,
+    engine: str,
+    voice: str,
+    jobs: int,
+    model_path: Path | None,
+    qwen_reference: Path | None,
+    qwen_model: str,
+    qwen_lang: str,
+    language: str,
+    sampler: QwenSampler,
+) -> None:
+    """Synthesize every sentence WAV that is missing from a plan.
+
+    --resume treats a chapter as done only when its chapter WAV and all of its
+    sentence WAVs are present: the sentence WAVs are what the timings are
+    counted from, so reusing only the chapter WAV would leave nothing to count.
+    """
+    pending: list[tuple[str, str, int]] = []
+    for item in plan:
+        complete = item["wav"].is_file() and all(
+            path.is_file() for path in item["unit_paths"]
+        )
+        if resume and complete:
+            _log(f"[skip] chapter {item['index']}: {item['title']} (cached)")
+            continue
+        for unit, unit_path in zip(item["units"], item["unit_paths"]):
+            if resume and unit_path.is_file():
+                continue
+            # Normalise for the synthesiser only. unit["text"] is what
+            # alignment.json stores and what the app matches Kindle page text
+            # against, so it must stay byte-identical to the EPUB: normalising
+            # the stored text silently breaks read-along.
+            spoken = normalize.normalize(unit["text"], language)
+            # The original index travels with the job: it is what names the
+            # WAV file and what a cap failure must report, while the alignment
+            # renumbers the surviving units later.
+            pending.append((spoken, str(unit_path), unit["index"]))
+
+    if not pending:
+        return
+
+    _log(f"==> synthesizing {len(pending)} sentences with {jobs} job(s)")
+    if engine == "edge":
+        _edge_synthesize_all(
+            [(text, path) for text, path, _ in pending], voice, jobs
+        )
+        pending_jobs = []
+    elif engine == "qwen":
+        assert qwen_reference is not None
+        _qwen_synthesize_all(
+            pending, qwen_reference, qwen_model, qwen_lang, sampler
+        )
+        pending_jobs = []
+    else:
+        assert model_path is not None
+        pending_jobs = [
+            (text, path, str(model_path)) for text, path, _ in pending
+        ]
+    if engine == "piper" and jobs > 1 and len(pending_jobs) > 1:
+        # spawn, not fork: forking a process that already imported onnxruntime
+        # duplicates its thread pool state and hangs or crashes.
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
+            for done, _ in enumerate(
+                pool.map(_synthesize, pending_jobs, chunksize=4), 1
+            ):
+                if done % 25 == 0 or done == len(pending_jobs):
+                    _log(f"    {done}/{len(pending_jobs)}")
+    elif pending_jobs:
+        for done, job in enumerate(pending_jobs, 1):
+            _synthesize(job)
+            if done % 25 == 0 or done == len(pending_jobs):
+                _log(f"    {done}/{len(pending_jobs)}")
+
+
+def _concat_plan(plan: list[dict], *, force: bool = False) -> None:
+    """Splice each chapter's unit WAVs into its chapter WAV.
+
+    Existing chapter WAVs are kept unless forced, which is the historical
+    resume behaviour: without --resume, a rerun reuses whatever the previous
+    run already concatenated.
+    """
+    for item in plan:
+        missing = [path for path in item["unit_paths"] if not path.is_file()]
+        if missing:
+            _fail(
+                f"chapter {item['index']}: {len(missing)} sentence WAV "
+                "missing after synthesis"
+            )
+        if force or not item["wav"].is_file():
+            _concat_wavs(item["unit_paths"], item["wav"])
+
+
+def _write_silent_wav(target: Path, rate: int) -> None:
+    """Write a legal zero-frame WAV for a chapter with no surviving units.
+
+    The whole-book path always concatenates something for every chapter; a
+    chapter whose only sentences produced no audio still needs a file in the
+    m4b concat list so the chapter markers and the plan stay one-to-one.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(target.suffix + ".part")
+    with wave.open(str(partial), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+    os.replace(partial, target)
+
+
+def _measure_plan(plan: list[dict]) -> tuple[int, list[tuple[dict, Path, int]]]:
+    """Read every unit WAV once and enforce a single sample rate.
+
+    Returns (sample_rate, [(unit, path, frames), ...]) in plan order, which is
+    the reading order the alignment depends on.
+    """
+    sample_rate: int | None = None
+    measured: list[tuple[dict, Path, int]] = []
+    for item in plan:
+        for unit, unit_path in zip(item["units"], item["unit_paths"]):
+            count, rate = _frames(unit_path)
+            if sample_rate is None:
+                sample_rate = rate
+            elif rate != sample_rate:
+                _fail(
+                    f"{unit_path}: sample rate {rate} Hz differs from "
+                    f"{sample_rate} Hz; the voice changed mid-run"
+                )
+            measured.append((unit, unit_path, count))
+    if sample_rate is None:
+        _fail("no sentence WAVs to measure; nothing to assemble")
+    return sample_rate, measured
+
+
+def _assemble_book(
+    book: dict,
+    plan: list[dict],
+    *,
+    voice: str,
+    engine: str,
+    source_sha: str,
+    out_dir: Path,
+    work: Path,
+    expected_rate: int | None = None,
+) -> dict:
+    """frames -> timeline -> chapter entries -> audio.m4b + alignment.json.
+
+    Shared by the whole-book render and the merge so both produce the same
+    arithmetic and schema; the read-along client depends on sum(end - start)
+    matching the PCM the units actually contain.
+    """
+    sample_rate, measured = _measure_plan(plan)
+    if expected_rate is not None and sample_rate != expected_rate:
+        _fail(
+            f"unit WAVs are {sample_rate} Hz but the slices declare "
+            f"{expected_rate} Hz"
+        )
+
+    # A zero-frame WAV carries no audio. Keeping it would give two units the
+    # same start time, which breaks the strictly increasing alignment contract.
+    aligned_units: list[dict] = []
+    aligned_frames: list[int] = []
+    dropped = 0
+    for unit, _unit_path, count in measured:
+        if count > 0:
+            aligned_units.append(unit)
+            aligned_frames.append(count)
+        else:
+            dropped += 1
+    if dropped:
+        _log(
+            f"warning: dropped {dropped} sentence(s) that synthesized to "
+            "zero frames"
+        )
+    if not aligned_units:
+        _fail(
+            "every sentence synthesized to zero frames; check the voice "
+            "and data-dir"
+        )
+
+    times = timeline.unit_times(aligned_frames, sample_rate)
+    chapter_of = [unit["chapter"] for unit in aligned_units]
+    bounds = {
+        chapter: (start, end)
+        for chapter, start, end in timeline.chapter_bounds(times, chapter_of)
+    }
+
+    # Chapters with no synthesizable text still get an entry, collapsed onto the
+    # end of whatever came before, so chapter indices stay contiguous.
+    chapters = book["chapters"]
+    chapter_entries: list[dict] = []
+    previous_end = 0.0
+    for chapter in chapters:
+        start, end = bounds.get(chapter["index"], (previous_end, previous_end))
+        chapter_entries.append(
+            {
+                "index": chapter["index"],
+                "title": chapter["title"],
+                "start": start,
+                "end": end,
+            }
+        )
+        previous_end = end
+
+    duration = timeline.total_duration(times)
+    audio_path = out_dir / AUDIO_FILE
+    _write_m4b(
+        chapter_wavs=[item["wav"] for item in plan],
+        chapter_times=[
+            (entry["title"], entry["start"], entry["end"])
+            for entry in chapter_entries
+        ],
+        target=audio_path,
+        work=work,
+        rate=sample_rate,
+        title=book["title"],
+        author=book["author"],
+    )
+
+    alignment = {
+        "schema": 1,
+        "book": {
+            "title": book["title"],
+            "author": book["author"],
+            "language": book["language"],
+            "source_sha256": source_sha,
+        },
+        "voice": {
+            "name": voice,
+            "engine": engine,
+            "sample_rate": sample_rate,
+        },
+        "audio": {"file": AUDIO_FILE, "duration": duration},
+        "chapters": chapter_entries,
+        "units": [
+            {
+                # `index` is positional after zero-frame units are dropped.
+                # `source_index` is the pre-drop number that names the WAV
+                # (unit_<source_index>.wav), so the app can re-render a unit it
+                # reported without guessing the offset; on the shipped Daemon
+                # render the two diverge by 6 from chapter 38 onward.
+                "index": position,
+                "source_index": unit["index"],
+                "chapter": unit["chapter"],
+                "paragraph": unit["paragraph"],
+                "sentence": unit["sentence"],
+                "text": unit["text"],
+                "start": start,
+                "end": end,
+            }
+            for position, (unit, (start, end)) in enumerate(
+                zip(aligned_units, times)
+            )
+        ],
+    }
+    (out_dir / "alignment.json").write_text(
+        json.dumps(alignment, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    _log(
+        f"==> wrote {audio_path} ({duration:.3f} s of source audio, "
+        f"{len(alignment['units'])} aligned sentences)"
+    )
+    return alignment
+
+
+def _write_slice(
+    out_dir: Path,
+    plan: list[dict],
+    *,
+    source_sha: str,
+    qwen_ref_sha: str | None,
+    voice: str,
+    engine: str,
+    book: dict,
+) -> dict:
+    """Write slice.json, the contract a merge container consumes.
+
+    It records the source/voice identity so merge can refuse slices from a
+    different book or narrator, plus one row per surviving unit with its global
+    index, relative path and frame count. Zero-frame units are omitted exactly
+    as the whole-book alignment omits them.
+    """
+    sample_rate, measured = _measure_plan(plan)
+    frames_by_chapter: dict[int, int] = {item["index"]: 0 for item in plan}
+    for unit, _path, count in measured:
+        frames_by_chapter[unit["chapter"]] += count
+
+    aligned = [
+        (unit, path, count)
+        for unit, path, count in measured
+        if count > 0
+    ]
+    dropped = len(measured) - len(aligned)
+    if dropped:
+        _log(
+            f"warning: dropped {dropped} sentence(s) that synthesized to "
+            "zero frames"
+        )
+    if not aligned:
+        _fail(
+            "every sentence synthesized to zero frames; check the voice "
+            "and data-dir"
+        )
+
+    payload = {
+        "schema": 1,
+        "source_sha256": source_sha,
+        "qwen_ref_sha256": qwen_ref_sha,
+        "voice": {
+            "name": voice,
+            "engine": engine,
+            "sample_rate": sample_rate,
+        },
+        "book": {
+            "title": book["title"],
+            "author": book["author"],
+            "language": book["language"],
+        },
+        "chapters": [
+            {
+                "index": item["index"],
+                "title": item["title"],
+                "frame_count": frames_by_chapter[item["index"]],
+            }
+            for item in plan
+        ],
+        "units": [
+            {
+                "index": unit["index"],
+                "chapter": unit["chapter"],
+                "paragraph": unit["paragraph"],
+                "sentence": unit["sentence"],
+                "text": unit["text"],
+                "path": str(path.relative_to(out_dir)),
+                "frames": count,
+            }
+            for unit, path, count in aligned
+        ],
+    }
+    (out_dir / SLICE_FILE).write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    _log(
+        f"==> wrote {out_dir / SLICE_FILE} ({len(aligned)} units, "
+        f"{sum(frames_by_chapter.values())} frames)"
+    )
+    return payload
+
+
+def _load_slices(directories: list[Path]) -> list[tuple[Path, dict]]:
+    """Read every slice.json, failing on anything merge cannot trust."""
+    loaded: list[tuple[Path, dict]] = []
+    for directory in directories:
+        path = directory / SLICE_FILE
+        if not path.is_file():
+            _fail(
+                f"{directory}: no {SLICE_FILE}; is that a --chapters slice "
+                "output?"
+            )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _fail(f"{path}: not readable slice metadata ({exc})")
+        if data.get("schema") != 1:
+            _fail(
+                f"{path}: unsupported schema {data.get('schema')!r}; "
+                "this merge understands schema 1"
+            )
+        loaded.append((directory, data))
+    return loaded
+
+
+def _qa_gate(args: argparse.Namespace, out_dir: Path, work: Path) -> bool:
+    """Write qa.json and apply --qa-strict to a finished render.
+
+    Called only once alignment.json exists. Slice mode has no alignment, so it
+    never reaches this; a merge does, because it rebuilds a full book.
+
+    Returns False when the strict gate rejects the render.
+    """
+    if not (args.qa or args.qa_strict):
+        return True
+    # Imported here rather than at module scope so a normal render does not
+    # pay for (or depend on) the QA module, which is optional tooling.
+    import qa
+
+    _log("==> checking the render for likely defects")
+    qa_report = qa.analyse(out_dir / "alignment.json", work / "units")
+    qa.write_report(qa_report, out_dir / "qa.json")
+    summary = qa_report["summary"]
+    _log(
+        f"==> qa: {summary['flagged_units']}/{qa_report['units']} units flagged "
+        f"({summary['flag_entries']} entries); qa.json written"
+    )
+    if args.qa_strict and summary["flagged_units"] > 0:
+        _log(
+            f"error: QA gate flagged {summary['flagged_units']} unit(s); "
+            "refusing to publish a render with --qa-strict"
+        )
+        return False
+    return True
+
+
+def _merge(args: argparse.Namespace, epub_path: Path) -> int:
+    """Rebuild full-book artefacts from disjoint chapter slices.
+
+    Every slice was rendered by another container from the same EPUB and voice,
+    and records the global unit indices it produced. Merge re-orders those rows
+    by index, copies the WAVs into the target's own work tree, and then runs
+    the same assemble step as a whole-book render, so the result is structurally
+    identical to a single-container run.
+    """
+    qwen_ref_sha: str | None = None
+    if args.qwen_ref is not None:
+        qwen_ref = Path(args.qwen_ref)
+        if not qwen_ref.is_file():
+            _fail(f"reference WAV not found: {qwen_ref}")
+        qwen_ref_sha = _sha256(qwen_ref)
+
+    source_sha = _sha256(epub_path)
+    try:
+        book = epub_text.read_epub(str(epub_path))
+    except epub_text.EpubError as exc:
+        _fail(str(exc))
+    chapters = book["chapters"]
+
+    directories = [
+        Path(part.strip()) for part in args.merge.split(",") if part.strip()
+    ]
+    if not directories:
+        _fail("--merge needs at least one slice directory")
+    for directory in directories:
+        if not directory.is_dir():
+            _fail(f"slice directory not found: {directory}")
+    slices = _load_slices(directories)
+
+    reference_dir, reference = slices[0]
+    voice = reference["voice"]["name"]
+    engine = reference["voice"]["engine"]
+    sample_rate = int(reference["voice"]["sample_rate"])
+    reference_qwen = reference.get("qwen_ref_sha256")
+
+    if args.voice is not None and args.voice != voice:
+        _fail(
+            f"--voice {args.voice!r} does not match the slices' voice "
+            f"{voice!r} ({reference_dir})"
+        )
+
+    for directory, data in slices[1:]:
+        if data["source_sha256"] != source_sha:
+            _fail(
+                f"{directory}: slice was built from EPUB sha "
+                f"{data['source_sha256'][:12]}, but {epub_path} is "
+                f"{source_sha[:12]}"
+            )
+        if data["voice"]["name"] != voice:
+            _fail(
+                f"{directory}: voice {data['voice']['name']!r} differs from "
+                f"{reference_dir}'s {voice!r}"
+            )
+        if data["voice"]["engine"] != engine:
+            _fail(
+                f"{directory}: engine {data['voice']['engine']!r} differs "
+                f"from {reference_dir}'s {engine!r}"
+            )
+        if data.get("qwen_ref_sha256") != reference_qwen:
+            _fail(
+                f"{directory}: reference hash "
+                f"{str(data.get('qwen_ref_sha256'))[:12]} differs from "
+                f"{reference_dir}'s {str(reference_qwen)[:12]}"
+            )
+
+    # The first slice is not in slices[1:], so check it against the current
+    # EPUB separately; the loop above catches the rest.
+    if reference["source_sha256"] != source_sha:
+        _fail(
+            f"{reference_dir}: slice was built from EPUB sha "
+            f"{reference['source_sha256'][:12]}, but {epub_path} is "
+            f"{source_sha[:12]}"
+        )
+
+    if engine == "qwen":
+        if qwen_ref_sha is None:
+            _fail("merging qwen slices needs --qwen-ref to verify the reference")
+        if reference_qwen != qwen_ref_sha:
+            _fail(
+                f"{reference_dir}: slice was cloned from reference "
+                f"{str(reference_qwen)[:12]}, but --qwen-ref is "
+                f"{qwen_ref_sha[:12]}"
+            )
+    elif args.qwen_ref is not None:
+        _fail(f"--qwen-ref only applies to qwen slices, not {engine}")
+    elif reference_qwen is not None:
+        _fail(
+            f"{reference_dir}: a {engine} slice must not record a qwen "
+            "reference hash"
+        )
+
+    covered: dict[int, Path] = {}
+    for directory, data in slices:
+        for entry in data["chapters"]:
+            index = entry["index"]
+            if index in covered:
+                _fail(
+                    f"chapter {index} is covered by both {covered[index]} "
+                    f"and {directory}"
+                )
+            if index < 0 or index >= len(chapters):
+                _fail(f"{directory}: chapter {index} is not in {epub_path}")
+            covered[index] = directory
+    missing = [
+        chapter["index"]
+        for chapter in chapters
+        if chapter["index"] not in covered
+    ]
+    if missing:
+        _fail(
+            "slices do not cover every chapter; missing "
+            + ", ".join(str(index) for index in missing)
+        )
+
+    units_by_index: dict[int, tuple[Path, dict]] = {}
+    for directory, data in slices:
+        chapter_indices = {entry["index"] for entry in data["chapters"]}
+        for unit in data["units"]:
+            index = unit["index"]
+            if index in units_by_index:
+                _fail(
+                    f"unit {index} appears in both "
+                    f"{units_by_index[index][0]} and {directory}"
+                )
+            if unit["chapter"] not in chapter_indices:
+                _fail(
+                    f"{directory}: unit {index} names chapter "
+                    f"{unit['chapter']}, which this slice does not cover"
+                )
+            units_by_index[index] = (directory, unit)
+    if not units_by_index:
+        _fail("no unit WAVs in the slices; nothing to merge")
+
+    grouped: dict[int, list[tuple[Path, dict]]] = {
+        chapter["index"]: [] for chapter in chapters
+    }
+    for index in sorted(units_by_index):
+        directory, unit = units_by_index[index]
+        grouped[unit["chapter"]].append((directory, unit))
+
+    out_dir = Path(args.out)
+    work = out_dir / "work"
+    work.mkdir(parents=True, exist_ok=True)
+
+    # A slice's own work/source.json records the identity it was rendered with
+    # (normaliser and sampler included). Carry it into the merged manifest so a
+    # later --resume cannot mix two normalisers or two samplers in one book.
+    slice_manifests: list[dict] = []
+    for directory, _data in slices:
+        path = directory / "work" / "source.json"
+        if not path.is_file():
+            continue
+        try:
+            slice_manifests.append(json.loads(path.read_text(encoding="utf-8")))
+        except json.JSONDecodeError:
+            _fail(f"{path}: not readable source metadata")
+    if slice_manifests:
+        first = slice_manifests[0]
+        for entry in slice_manifests[1:]:
+            for key in (
+                "normalizer",
+                "qwen_temperature",
+                "qwen_subtalker_temperature",
+            ):
+                if entry.get(key) != first.get(key):
+                    _fail(
+                        f"slice manifests disagree on {key}: "
+                        f"{entry.get(key)!r} versus {first.get(key)!r}; "
+                        "the slices were rendered with different text or "
+                        "samplers"
+                    )
+
+    sampler = QwenSampler(
+        temperature=args.qwen_temperature,
+        subtalker_temperature=args.qwen_subtalker_temperature,
+    )
+    normalizer_version = normalize.VERSION
+    if slice_manifests:
+        first = slice_manifests[0]
+        normalizer_version = int(first.get("normalizer", normalizer_version))
+        sampler = QwenSampler(
+            temperature=first.get("qwen_temperature", sampler.temperature),
+            subtalker_temperature=first.get(
+                "qwen_subtalker_temperature", sampler.subtalker_temperature
+            ),
+        )
+
+    _check_source(
+        work,
+        source_sha,
+        voice,
+        engine,
+        False,
+        qwen_ref_sha,
+        normalizer_version,
+        sampler,
+    )
+
+    plan: list[dict] = []
+    for chapter in chapters:
+        index = chapter["index"]
+        chapter_dir = work / "units" / f"chapter_{index:04d}"
+        chapter_dir.mkdir(parents=True, exist_ok=True)
+        chapter_units: list[dict] = []
+        unit_paths: list[Path] = []
+        for directory, unit in grouped[index]:
+            source = (directory / unit["path"]).resolve()
+            root = directory.resolve()
+            if root != source and root not in source.parents:
+                _fail(
+                    f"{directory}: unit {unit['index']} path "
+                    f"{unit['path']!r} escapes the slice directory"
+                )
+            if not source.is_file():
+                _fail(
+                    f"{directory}: unit {unit['index']} WAV is missing at "
+                    f"{unit['path']}"
+                )
+            target = chapter_dir / f"unit_{unit['index']:05d}.wav"
+            if source != target.resolve():
+                shutil.copy2(source, target)
+            chapter_units.append(unit)
+            unit_paths.append(target)
+        plan.append(
+            {
+                "index": index,
+                "title": chapter["title"],
+                "units": chapter_units,
+                "unit_paths": unit_paths,
+                "wav": work / "chapters" / f"chapter_{index:04d}.wav",
+            }
+        )
+    (work / "chapters").mkdir(parents=True, exist_ok=True)
+
+    for item in plan:
+        if item["unit_paths"]:
+            _concat_wavs(item["unit_paths"], item["wav"])
+        else:
+            _write_silent_wav(item["wav"], sample_rate)
+
+    _log(
+        f"==> merging {len(slices)} slice(s), {len(units_by_index)} units, "
+        f"{len(chapters)} chapters"
+    )
+    _assemble_book(
+        book,
+        plan,
+        voice=voice,
+        engine=engine,
+        source_sha=source_sha,
+        out_dir=out_dir,
+        work=work,
+        expected_rate=sample_rate,
+    )
+    if not _qa_gate(args, out_dir, work):
+        return 1
+    return 0
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate a chaptered M4B audiobook from an EPUB.",
@@ -980,6 +1766,24 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help=(
             "run the QA gate (implies --qa) and exit non-zero if any unit is "
             "flagged, so a batch render can refuse to publish"
+        ),
+    )
+    parser.add_argument(
+        "--chapters",
+        default=None,
+        metavar="A-B[,C-D...]",
+        help=(
+            "render only these 1-based chapter ranges and write slice.json "
+            "instead of audio.m4b (e.g. 1-10,21-30)"
+        ),
+    )
+    parser.add_argument(
+        "--merge",
+        default=None,
+        metavar="DIR[,DIR...]",
+        help=(
+            "merge slice directories into a full audiobook in --out; "
+            "--epub is required"
         ),
     )
     parser.add_argument(
@@ -1089,6 +1893,15 @@ def main(argv: list[str] | None = None) -> int:
     epub_path = Path(args.epub)
     if not epub_path.is_file():
         _fail(f"EPUB not found: {epub_path}")
+
+    if args.merge is not None:
+        if args.chapters is not None:
+            _fail(
+                "--chapters and --merge cannot be combined; merge takes "
+                "complete slices"
+            )
+        return _merge(args, epub_path)
+
     if args.jobs < 1:
         _fail(f"--jobs must be at least 1, got {args.jobs}")
     check_engine_args(args.engine, args.voice, args.qwen_ref, args.jobs)
@@ -1159,214 +1972,85 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"==> reference ready: {QWEN_SAMPLE_RATE} Hz mono ({gain:+.1f} dB)")
 
     chapters = book["chapters"]
-    units: list[dict] = []
-    for chapter in chapters:
-        for unit in segment.split_chapter(chapter["paragraphs"]):
-            unit["chapter"] = chapter["index"]
-            unit["index"] = len(units)
-            units.append(unit)
-    if not units:
+    # Global indices first, selection second: a slice must use the same
+    # unit_GGGGG.wav name for a sentence as the whole-book render would.
+    all_units = _build_units(chapters)
+    if not all_units:
         _fail(f"{epub_path}: no sentences extracted; nothing to synthesize")
 
+    selected: list[int] | None = None
+    render_chapters = chapters
+    units = all_units
+    if args.chapters is not None:
+        selected = parse_chapter_ranges(args.chapters, len(chapters))
+        selected_set = set(selected)
+        render_chapters = [
+            chapter for chapter in chapters if chapter["index"] in selected_set
+        ]
+        units = [
+            unit for unit in all_units if unit["chapter"] in selected_set
+        ]
+        if not units:
+            _fail(
+                f"--chapters {args.chapters!r}: the selected chapters contain no "
+                "sentences"
+            )
+
     _log(
-        f"==> {book['title']!r}: {len(chapters)} chapters, {len(units)} sentences, "
-        f"voice {voice} ({args.engine})"
+        f"==> {book['title']!r}: {len(chapters)} chapters, "
+        f"{len(all_units)} sentences, voice {voice} ({args.engine})"
     )
-
-    # Per-chapter plan: the chapter WAV plus the sentence WAVs it is built from.
-    plan: list[dict] = []
-    for chapter in chapters:
-        index = chapter["index"]
-        chapter_dir = work / "units" / f"chapter_{index:04d}"
-        chapter_dir.mkdir(parents=True, exist_ok=True)
-        chapter_units = [unit for unit in units if unit["chapter"] == index]
-        unit_paths = [chapter_dir / f"unit_{unit['index']:05d}.wav" for unit in chapter_units]
-        plan.append(
-            {
-                "index": index,
-                "title": chapter["title"],
-                "units": chapter_units,
-                "unit_paths": unit_paths,
-                "wav": work / "chapters" / f"chapter_{index:04d}.wav",
-            }
-        )
-    (work / "chapters").mkdir(parents=True, exist_ok=True)
-
-    # --resume: a chapter with its WAV and all sentence WAVs present is done.
-    # The sentence WAVs are the source of the timings, so both are required;
-    # reusing a chapter WAV alone would leave nothing to count frames from.
-    pending: list[tuple[str, str, int]] = []
-    for item in plan:
-        complete = item["wav"].is_file() and all(p.is_file() for p in item["unit_paths"])
-        if args.resume and complete:
-            _log(f"[skip] chapter {item['index']}: {item['title']} (cached)")
-            continue
-        for unit, unit_path in zip(item["units"], item["unit_paths"]):
-            if args.resume and unit_path.is_file():
-                continue
-            # Normalise for the synthesiser only. unit["text"] is what
-            # alignment.json stores and what the app matches Kindle page text
-            # against, so it must stay byte-identical to the EPUB: normalising
-            # the stored text silently breaks read-along.
-            spoken = normalize.normalize(unit["text"], book["language"])
-            # The original index travels with the job: it is what names the
-            # WAV file and what a cap failure must report, while the alignment
-            # renumbers the surviving units later.
-            pending.append((spoken, str(unit_path), unit["index"]))
-
-    if pending:
-        _log(f"==> synthesizing {len(pending)} sentences with {args.jobs} job(s)")
-        if args.engine == "edge":
-            _edge_synthesize_all(
-                [(text, path) for text, path, _ in pending], voice, args.jobs
-            )
-            pending_jobs = []
-        elif args.engine == "qwen":
-            assert qwen_reference is not None
-            _qwen_synthesize_all(
-                pending, qwen_reference, args.qwen_model, qwen_lang, sampler
-            )
-            pending_jobs = []
-        else:
-            pending_jobs = [
-                (text, path, str(model_path)) for text, path, _ in pending
-            ]
-        if args.engine == "piper" and args.jobs > 1 and len(pending_jobs) > 1:
-            # spawn, not fork: forking a process that already imported
-            # onnxruntime duplicates its thread pool state and hangs or crashes.
-            context = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=args.jobs, mp_context=context) as pool:
-                for done, _ in enumerate(pool.map(_synthesize, pending_jobs, chunksize=4), 1):
-                    if done % 25 == 0 or done == len(pending_jobs):
-                        _log(f"    {done}/{len(pending_jobs)}")
-        elif pending_jobs:
-            for done, job in enumerate(pending_jobs, 1):
-                _synthesize(job)
-                if done % 25 == 0 or done == len(pending_jobs):
-                    _log(f"    {done}/{len(pending_jobs)}")
-
-    for item in plan:
-        missing = [p for p in item["unit_paths"] if not p.is_file()]
-        if missing:
-            _fail(f"chapter {item['index']}: {len(missing)} sentence WAV missing after synthesis")
-        if not item["wav"].is_file():
-            _concat_wavs(item["unit_paths"], item["wav"])
-
-    frame_counts: list[int] = []
-    sample_rate: int | None = None
-    for item in plan:
-        for unit_path in item["unit_paths"]:
-            count, rate = _frames(unit_path)
-            if sample_rate is None:
-                sample_rate = rate
-            elif rate != sample_rate:
-                _fail(
-                    f"{unit_path}: sample rate {rate} Hz differs from {sample_rate} Hz; "
-                    "the voice changed mid-run"
-                )
-            frame_counts.append(count)
-    assert sample_rate is not None
-
-    # A zero-frame WAV carries no audio. Keeping it would give two units the
-    # same start time, which breaks the strictly increasing alignment contract.
-    aligned_units: list[dict] = []
-    dropped = 0
-    for unit, count in zip(units, frame_counts):
-        if count > 0:
-            aligned_units.append(unit)
-        else:
-            dropped += 1
-    if dropped:
-        _log(f"warning: dropped {dropped} sentence(s) that synthesized to zero frames")
-    if not aligned_units:
-        _fail("every sentence synthesized to zero frames; check the voice and data-dir")
-
-    aligned_frames = [count for count in frame_counts if count > 0]
-    times = timeline.unit_times(aligned_frames, sample_rate)
-    chapter_of = [unit["chapter"] for unit in aligned_units]
-    bounds = {chapter: (start, end) for chapter, start, end in timeline.chapter_bounds(times, chapter_of)}
-
-    # Chapters with no synthesizable text still get an entry, collapsed onto the
-    # end of whatever came before, so chapter indices stay contiguous.
-    chapter_entries: list[dict] = []
-    previous_end = 0.0
-    for chapter in chapters:
-        start, end = bounds.get(chapter["index"], (previous_end, previous_end))
-        chapter_entries.append(
-            {"index": chapter["index"], "title": chapter["title"], "start": start, "end": end}
-        )
-        previous_end = end
-
-    duration = timeline.total_duration(times)
-    audio_path = out_dir / AUDIO_FILE
-    _write_m4b(
-        chapter_wavs=[item["wav"] for item in plan],
-        chapter_times=[(entry["title"], entry["start"], entry["end"]) for entry in chapter_entries],
-        target=audio_path,
-        work=work,
-        rate=sample_rate,
-        title=book["title"],
-        author=book["author"],
-    )
-
-    alignment = {
-        "schema": 1,
-        "book": {
-            "title": book["title"],
-            "author": book["author"],
-            "language": book["language"],
-            "source_sha256": source_sha,
-        },
-        "voice": {"name": voice, "engine": args.engine, "sample_rate": sample_rate},
-        "audio": {"file": AUDIO_FILE, "duration": duration},
-        "chapters": chapter_entries,
-        "units": [
-            {
-                # `index` is positional after zero-frame units are dropped.
-                # `source_index` is the pre-drop number that names the WAV
-                # (unit_<source_index>.wav), so the app can re-render a unit it
-                # reported without guessing the offset; on the shipped Daemon
-                # render the two diverge by 6 from chapter 38 onward.
-                "index": position,
-                "source_index": unit["index"],
-                "chapter": unit["chapter"],
-                "paragraph": unit["paragraph"],
-                "sentence": unit["sentence"],
-                "text": unit["text"],
-                "start": start,
-                "end": end,
-            }
-            for position, (unit, (start, end)) in enumerate(zip(aligned_units, times))
-        ],
-    }
-    (out_dir / "alignment.json").write_text(
-        json.dumps(alignment, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-
-    if args.qa or args.qa_strict:
-        # Imported here rather than at module scope so a normal render does not
-        # pay for (or depend on) the QA module, which is optional tooling.
-        import qa
-
-        _log("==> checking the render for likely defects")
-        qa_report = qa.analyse(out_dir / "alignment.json", work / "units")
-        qa.write_report(qa_report, out_dir / "qa.json")
-        summary = qa_report["summary"]
+    if selected is not None:
         _log(
-            f"==> qa: {summary['flagged_units']}/{qa_report['units']} units flagged "
-            f"({summary['flag_entries']} entries); qa.json written"
+            f"==> slice: chapters {_compact_ranges(selected)} of "
+            f"{len(chapters)} (units {units[0]['index']}-{units[-1]['index']})"
         )
-        if args.qa_strict and summary["flagged_units"] > 0:
-            _log(
-                f"error: QA gate flagged {summary['flagged_units']} unit(s); "
-                "refusing to publish a render with --qa-strict"
-            )
-            return 1
 
-    _log(
-        f"==> wrote {audio_path} ({duration:.3f} s of source audio, "
-        f"{len(alignment['units'])} aligned sentences)"
+    plan = _build_plan(work, render_chapters, units)
+
+    _synthesize_plan(
+        plan,
+        resume=args.resume,
+        engine=args.engine,
+        voice=voice,
+        jobs=args.jobs,
+        model_path=model_path,
+        qwen_reference=qwen_reference,
+        qwen_model=args.qwen_model,
+        qwen_lang=qwen_lang,
+        language=book["language"],
+        sampler=sampler,
     )
+    _concat_plan(plan)
+
+    if selected is not None:
+        if args.qa or args.qa_strict:
+            _log(
+                "warning: --qa needs a full-book alignment.json; a slice "
+                "skips the QA gate"
+            )
+        _write_slice(
+            out_dir,
+            plan,
+            source_sha=source_sha,
+            qwen_ref_sha=qwen_ref_sha,
+            voice=voice,
+            engine=args.engine,
+            book=book,
+        )
+        return 0
+
+    _assemble_book(
+        book,
+        plan,
+        voice=voice,
+        engine=args.engine,
+        source_sha=source_sha,
+        out_dir=out_dir,
+        work=work,
+    )
+    if not _qa_gate(args, out_dir, work):
+        return 1
     return 0
 
 
