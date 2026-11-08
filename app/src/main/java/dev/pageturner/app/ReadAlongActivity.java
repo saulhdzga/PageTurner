@@ -51,6 +51,7 @@ import dev.pageturner.core.ProgressEntry;
 import dev.pageturner.core.Protocol;
 import dev.pageturner.core.Reanchor;
 import dev.pageturner.core.Resume;
+import dev.pageturner.core.ResumeLocator;
 
 /**
  * Read along: plays a pre-generated audiobook for the book open on the Kindle
@@ -206,8 +207,6 @@ public class ReadAlongActivity extends Activity {
     private Button playButton;
     /** Offered beside the cued position, before the reader commits to it. */
     private TextView startOverButton;
-    /** Saved reading percentage while the screen is cued mid-book, else -1. */
-    private int resumePercent = -1;
     /** Shown only while the current page cannot be placed in the audiobook. */
     private LinearLayout missArea;
     private Button skipButton;
@@ -1138,14 +1137,35 @@ public class ReadAlongActivity extends Activity {
 
                 PageMatcher built = PageMatcher.of(loaded.texts());
                 PageText page = KindleClient.pageText(host);
-                PageMatcher.Range range = built.locateRange(page.text);
                 String editionWarning = EditionWarning.check(loaded, state.book, page.text);
+
                 // Read the cached reading position on this worker: the start
                 // decision has to be made before the first frame is painted,
                 // and the cache is one small local file, not a network call.
+                //
+                // The saved percentage is a position in the text while the
+                // alignment is indexed by time, and narration pace is not
+                // uniform. Locate the visible page in the whole stream and
+                // prefer it; the percentage stays as the labelled fallback.
                 ProgressEntry saved = savedProgress(state.book);
-                ui.post(() -> begin(loaded, built, audio, page, range,
-                        editionWarning, saved));
+                int percent = saved == null || saved.finished
+                        ? 0 : Math.min(100, saved.percent);
+                int fallbackUnit = 0;
+                if (percent > 0) {
+                    fallbackUnit = Resume.startUnit(percent, false,
+                            loaded.startTimesMs(), loaded.endTimesMs(),
+                            loaded.paragraphKeys());
+                    if (fallbackUnit == Resume.NO_UNIT) {
+                        fallbackUnit = 0;
+                        percent = 0;
+                    }
+                }
+                ResumeLocator.Placement placement = ResumeLocator.place(
+                        built, page.text, true,
+                        !EditionWarning.titleDiffers(loaded.title, state.book),
+                        page.page, fallbackUnit, percent);
+                ui.post(() -> begin(loaded, built, audio, page, placement,
+                        editionWarning));
             } catch (IOException e) {
                 ui.post(() -> fail("Kindle at " + host + ": " + e.getMessage()));
             }
@@ -1182,11 +1202,13 @@ public class ReadAlongActivity extends Activity {
     }
 
     private void begin(AudiobookAlignment loaded, PageMatcher built, File audio,
-                       PageText page, PageMatcher.Range range,
-                       String editionWarning, ProgressEntry saved) {
+                       PageText page, ResumeLocator.Placement placement,
+                       String editionWarning) {
         if (released) {
             return;
         }
+        PageMatcher.Range range = placement.pageMatch;
+        ResumeLocator.Start start = placement.start;
         alignment = loaded;
         matcher = built;
         bookTitle = loaded.title;
@@ -1227,50 +1249,35 @@ public class ReadAlongActivity extends Activity {
         // range, then the seek below cues the chosen unit without playing.
         applyRange(page, range, true);
 
-        int cueUnit = 0;
-        int percent = -1;
-        String reason;
-        if (saved == null || saved.percent <= 0) {
-            reason = saved == null ? "no saved progress" : "saved progress is 0%";
-        } else if (saved.finished) {
-            // The end of a finished book is not a place to resume from.
-            reason = "saved progress is finished";
-        } else {
-            cueUnit = Resume.startUnit(saved.percent, false,
-                    loaded.startTimesMs(), loaded.endTimesMs(), loaded.paragraphKeys());
-            if (cueUnit == Resume.NO_UNIT) {
-                cueUnit = 0;
-                reason = "alignment has no units";
-            } else {
-                percent = Math.min(100, saved.percent);
-                reason = "saved progress";
-            }
-        }
-
-        long startMs = loaded.units.get(cueUnit).startMs();
+        // When the page was located, applyRange already seeked to the page's
+        // first character (the range carries the fraction); reusing that target
+        // keeps the start on the exact word instead of replaying the sentence.
+        long startMs = start.located()
+                ? seekTargetMs(range)
+                : loaded.units.get(start.unit).startMs();
         player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0, startMs)));
         seekAt = SystemClock.elapsedRealtime();
         heardStart = false;
         updateSentence(startMs);
         updatePlaybackState();
-        Log.i(TAG, "read-along: start cue unit=" + cueUnit
-                + " percent=" + (percent < 0 ? "none" : percent)
-                + " reason=" + reason);
+        Log.i(TAG, "read-along: start unit=" + start.unit
+                + " source=" + start.source
+                + " page=" + page.page
+                + " percent=" + (start.percent > 0 ? start.percent : "none")
+                + " confidence=" + (start.located() ? confidence(range) : "0.00")
+                + " reason=" + start.reason);
 
-        if (percent > 0) {
-            resumePercent = percent;
+        if (start.resumable()) {
             // The label is the reason the audio will not begin at unit zero.
-            playButton.setText("Continue from " + resumePercent + "%");
+            playButton.setText(start.label());
             startOverButton.setVisibility(View.VISIBLE);
-            String message = "Saved reading position: " + resumePercent
-                    + "%. Press Continue to pick up there.";
+            String message = start.status();
             if (editionWarning != null) {
                 warnStatus(message + "\n" + editionWarning);
             } else {
                 status(message);
             }
         } else {
-            resumePercent = -1;
             playButton.setText("Play");
             startOverButton.setVisibility(View.GONE);
             if (editionWarning != null) {
@@ -1306,7 +1313,6 @@ public class ReadAlongActivity extends Activity {
         sentenceLabel.setText("");
         playButton.setText("Play");
         playButton.setEnabled(false);
-        resumePercent = -1;
         startOverButton.setVisibility(View.GONE);
         refreshCatalog();
     }
@@ -1688,7 +1694,6 @@ public class ReadAlongActivity extends Activity {
         if (!playing()) {
             playButton.setText("Play");
         }
-        resumePercent = -1;
         startOverButton.setVisibility(View.GONE);
         status("Starting from the beginning.");
         Log.i(TAG, "read-along: start over unit=0");

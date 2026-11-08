@@ -133,8 +133,11 @@ final class EditionWarning {
      * A file name is usually {@code Author - Title.epub}, so the alignment's
      * title is compared by significant words rather than equality: every title
      * word appearing somewhere in the file name counts as the same work.
+     *
+     * <p>Package-visible so the resume decision can use the same title test as
+     * the warning instead of inventing a second one.
      */
-    private static boolean titleDiffers(String alignmentTitle, String kindleBookPath) {
+    static boolean titleDiffers(String alignmentTitle, String kindleBookPath) {
         Set<String> expected = titleWords(alignmentTitle);
         if (expected.isEmpty()) {
             return false;
