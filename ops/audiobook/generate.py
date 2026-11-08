@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Build a chaptered M4B audiobook from an EPUB.
 
-Three engines share one pipeline: extract -> segment -> synthesize one WAV per
+Four engines share one pipeline: extract -> segment -> synthesize one WAV per
 sentence -> concatenate per chapter -> mux to M4B with chapter markers -> write
 alignment.json.
 
 Piper and Edge are name-based voices and run in the lab image. Qwen clones a
 speaker from a reference WAV; it needs a GPU, so it runs on the laptop in its
-own image (see README.md).
+own image (see README.md). Pocket TTS also clones a reference, runs on the CPU
+and ships as a standalone binary; it is driven through its HTTP server so the
+model is loaded once per worker instead of once per sentence.
 
 Everything heavy runs one-shot per sentence but loads the voice once per
 process: the Piper CLI reloads its ONNX model on every call, and Qwen's 2.4 GB
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import multiprocessing
@@ -25,9 +28,15 @@ import os
 import random
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
 import wave
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -65,11 +74,16 @@ EDGE_LANGUAGE_VOICES = {
     "es": "es-MX-JorgeNeural",
 }
 
-# Qwen is not a name-based voice table: it clones whoever is in --qwen-ref, so
-# the "voice" is the reference clip itself. The empty table makes argparse
-# accept the engine while keeping resolve_voice honest about there being no
-# default name.
-VOICE_TABLES = {"piper": LANGUAGE_VOICES, "edge": EDGE_LANGUAGE_VOICES, "qwen": {}}
+# Qwen and Pocket are not name-based voice tables: they clone whoever is in
+# --qwen-ref / --pocket-voice, so the "voice" is the reference clip itself. The
+# empty tables make argparse accept the engines while keeping resolve_voice
+# honest about there being no default name.
+VOICE_TABLES = {
+    "piper": LANGUAGE_VOICES,
+    "edge": EDGE_LANGUAGE_VOICES,
+    "qwen": {},
+    "pocket": {},
+}
 
 # Edge always answers with 24 kHz mono MP3. Decoding straight to that rate keeps
 # the WAV headers, the per-chapter splice and the timeline in agreement without a
@@ -171,6 +185,42 @@ QWEN_GENERATE = {
     "max_new_tokens": QWEN_MAX_NEW_TOKENS,
 }
 
+# Pocket TTS (kyutai-labs) is a distilled CPU model that clones a reference
+# voice from an exported .safetensors file. It is not name-based either: the
+# conditioning file is the voice, so its table is empty like Qwen's.
+#
+# The binary speaks the language names the checkpoint is published under, not
+# ISO subtags. Only the base languages are accepted: the *_24l variants are
+# unreleased previews that need a bigger model, and the dated english_* ids are
+# training snapshots, not a contract worth exposing through the CLI.
+POCKET_LANGUAGES = {
+    "en": "english",
+    "es": "spanish",
+    "fr": "french",
+    "de": "german",
+    "it": "italian",
+    "pt": "portuguese",
+    "nl": "dutch",
+}
+# The server answers with 24 kHz mono 16-bit PCM. It is read from the response
+# header instead of assumed, but a punctuation-only unit never reaches the
+# server, so its zero-frame WAV has to be declared at the engine's rate.
+POCKET_SAMPLE_RATE = 24000
+POCKET_DEFAULT_BIN = "pocket-tts"
+# Exporting a voice from a longer clip OOM-killed a 12 GB WSL container, so the
+# README insists on ~20 s of reference audio and this only guards the format.
+POCKET_VOICE_SUFFIXES = {".safetensors", ".wav"}
+# The first start of a language downloads its weights; a warm start measured
+# 0.3-0.5 s on the target machine. A cold, rate-limited download can take
+# minutes, and a too-short budget would look like a crash.
+POCKET_SERVER_START_TIMEOUT = 600.0
+# One sentence is a few seconds of audio; the budget is for a loaded machine,
+# not for a runaway, because the server never streams more than the text asks.
+POCKET_REQUEST_TIMEOUT = 600.0
+# The server serialises requests inside one process, so --pocket-jobs maps to
+# separate server processes, one per worker, each with its own model copy.
+POCKET_DEFAULT_JOBS = 1
+
 
 @dataclass(frozen=True)
 class QwenSampler:
@@ -245,6 +295,66 @@ def qwen_reached_cap(frames: int, rate: int, max_new_tokens: int) -> bool:
     return frames / rate >= (
         qwen_cap_seconds(max_new_tokens) * QWEN_CAP_DETECTION_RATIO
     )
+
+
+@dataclass(frozen=True)
+class PocketConfig:
+    """Everything one Pocket run needs to talk to its server processes.
+
+    It travels as one object because the binary, the conditioning file and the
+    language must agree: a server started for the wrong language reads Spanish
+    text with an English phonemizer, and the resume guard has to see the same
+    triple that the audio was produced with.
+    """
+
+    binary: str
+    voice: Path
+    language: str
+    workers: int = POCKET_DEFAULT_JOBS
+
+
+def pocket_language(subtag: str) -> str:
+    """Map an EPUB primary subtag to the name Pocket publishes the model under."""
+    name = POCKET_LANGUAGES.get(subtag)
+    if name is None:
+        known = ", ".join(sorted(POCKET_LANGUAGES.values()))
+        _fail(
+            f"book language {subtag!r} has no Pocket TTS model; pass "
+            f"--pocket-language. Supported languages: {known}"
+        )
+    return name
+
+
+def parse_pocket_language(text: str) -> str:
+    """argparse type for --pocket-language.
+
+    Both the model name ('spanish') and the ISO subtag ('es') are accepted and
+    normalised to the model name, so a run can be reproduced from either form.
+    Anything else is rejected here rather than after a 20 s model load.
+    """
+    value = text.strip().lower()
+    mapped = POCKET_LANGUAGES.get(value)
+    if mapped is not None:
+        return mapped
+    if value in POCKET_LANGUAGES.values():
+        return value
+    known = ", ".join(
+        f"{subtag}={name}" for subtag, name in sorted(POCKET_LANGUAGES.items())
+    )
+    raise argparse.ArgumentTypeError(
+        f"invalid Pocket language {text!r}: expected one of {known}"
+    )
+
+
+def pocket_voice_name(voice: Path) -> str:
+    """Identity recorded in alignment.json for a cloned voice.
+
+    The conditioning file is the voice, so its stem is the only name that means
+    anything. The hash in work/source.json guards --resume against two files
+    that happen to share a name.
+    """
+    return voice.stem or "pocket-clone"
+
 
 # Anything with a letter or a digit is worth speaking; punctuation alone is not.
 _SPEAKABLE = re.compile(r"[^\W_]", re.UNICODE)
@@ -383,12 +493,25 @@ def qwen_voice_name(reference: Path) -> str:
 
 
 def check_engine_args(
-    engine: str, voice: str | None, qwen_ref: str | None, jobs: int
+    engine: str,
+    voice: str | None,
+    qwen_ref: str | None,
+    jobs: int,
+    *,
+    pocket_voice: str | None = None,
+    pocket_bin: str | None = None,
+    pocket_language: str | None = None,
+    pocket_jobs: int | None = None,
 ) -> None:
     """Reject an argument combination that cannot work before any work starts.
 
     All of these would otherwise fail after the EPUB was parsed, or much worse,
     after hundreds of sentences had been synthesized.
+
+    Pocket has two kinds of worker count and they are not interchangeable:
+    --jobs would be parallel generate.py processes, while the backend it drives
+    is a pool of server processes inside this one. Only --pocket-jobs is
+    meaningful, so --jobs above 1 is rejected rather than silently ignored.
     """
     if engine == "qwen":
         if qwen_ref is None:
@@ -403,9 +526,71 @@ def check_engine_args(
                 f"--engine qwen needs --jobs 1, got {jobs}: every worker loads its "
                 "own 2.4 GB copy of the model, which does not fit the target GPU"
             )
+        _reject_non_qwen_flags(engine, pocket_voice, pocket_bin, pocket_language,
+                               pocket_jobs)
         return
+
+    if engine == "pocket":
+        if pocket_voice is None:
+            _fail(
+                "--engine pocket needs --pocket-voice PATH: a .safetensors "
+                "conditioning file (or a WAV to clone)"
+            )
+        if Path(pocket_voice).suffix.lower() not in POCKET_VOICE_SUFFIXES:
+            known = ", ".join(sorted(POCKET_VOICE_SUFFIXES))
+            _fail(
+                f"--pocket-voice {pocket_voice} must be a {known} file; "
+                "export a reference with `pocket-tts export-voice`"
+            )
+        if voice is not None:
+            _fail(
+                f"--voice {voice!r} does not apply to --engine pocket; the "
+                "conditioning file in --pocket-voice is the voice"
+            )
+        if jobs != 1:
+            _fail(
+                f"--engine pocket needs --jobs 1, got {jobs}: use --pocket-jobs "
+                "to choose how many Pocket servers to run"
+            )
+        if pocket_jobs is not None and pocket_jobs < 1:
+            _fail(f"--pocket-jobs must be at least 1, got {pocket_jobs}")
+        if pocket_language is not None:
+            # parse_pocket_language already normalised the CLI value; this keeps
+            # the function honest for direct callers (tests, future call sites).
+            if pocket_language not in POCKET_LANGUAGES.values():
+                known = ", ".join(sorted(POCKET_LANGUAGES.values()))
+                _fail(
+                    f"invalid --pocket-language {pocket_language!r}; expected "
+                    f"one of {known}"
+                )
+        if qwen_ref is not None:
+            _fail("--qwen-ref only applies to --engine qwen, not pocket")
+        return
+
     if qwen_ref is not None:
         _fail(f"--qwen-ref only applies to --engine qwen, not {engine}")
+    _reject_non_qwen_flags(engine, pocket_voice, pocket_bin, pocket_language,
+                           pocket_jobs)
+
+
+def _reject_non_qwen_flags(
+    engine: str,
+    pocket_voice: str | None,
+    pocket_bin: str | None,
+    pocket_language: str | None,
+    pocket_jobs: int | None,
+) -> None:
+    """Reject --pocket-* on an engine that has no Pocket backend."""
+    if engine == "pocket":
+        return
+    if pocket_voice is not None:
+        _fail(f"--pocket-voice only applies to --engine pocket, not {engine}")
+    if pocket_bin is not None:
+        _fail(f"--pocket-bin only applies to --engine pocket, not {engine}")
+    if pocket_language is not None:
+        _fail(f"--pocket-language only applies to --engine pocket, not {engine}")
+    if pocket_jobs is not None:
+        _fail(f"--pocket-jobs only applies to --engine pocket, not {engine}")
 
 
 def resolve_voice(
@@ -419,15 +604,16 @@ def resolve_voice(
     one engine the other's name fails deep inside the synth step with a useless
     message, so it is rejected here.
 
-    Qwen has no voice names at all: the reference WAV is the voice, so a name
-    is a caller mistake rather than an override, and the returned name is None
-    (main() uses the reference's stem for alignment.json).
+    Qwen and Pocket have no voice names at all: the reference clip is the voice,
+    so a name is a caller mistake rather than an override, and the returned name
+    is None (main() uses the reference's stem for alignment.json).
     """
-    if engine == "qwen":
+    if engine in ("qwen", "pocket"):
         if requested:
+            flag = "--qwen-ref" if engine == "qwen" else "--pocket-voice"
             _fail(
-                f"{requested!r} is a name-based voice; --engine qwen clones the "
-                "speaker in --qwen-ref. Drop --voice and pass a reference WAV."
+                f"{requested!r} is a name-based voice; --engine {engine} clones "
+                f"the speaker in {flag}. Drop --voice and pass a reference clip."
             )
         return None, None
 
@@ -801,6 +987,397 @@ def _qwen_synthesize_all(
          f"({elapsed / total:.2f} s/sentence)")
 
 
+class _PocketBackendError(RuntimeError):
+    """A per-sentence request failed in a way a fresh server process can fix.
+
+    Kept distinct from an ordinary synthesis failure so one crashed server does
+    not abort a book: the worker is restarted and the sentence is retried once.
+    A second failure is a real defect and propagates.
+    """
+
+
+def _pocket_pcm(payload: bytes) -> tuple[bytes, int, int, int]:
+    """Extract (PCM, channels, sample width, rate) from a Pocket WAV response.
+
+    The server streams playback, so it writes placeholder sizes in the RIFF and
+    data headers (measured: data size 2 GB on a 4 s clip). Trusting the header
+    yields a WAV whose frame count is nonsense, so the PCM is everything after
+    the data chunk header and the format comes from the fmt chunk.
+    """
+    if len(payload) < 12 or payload[:4] != b"RIFF" or payload[8:12] != b"WAVE":
+        raise ValueError("response is not a RIFF/WAVE file")
+    offset = 12
+    fmt: tuple[int, int, int] | None = None
+    while offset + 8 <= len(payload):
+        chunk_id = payload[offset:offset + 4]
+        size = int.from_bytes(payload[offset + 4:offset + 8], "little")
+        body = offset + 8
+        if chunk_id == b"fmt ":
+            if size < 16 or body + 16 > len(payload):
+                raise ValueError(f"truncated fmt chunk ({size} bytes)")
+            audio_format, channels, rate, _byte_rate, _align, bits = (
+                struct.unpack("<HHIIHH", payload[body:body + 16])
+            )
+            if audio_format != 1:
+                raise ValueError(
+                    f"unsupported audio format {audio_format}; expected PCM"
+                )
+            if channels < 1 or bits % 8 or bits == 0:
+                raise ValueError(f"invalid PCM layout: {channels} ch, {bits} bits")
+            if rate < 1:
+                raise ValueError(f"invalid sample rate: {rate} Hz")
+            fmt = (channels, bits // 8, rate)
+        elif chunk_id == b"data":
+            if fmt is None:
+                raise ValueError("data chunk before fmt chunk")
+            pcm = payload[body:]
+            block = fmt[0] * fmt[1]
+            # A partial frame cannot be written to a WAV; drop it rather than
+            # let wave pad the file with a stray byte pair.
+            return pcm[: len(pcm) - len(pcm) % block], fmt[0], fmt[1], fmt[2]
+        # Chunks are word-aligned, so an odd size is followed by a pad byte.
+        offset = body + size + (size & 1)
+    raise ValueError("no data chunk in the response")
+
+
+def _write_pcm_wav(
+    target: Path, pcm: bytes, channels: int, sample_width: int, rate: int
+) -> None:
+    """Write PCM as a WAV under the .part discipline every engine follows.
+
+    --resume trusts any existing WAV, so a killed run must never leave a
+    truncated one behind: the partial name hides it until the rename.
+    """
+    partial = target.with_suffix(target.suffix + ".part")
+    try:
+        with wave.open(str(partial), "wb") as handle:
+            handle.setnchannels(channels)
+            handle.setsampwidth(sample_width)
+            handle.setframerate(rate)
+            handle.writeframes(pcm)
+        os.replace(partial, target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _pocket_multipart(text: str, boundary: str) -> bytes:
+    """Encode one `text` field the way the server's own web page does.
+
+    The conditioning voice is started as --default-voice, so the request never
+    uploads 12 MB of reference audio per sentence; only the text changes.
+    """
+    head = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="text"\r\n'
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+    ).encode("ascii")
+    return head + text.encode("utf-8") + f"\r\n--{boundary}--\r\n".encode("ascii")
+
+
+class _PocketWorker:
+    """One long-lived `pocket-tts serve` process and the port it answered on.
+
+    The binary loads the model and encodes the conditioning voice once at
+    startup, which a warm cache keeps under a second but a cold first run turns
+    into a weight download. Paying that per sentence would erase the engine's
+    ~9x real-time advantage, so a worker lives for the whole run and every
+    sentence is one HTTP request to it.
+    """
+
+    def __init__(self, config: PocketConfig, log_dir: Path, index: int) -> None:
+        self._config = config
+        self._index = index
+        self._log_path = log_dir / f"pocket_server_{index + 1}.log"
+        self._process: subprocess.Popen | None = None
+        self._log_handle = None
+        self._url = ""
+        self._port = 0
+
+    def _free_port(self) -> int:
+        # Bind to port 0 and hand the number to the server. Closing the socket
+        # before the child binds leaves a tiny race, but the host is loopback
+        # inside one machine and a collision surfaces immediately as an exited
+        # server, which start() reports with the server's own log.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    def start(self) -> None:
+        self._port = self._free_port()
+        self._url = f"http://127.0.0.1:{self._port}"
+        self._log_handle = self._log_path.open("ab", buffering=0)
+        command = [
+            self._config.binary,
+            "serve",
+            "--host", "127.0.0.1",
+            "--port", str(self._port),
+            "--language", self._config.language,
+            "--default-voice", str(self._config.voice),
+        ]
+        started = time.perf_counter()
+        try:
+            self._process = subprocess.Popen(
+                command,
+                stdout=self._log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+            self._wait_ready(started)
+        except BaseException:
+            self.stop()
+            raise
+        _log(
+            f"==> pocket server {self._index + 1} ready in "
+            f"{time.perf_counter() - started:.1f} s on port {self._port}"
+        )
+
+    def _wait_ready(self, started: float) -> None:
+        deadline = started + POCKET_SERVER_START_TIMEOUT
+        while time.perf_counter() < deadline:
+            assert self._process is not None
+            if self._process.poll() is not None:
+                raise _PocketBackendError(
+                    f"pocket server {self._index + 1} exited with code "
+                    f"{self._process.returncode} during startup:\n{self._tail()}"
+                )
+            try:
+                with urllib.request.urlopen(f"{self._url}/", timeout=2):
+                    return
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.25)
+        raise _PocketBackendError(
+            f"pocket server {self._index + 1} did not answer within "
+            f"{POCKET_SERVER_START_TIMEOUT:.0f} s:\n{self._tail()}"
+        )
+
+    def _tail(self, limit: int = 1200) -> str:
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "(no server log)"
+        return text[-limit:].strip() or "(server log is empty)"
+
+    def render(self, text: str) -> bytes:
+        """POST one sentence and return the raw WAV body.
+
+        Every transport failure becomes _PocketBackendError so the caller can
+        decide between restarting and aborting.
+        """
+        boundary = f"----pocket{uuid.uuid4().hex}"
+        request = urllib.request.Request(
+            f"{self._url}/tts",
+            data=_pocket_multipart(text, boundary),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=POCKET_REQUEST_TIMEOUT
+            ) as response:
+                return response.read()
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            # IncompleteRead means the process died mid-response; that is the
+            # same class of failure as a refused connection and is retried on a
+            # fresh server.
+            raise _PocketBackendError(
+                f"pocket server {self._index + 1} did not answer: {exc}"
+            ) from exc
+
+    def restart(self) -> None:
+        _log(f"==> restarting pocket server {self._index + 1}")
+        self.stop()
+        self.start()
+
+    def stop(self) -> None:
+        process = self._process
+        self._process = None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        if self._log_handle is not None:
+            self._log_handle.close()
+            self._log_handle = None
+
+
+def _pocket_unit(
+    text: str,
+    wav_path: str,
+    render: Callable[[str], bytes],
+    index: int,
+) -> None:
+    """One sentence: one HTTP round trip, one WAV, the usual .part rename.
+
+    `render` is a callable rather than a worker so the write discipline and the
+    failure policy are testable without a server. A punctuation-only unit never
+    reaches the backend: it gets the legal zero-frame WAV the timeline already
+    models, exactly as Piper and Edge do.
+    """
+    target = Path(wav_path)
+    if not _SPEAKABLE.search(text):
+        _write_pcm_wav(target, b"", 1, 2, POCKET_SAMPLE_RATE)
+        return
+
+    try:
+        pcm, channels, sample_width, rate = _pocket_pcm(render(text))
+        if not pcm:
+            raise RuntimeError("model returned no audio")
+        _write_pcm_wav(target, pcm, channels, sample_width, rate)
+    except _PocketBackendError:
+        raise
+    except BaseException as exc:
+        raise RuntimeError(
+            f"pocket synthesis failed for unit {index} {text[:70]!r}: {exc}"
+        ) from exc
+
+
+def _pocket_unit_with_restart(
+    worker: _PocketWorker, text: str, wav_path: str, index: int
+) -> None:
+    """Render one sentence, restarting a dead server instead of losing the book.
+
+    A killed or crashed backend process is transient from the book's point of
+    view: the sentence is retried once on a fresh server. A second failure
+    means the engine is broken, and that must abort loudly rather than write a
+    silent or missing unit.
+    """
+    try:
+        _pocket_unit(text, wav_path, worker.render, index)
+    except _PocketBackendError as exc:
+        _log(
+            f"warning: pocket backend failed on unit {index} ({exc}); "
+            "restarting the server and retrying the sentence"
+        )
+        try:
+            worker.restart()
+        except _PocketBackendError as restart_exc:
+            raise RuntimeError(
+                f"pocket backend could not restart after unit {index} "
+                f"{text[:70]!r}: {restart_exc}"
+            ) from restart_exc
+        try:
+            _pocket_unit(text, wav_path, worker.render, index)
+        except _PocketBackendError as second:
+            raise RuntimeError(
+                f"pocket backend failed twice on unit {index} {text[:70]!r}: "
+                f"{second}"
+            ) from second
+
+
+class _PocketPool:
+    """N server processes, each rendering every Nth sentence.
+
+    Measured on the target machine, one server serialises concurrent requests:
+    four parallel POSTs took as long as four sequential ones while the process
+    still used ~2 cores. So the only way --pocket-jobs speeds anything up is
+    more processes, and the split is round-robin so every worker gets a mix of
+    short and long sentences instead of one contiguous chapter.
+    """
+
+    def __init__(
+        self,
+        config: PocketConfig,
+        log_dir: Path,
+        worker_factory: Callable[[PocketConfig, Path, int], object] = _PocketWorker,
+    ) -> None:
+        self._config = config
+        self._log_dir = log_dir
+        self._factory = worker_factory
+        self._workers: list = []
+        self._abort = threading.Event()
+        self._lock = threading.Lock()
+        self._error: BaseException | None = None
+        self._done = 0
+
+    def start(self) -> None:
+        if self._config.workers < 1:
+            raise ValueError(
+                f"pocket needs at least 1 server, got {self._config.workers}"
+            )
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        self._workers = [
+            self._factory(self._config, self._log_dir, index)
+            for index in range(self._config.workers)
+        ]
+        try:
+            for worker in self._workers:
+                worker.start()
+        except BaseException:
+            self.stop()
+            raise
+
+    def map(self, jobs: list[tuple[str, str, int]]) -> None:
+        total = len(jobs)
+        if not total:
+            return
+        count = len(self._workers)
+        threads = [
+            threading.Thread(
+                target=self._run,
+                args=(self._workers[index], jobs[index::count], total),
+                name=f"pocket-{index + 1}",
+                daemon=True,
+            )
+            for index in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if self._error is not None:
+            raise self._error
+
+    def _run(self, worker, jobs: list[tuple[str, str, int]], total: int) -> None:
+        for text, path, index in jobs:
+            if self._abort.is_set():
+                return
+            try:
+                _pocket_unit_with_restart(worker, text, path, index)
+            except BaseException as exc:
+                with self._lock:
+                    if self._error is None:
+                        self._error = exc
+                self._abort.set()
+                return
+            with self._lock:
+                self._done += 1
+                done = self._done
+            if done % 25 == 0 or done == total:
+                _log(f"    {done}/{total}")
+
+    def stop(self) -> None:
+        workers, self._workers = self._workers, []
+        for worker in workers:
+            worker.stop()
+
+
+def _pocket_synthesize_all(
+    jobs: list[tuple[str, str, int]],
+    config: PocketConfig,
+    log_dir: Path,
+) -> None:
+    total = len(jobs)
+    if not total:
+        return
+    started = time.perf_counter()
+    pool = _PocketPool(config, log_dir)
+    try:
+        pool.start()
+        pool.map(jobs)
+    finally:
+        pool.stop()
+    elapsed = time.perf_counter() - started
+    _log(
+        f"==> pocket synthesized {total} sentences in {elapsed:.1f} s with "
+        f"{config.workers} server(s) ({elapsed / total:.2f} s/sentence, "
+        f"{60.0 * total / elapsed:.1f} sentences/minute)"
+    )
+
+
 async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
     """One sentence through Edge, then decoded to the canonical WAV.
 
@@ -1036,6 +1613,8 @@ def _synthesize_plan(
     qwen_lang: str,
     language: str,
     sampler: QwenSampler,
+    pocket: PocketConfig | None = None,
+    work: Path | None = None,
 ) -> None:
     """Synthesize every sentence WAV that is missing from a plan.
 
@@ -1067,7 +1646,14 @@ def _synthesize_plan(
     if not pending:
         return
 
-    _log(f"==> synthesizing {len(pending)} sentences with {jobs} job(s)")
+    if engine == "pocket" and pocket is not None:
+        # Report the server count, not the generic --jobs, which is pinned to 1.
+        _log(
+            f"==> synthesizing {len(pending)} sentences with "
+            f"{pocket.workers} pocket server(s)"
+        )
+    else:
+        _log(f"==> synthesizing {len(pending)} sentences with {jobs} job(s)")
     if engine == "edge":
         _edge_synthesize_all(
             [(text, path) for text, path, _ in pending], voice, jobs
@@ -1078,6 +1664,11 @@ def _synthesize_plan(
         _qwen_synthesize_all(
             pending, qwen_reference, qwen_model, qwen_lang, sampler
         )
+        pending_jobs = []
+    elif engine == "pocket":
+        assert pocket is not None
+        assert work is not None
+        _pocket_synthesize_all(pending, pocket, work / "pocket")
         pending_jobs = []
     else:
         assert model_path is not None
@@ -1301,6 +1892,8 @@ def _write_slice(
     voice: str,
     engine: str,
     book: dict,
+    pocket_voice_sha: str | None = None,
+    pocket_language: str | None = None,
 ) -> dict:
     """Write slice.json, the contract a merge container consumes.
 
@@ -1335,6 +1928,8 @@ def _write_slice(
         "schema": 1,
         "source_sha256": source_sha,
         "qwen_ref_sha256": qwen_ref_sha,
+        "pocket_voice_sha256": pocket_voice_sha,
+        "pocket_language": pocket_language,
         "voice": {
             "name": voice,
             "engine": engine,
@@ -1469,6 +2064,8 @@ def _merge(args: argparse.Namespace, epub_path: Path) -> int:
     engine = reference["voice"]["engine"]
     sample_rate = int(reference["voice"]["sample_rate"])
     reference_qwen = reference.get("qwen_ref_sha256")
+    reference_pocket = reference.get("pocket_voice_sha256")
+    reference_pocket_language = reference.get("pocket_language")
 
     if args.voice is not None and args.voice != voice:
         _fail(
@@ -1498,6 +2095,18 @@ def _merge(args: argparse.Namespace, epub_path: Path) -> int:
                 f"{directory}: reference hash "
                 f"{str(data.get('qwen_ref_sha256'))[:12]} differs from "
                 f"{reference_dir}'s {str(reference_qwen)[:12]}"
+            )
+        if data.get("pocket_voice_sha256") != reference_pocket:
+            _fail(
+                f"{directory}: pocket voice hash "
+                f"{str(data.get('pocket_voice_sha256'))[:12]} differs from "
+                f"{reference_dir}'s {str(reference_pocket)[:12]}"
+            )
+        if data.get("pocket_language") != reference_pocket_language:
+            _fail(
+                f"{directory}: pocket language "
+                f"{data.get('pocket_language')!r} differs from "
+                f"{reference_dir}'s {reference_pocket_language!r}"
             )
 
     # The first slice is not in slices[1:], so check it against the current
@@ -1631,6 +2240,8 @@ def _merge(args: argparse.Namespace, epub_path: Path) -> int:
         qwen_ref_sha,
         normalizer_version,
         sampler,
+        pocket_voice_sha=reference_pocket,
+        pocket_language=reference_pocket_language,
     )
 
     plan: list[dict] = []
@@ -1717,7 +2328,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="piper",
         help=(
             "synthesis engine (default piper; edge needs network access; qwen "
-            "clones --qwen-ref and needs a GPU)"
+            "clones --qwen-ref and needs a GPU; pocket clones --pocket-voice on "
+            "the CPU through the pocket-tts server)"
         ),
     )
     parser.add_argument(
@@ -1765,6 +2377,44 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help=(
             "Qwen3-TTS Base checkpoint directory or Hugging Face id "
             f"(default {QWEN_MODEL_DEFAULT})"
+        ),
+    )
+    parser.add_argument(
+        "--pocket-bin",
+        default=None,
+        metavar="PATH",
+        help=(
+            "pocket-tts binary used with --engine pocket "
+            f"(default {POCKET_DEFAULT_BIN} from PATH)"
+        ),
+    )
+    parser.add_argument(
+        "--pocket-voice",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Pocket conditioning file to clone: an exported .safetensors or a "
+            "WAV; required by --engine pocket"
+        ),
+    )
+    parser.add_argument(
+        "--pocket-language",
+        type=parse_pocket_language,
+        default=None,
+        metavar="NAME",
+        help=(
+            "Pocket model language ('spanish', 'es', ...); default comes from "
+            "the EPUB language"
+        ),
+    )
+    parser.add_argument(
+        "--pocket-jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Pocket server processes (default 1). One process serialises "
+            "requests and uses ~2 cores, so N is the throughput knob"
         ),
     )
     parser.add_argument(
@@ -1820,12 +2470,19 @@ def _check_source(
     qwen_ref_sha: str | None = None,
     normalizer_version: int = 0,
     sampler: QwenSampler | None = None,
+    pocket_voice_sha: str | None = None,
+    pocket_language: str | None = None,
 ) -> None:
     """Refuse to resume a work directory that belongs to another book or voice.
 
     For Qwen the voice is the reference clip, and two clips can share a file
     stem; the reference hash is part of the identity so a swapped reference is
     caught instead of splicing two speakers into one book.
+
+    Pocket works the same way, with two axes: the conditioning file's hash and
+    the language model it was read with. Two .safetensors files can share a
+    stem, and the same voice spoken through the English model is not the same
+    narrator as through the Spanish one, so both are recorded and compared.
 
     The normaliser version is part of the identity too: WAVs spoken from raw
     text and WAVs spoken from normalised text are different performances, and
@@ -1856,6 +2513,10 @@ def _check_source(
             recorded_temperature != sampler.temperature
             or recorded_subtalker != sampler.subtalker_temperature
         )
+        stale_pocket = engine == "pocket" and (
+            recorded.get("pocket_voice_sha256") != pocket_voice_sha
+            or recorded.get("pocket_language") != pocket_language
+        )
         same = (
             recorded.get("source_sha256") == source_sha
             and recorded.get("voice") == voice
@@ -1863,6 +2524,7 @@ def _check_source(
             and recorded.get("qwen_ref_sha256") == qwen_ref_sha
             and not stale_normalizer
             and not stale_sampler
+            and not stale_pocket
         )
         if not same and resume:
             if stale_normalizer:
@@ -1882,6 +2544,15 @@ def _check_source(
                     "--resume would mix two samplers inside one book. Use a "
                     "fresh --out directory or drop --resume."
                 )
+            if stale_pocket:
+                _fail(
+                    f"{work} was rendered with pocket voice "
+                    f"{str(recorded.get('pocket_voice_sha256'))[:12]} in "
+                    f"{recorded.get('pocket_language')!r}, this run uses "
+                    f"{str(pocket_voice_sha)[:12]} in {pocket_language!r}. "
+                    "--resume would splice two voices into one book. Use a "
+                    "fresh --out directory or drop --resume."
+                )
             _fail(
                 f"{work} was built from a different source or voice "
                 f"(recorded {recorded.get('source_sha256', '?')[:12]} / "
@@ -1899,6 +2570,10 @@ def _check_source(
     }
     if qwen_ref_sha is not None:
         manifest["qwen_ref_sha256"] = qwen_ref_sha
+    if pocket_voice_sha is not None:
+        manifest["pocket_voice_sha256"] = pocket_voice_sha
+    if pocket_language is not None:
+        manifest["pocket_language"] = pocket_language
     manifest_path.write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
@@ -1921,13 +2596,34 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.jobs < 1:
         _fail(f"--jobs must be at least 1, got {args.jobs}")
-    check_engine_args(args.engine, args.voice, args.qwen_ref, args.jobs)
+    check_engine_args(
+        args.engine,
+        args.voice,
+        args.qwen_ref,
+        args.jobs,
+        pocket_voice=args.pocket_voice,
+        pocket_bin=args.pocket_bin,
+        pocket_language=args.pocket_language,
+        pocket_jobs=args.pocket_jobs,
+    )
 
     qwen_ref: Path | None = None
     if args.engine == "qwen":
         qwen_ref = Path(args.qwen_ref)
         if not qwen_ref.is_file():
             _fail(f"reference WAV not found: {qwen_ref}")
+
+    pocket_voice: Path | None = None
+    if args.engine == "pocket":
+        pocket_voice = Path(args.pocket_voice)
+        if not pocket_voice.is_file():
+            _fail(f"Pocket voice not found: {pocket_voice}")
+        binary = args.pocket_bin or POCKET_DEFAULT_BIN
+        if shutil.which(binary) is None and not Path(binary).is_file():
+            _fail(
+                f"pocket-tts binary not found: {binary!r}. Pass --pocket-bin "
+                "with the path to the release binary, or put it on PATH."
+            )
 
     try:
         book = epub_text.read_epub(str(epub_path))
@@ -1939,6 +2635,7 @@ def main(argv: list[str] | None = None) -> int:
         subtalker_temperature=args.qwen_subtalker_temperature,
     )
     qwen_lang = ""
+    pocket: PocketConfig | None = None
     if args.engine == "qwen":
         assert qwen_ref is not None
         voice = qwen_voice_name(qwen_ref)
@@ -1948,6 +2645,23 @@ def main(argv: list[str] | None = None) -> int:
             f"==> cloning {voice!r} from {qwen_ref}; narrating as {qwen_lang}; "
             f"temperature {sampler.temperature:g} / subtalker "
             f"{sampler.subtalker_temperature:g}"
+        )
+    elif args.engine == "pocket":
+        assert pocket_voice is not None
+        voice = pocket_voice_name(pocket_voice)
+        voice_warning = None
+        # The explicit flag has already been normalised by argparse; otherwise
+        # the EPUB's dc:language picks the model, exactly like the other engines.
+        pocket_lang = args.pocket_language or pocket_language(book["language"])
+        pocket = PocketConfig(
+            binary=args.pocket_bin or POCKET_DEFAULT_BIN,
+            voice=pocket_voice,
+            language=pocket_lang,
+            workers=args.pocket_jobs or POCKET_DEFAULT_JOBS,
+        )
+        _log(
+            f"==> cloning {voice!r} from {pocket_voice}; narrating as "
+            f"{pocket.language} with {pocket.workers} server(s)"
         )
     else:
         voice, voice_warning = resolve_voice(args.voice, book["language"], args.engine)
@@ -1977,9 +2691,12 @@ def main(argv: list[str] | None = None) -> int:
 
     source_sha = _sha256(epub_path)
     qwen_ref_sha = _sha256(qwen_ref) if qwen_ref is not None else None
+    pocket_voice_sha = _sha256(pocket_voice) if pocket_voice is not None else None
     _check_source(
         work, source_sha, voice, args.engine, args.resume, qwen_ref_sha,
         normalize.VERSION, sampler,
+        pocket_voice_sha=pocket_voice_sha,
+        pocket_language=pocket.language if pocket is not None else None,
     )
 
     qwen_reference: Path | None = None
@@ -2037,6 +2754,8 @@ def main(argv: list[str] | None = None) -> int:
         qwen_lang=qwen_lang,
         language=book["language"],
         sampler=sampler,
+        pocket=pocket,
+        work=work,
     )
     _concat_plan(plan)
 
@@ -2054,6 +2773,8 @@ def main(argv: list[str] | None = None) -> int:
             voice=voice,
             engine=args.engine,
             book=book,
+            pocket_voice_sha=pocket_voice_sha,
+            pocket_language=pocket.language if pocket is not None else None,
         )
         return 0
 

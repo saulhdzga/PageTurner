@@ -1,9 +1,11 @@
 # Audiobook generator
 
 Turns an EPUB into a chaptered M4B audiobook with per-sentence timestamps.
-Three engines share the pipeline: Piper (default) and Edge run on the lab in
+Four engines share the pipeline: Piper (default) and Edge run on the lab in
 Docker; Qwen clones a voice from a reference WAV and runs on the laptop, where
-the GPU is. This repository only ships the sources.
+the GPU is; Pocket TTS clones the same kind of reference on the CPU and is the
+fastest engine measured on that machine. This repository only ships the
+sources.
 
 ```
 EPUB -> spine extraction -> sentence split -> one WAV per sentence
@@ -25,6 +27,11 @@ Qwen runs **on the laptop**, not the lab: it needs CUDA, the model lives in the
 laptop's `/home/saulhdz/tts`, and the lab has no GPU (and its image has neither
 torch nor `qwen-tts`). `run.sh` does not apply to this engine; use the `docker
 run` command in [Qwen (cloned voice)](#qwen-cloned-voice-laptop-only).
+
+Pocket TTS also runs **on the laptop**, but on the CPU and outside Docker: it is
+a standalone binary and this module drives it over loopback HTTP. Neither
+`run.sh` nor the Qwen image applies; see
+[Pocket TTS (cloned voice, CPU)](#pocket-tts-cloned-voice-cpu).
 
 ## Commands
 
@@ -101,23 +108,69 @@ was in flight. `--jobs` must stay `1`: the model is 2.4 GB and every worker
 would load its own copy. The full book command is the one above with the real
 EPUB and output paths — nothing else changes.
 
+### Pocket TTS (cloned voice, CPU)
+
+Pocket TTS (kyutai-labs) ships as a single Linux binary, needs no Python, and
+runs on the CPU. Place the 3.3.0 release binary at `~/pocket/pocket-tts` (or put
+it on `PATH`); `generate.py` starts it, so the module runs directly on the
+laptop, not in a container.
+
+Export the conditioning file once. The reference should be about 20 s of clean
+speech in the language the book is read in:
+
+```bash
+~/pocket/pocket-tts export-voice --language spanish ~/pocket/ref20.wav ~/pocket/ref.safetensors
+```
+
+**Memory caveat:** export is the memory-heavy step, not synthesis. A 30 s
+reference OOM-killed the export under a 12 GB WSL cap; a 20 s clip exports
+fine. Do not assume a larger clip works because the machine has swap.
+
+Then render:
+
+```bash
+python3 ops/audiobook/generate.py \
+    --engine pocket \
+    --pocket-bin ~/pocket/pocket-tts \
+    --pocket-voice ~/pocket/ref.safetensors \
+    --epub /home/saulhdz/tts/books/daemon.epub \
+    --out /tmp/ab-daemon-pocket
+```
+
+Add `--chapters 8-8` for a slice, `--resume` to continue, and `--pocket-jobs N`
+to run N server processes. The EPUB's `dc:language` selects the model
+(`es` → `spanish`); `--pocket-language` overrides it.
+
+**Why a persistent server:** the binary loads the model and encodes the
+conditioning voice at startup. Starting it per sentence would pay that load
+thousands of times and erase the engine's speed advantage. `generate.py` starts
+`pocket-tts serve` once per worker with `--default-voice`, so a sentence is one
+small HTTP POST and the 12 MB voice is never re-uploaded. The server serialises
+requests inside one process (measured: four concurrent POSTs took as long as
+four sequential ones), so `--pocket-jobs` maps to separate processes, each with
+its own model copy. If a server dies, the sentence is retried once on a fresh
+process; a second failure aborts and names the sentence, exactly like a
+synthesis error.
+
 ## CLI
 
 ```
-generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
+generate.py --epub PATH --out DIR [--engine piper|edge|qwen|pocket] [--voice NAME]
             [--jobs N] [--resume] [--data-dir DIR]
             [--chapters A-B[,C-D...]] [--merge DIR[,DIR...]]
             [--qwen-ref PATH] [--qwen-ref-gain DB] [--qwen-model PATH_OR_ID]
             [--qwen-temperature T] [--qwen-subtalker-temperature T]
+            [--pocket-bin PATH] [--pocket-voice PATH] [--pocket-language NAME]
+            [--pocket-jobs N]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--epub` | Source EPUB (EPUB 2 or 3). |
 | `--out` | Output directory. Created if missing. |
-| `--engine` | `piper` (default), `edge` or `qwen`. |
-| `--voice` | Voice name, e.g. `es_ES-davefx-medium`. Default comes from the EPUB `dc:language`; the image bakes in one voice per supported language. Not valid with `qwen`. |
-| `--jobs` | Worker processes. Each worker loads its own copy of the voice. Default `1`; `4` is a good fit for the 8-core lab. Must be `1` with `qwen`. |
+| `--engine` | `piper` (default), `edge`, `qwen` or `pocket`. |
+| `--voice` | Voice name, e.g. `es_ES-davefx-medium`. Default comes from the EPUB `dc:language`; the image bakes in one voice per supported language. Not valid with `qwen` or `pocket`. |
+| `--jobs` | Worker processes. Each worker loads its own copy of the voice. Default `1`; `4` is a good fit for the 8-core lab. Must be `1` with `qwen` and `pocket`. |
 | `--resume` | Reuse finished chapters from an earlier run in the same `--out`. |
 | `--chapters` | Render only these 1-based chapter ranges (`11-20`, `7`, `1-10,21-30`) and write `slice.json` instead of `audio.m4b`/`alignment.json`. |
 | `--merge` | Merge slice directories into one full audiobook in `--out`. Requires `--epub`; rejects gaps, overlaps and slices from another source/voice/reference. |
@@ -127,6 +180,10 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
 | `--qwen-temperature` | Text-side sampling temperature in `(0, 1]`. Default `0.7`. |
 | `--qwen-subtalker-temperature` | Acoustic sub-talker temperature in `(0, 1]`. Default `0.5`. |
 | `--qwen-model` | Qwen3-TTS Base checkpoint directory or Hugging Face id. Default `Qwen/Qwen3-TTS-12Hz-0.6B-Base`, or `$QWEN_MODEL`. |
+| `--pocket-bin` | `pocket-tts` binary. Default `pocket-tts` from `PATH`. |
+| `--pocket-voice` | Conditioning file to clone: an exported `.safetensors` or a WAV. Its file stem becomes `voice.name` in `alignment.json`. |
+| `--pocket-language` | Pocket model language (`spanish`, `es`, ...). Default comes from the EPUB `dc:language`. |
+| `--pocket-jobs` | Pocket server processes. Default `1`. Measured: `2` is slightly faster than `1`; `4` is no faster and burns more CPU (see below). |
 
 The voice is chosen from the EPUB metadata, not from a fixed default: a
 Spanish book narrated by an English phonemizer is not an accent problem, it is
@@ -138,8 +195,9 @@ metadata has no usable language fails with a message asking for `--voice`.
 
 `--resume` treats a chapter as finished when its chapter WAV and all of its
 sentence WAVs are present, because the sentence WAVs are what the timestamps
-are counted from. A work directory remembers the source EPUB hash and voice
-name and refuses to resume against a different book or voice.
+are counted from. A work directory remembers the source EPUB hash, the engine,
+the voice name and — for the cloning engines — the reference file's hash and
+language, and refuses to resume against a different book, engine or voice.
 
 ### Parallel chapter ranges
 
@@ -175,6 +233,7 @@ DIR/
     chapters/chapter_0000.wav            per-chapter concatenation
     source.json                          resume guard: source hash, voice, sampler
     qwen_ref.wav                         qwen only: normalised reference (24 kHz mono)
+    pocket/pocket_server_1.log           pocket only: server stdout/stderr per worker
     ffmetadata.txt, concat.txt           ffmpeg inputs, kept for debugging
 ```
 
@@ -237,8 +296,8 @@ work directory built by a different one.
 ### Qwen (cloned reference)
 
 `--engine qwen` uses `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (Apache 2.0, ~2.4 GB) and
-clones the speaker in `--qwen-ref`. It is the only engine that produces the
-owner's voice rather than a stock narrator, but it **cannot run on the lab**:
+clones the speaker in `--qwen-ref`. It runs on a GPU and produces the owner's
+voice rather than a stock narrator, but it **cannot run on the lab**:
 the model needs a CUDA device, and the lab image contains neither torch nor
 `qwen-tts`. It runs on the laptop over the `/home/saulhdz/tts` mount; the exact
 command is under [Commands](#qwen-cloned-voice-laptop-only).
@@ -311,6 +370,61 @@ and `work/source.json` additionally stores the reference hash and both sampler
 temperatures, so `--resume` will not splice two different clips or two samplers
 into one book.
 
+### Pocket TTS (cloned reference, CPU)
+
+`--engine pocket` uses the kyutai-labs 3.3.0 binary on the CPU and clones the
+conditioning file in `--pocket-voice`. On the 16-core WSL host it is the
+fastest engine measured: **9.2-10.2x real-time** on chapter 8 of `daemon.epub`.
+The "~30x faster than Qwen" figure was not reproduced here: the measured gap is
+about **10x per sentence** (`0.52 s` here versus Qwen's measured `5.356 s`),
+which is roughly 10x in real-time factor because both engines produce units of
+similar length (Qwen's shipped Daemon render averages 5.0 s of audio per unit).
+
+**Throughput, measured, chapter 8 of `daemon.epub`** (255 units, 1,206-1,219 s
+of audio, 24 kHz mono, same exported voice, one run each):
+
+| `--pocket-jobs` | wall clock | s/sentence | sentences/minute | audio / wall | peak RSS per server |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 132.5 s | 0.52 | 115.7 | 9.2x | 774 MB |
+| 2 | 118.9 s | 0.47 | 129.0 | 10.2x | 767 MB |
+| 4 | 122.5 s | 0.48 | 125.2 | 9.9x | 782 MB |
+
+The runs were repeated: 1 → 111-116 sentences/min, 2 → 127-132, 4 → 120-127.
+A second server is worth ~10%; a third and fourth are not. This contradicts the
+expectation that 16 cores would scale, so the explanation was measured: with
+`RAYON_NUM_THREADS=2` one server uses 2.9 cores and produces 111 sentences/min,
+while four capped servers use 10.1 cores and produce 127 — 3.5x the CPU for 15%
+more output. The model is bandwidth-bound once one process is running, and
+extra processes mostly fight each other; beyond two they also burn CPU in
+thread-pool contention. **Use `--pocket-jobs 2` on this host** unless
+measurements on a different machine say otherwise.
+
+Peak RSS is ~770 MB per server (the model plus the conditioning state).
+Four servers fit in the 12 GB WSL cap with room for the OS; eight (~6.2 GB)
+do not leave enough headroom for the rest of the session, and export is a
+separate, heavier peak. `RAYON_NUM_THREADS=2` in the environment per server cuts
+the wasted CPU with no measurable loss, but the default (let each server size
+its own pool) is what the table above reports.
+
+**The WAV response is repaired.** The server streams for playback, so both the
+RIFF and `data` sizes in the header are placeholders of ~2 GB. The backend
+reads the format from `fmt ` and treats everything after the `data` header as
+PCM; trusting the header would give every unit a frame count of ~1e9 and a
+nonsense timeline. The written file is a normal 24 kHz mono 16-bit WAV, so
+`_measure_plan`, the chapter splice and the alignment arithmetic are unchanged
+and shared with every other engine.
+
+A sentence whose text has no letters or digits (a separator line) gets a legal
+zero-frame WAV without a request, exactly as the other engines do. A sentence
+that comes back with zero PCM frames, or whose request fails twice, aborts the
+run with its text and source index; there is no silent unit.
+
+`work/source.json` records `engine: "pocket"`, the voice stem, the conditioning
+file's SHA-256 and the model language. `--resume` refuses a work directory where
+any of those differ — two `.safetensors` files can share a stem, and the same
+voice read by the English model is a different narrator. Server logs are kept
+under `work/pocket/` for debugging.
+
 ## Publishing for the phone
 
 `publish.py` copies the two artefacts into the served directory and rewrites
@@ -377,10 +491,13 @@ EPUB is malformed (no `META-INF/container.xml`, missing OPF or spine item, no
 readable chapters), when the voice is not present in `--data-dir`, or when
 `ffmpeg` fails. Qwen failures name the sentence (text and source index) and
 remove the partial WAV; a sentence that reaches its token cap twice is a
-failure, not a very long unit. Nothing is silently skipped or replaced with
-silence. Argument combinations
-that cannot work (a named voice with `--engine qwen`, a missing or misplaced
-`--qwen-ref`, `--jobs` above 1) fail before any audio work starts.
+failure, not a very long unit. Pocket failures name the sentence the same way;
+a server that dies is restarted and the sentence retried once, and a second
+failure aborts the book rather than leaving a gap. Nothing is silently skipped
+or replaced with silence. Argument combinations that cannot work (a named voice
+with `--engine qwen` or `--engine pocket`, a missing or misplaced reference, a
+`--jobs` above 1, a Pocket voice that is not a `.safetensors`/WAV file) fail
+before any audio work starts.
 
 ## Tests
 
@@ -394,4 +511,6 @@ that cannot work (a named voice with `--engine qwen`, a missing or misplaced
 | `tests/test_voice.py` | language-to-voice defaults, cross-engine name rejection, language mismatch warning |
 | `tests/test_qwen_args.py` | Qwen engine validation: named voice, missing `--qwen-ref`, `--jobs`, gain parsing, `volumedetect` peak parsing (no GPU, no network) |
 | `tests/test_qwen_sampler.py` | sampler flags and range, `source.json` round-trip, resume refusal on either temperature, token-budget floor/scale/ceiling, cap detection and the single retry with a fake generator |
+| `tests/test_pocket_args.py` | Pocket engine validation: required `.safetensors`/WAV voice, `--jobs` versus `--pocket-jobs`, language mapping, flag rejection on the other engines |
+| `tests/test_pocket_backend.py` | streaming WAV with placeholder sizes, per-sentence `.part` write, zero-frame separators, loud failure on silence, restart-and-retry recovery, round-robin pool, pocket identity in `source.json` and resume refusal |
 | `tests/test_alignment.py` | `source_index` points at the pre-drop WAV name even when a zero-frame unit shifts the positional index |
