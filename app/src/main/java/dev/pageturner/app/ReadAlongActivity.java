@@ -40,8 +40,10 @@ import dev.pageturner.core.KindleClient;
 import dev.pageturner.core.KindleStatus;
 import dev.pageturner.core.PageMatcher;
 import dev.pageturner.core.PageText;
+import dev.pageturner.core.ProgressEntry;
 import dev.pageturner.core.Protocol;
 import dev.pageturner.core.Reanchor;
+import dev.pageturner.core.Resume;
 
 /**
  * Read along: plays a pre-generated audiobook for the book open on the Kindle
@@ -75,6 +77,8 @@ public class ReadAlongActivity extends Activity {
     private static final String KEY_CWA_URL = "cwa_url";
     private static final String KEY_CF_ID = "cf_access_id";
     private static final String KEY_CF_SECRET = "cf_access_secret";
+    /** Needed to find the library cache the library screen wrote. */
+    private static final String KEY_CWA_USER = "cwa_user";
     /** Shared with MainActivity: one interaction mode for both screens. */
     private static final String KEY_PAD_VERTICAL = "pad_vertical";
     private static final int SWIPE_THRESHOLD_DP = 56;
@@ -175,6 +179,10 @@ public class ReadAlongActivity extends Activity {
     private TextView sentenceLabel;
     private TextView statusLabel;
     private Button playButton;
+    /** Offered beside the cued position, before the reader commits to it. */
+    private TextView startOverButton;
+    /** Saved reading percentage while the screen is cued mid-book, else -1. */
+    private int resumePercent = -1;
     /** Shown only while the current page cannot be placed in the audiobook. */
     private LinearLayout missArea;
     private Button skipButton;
@@ -420,10 +428,25 @@ public class ReadAlongActivity extends Activity {
         sentenceCard.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // The status line explains a cued position; Start over sits beside it
+        // as the other half of that choice, without adding a row of its own.
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setPadding(pad, 0, pad, statusBottom);
+
         statusLabel = Ui.body(this, "");
         statusLabel.setTextColor(Ui.MUTED);
-        statusLabel.setPadding(pad, 0, pad, statusBottom);
-        root.addView(statusLabel);
+        statusRow.addView(statusLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        startOverButton = Ui.textButton(this, "Start over");
+        startOverButton.setVisibility(View.GONE);
+        startOverButton.setOnClickListener(v -> startOver());
+        statusRow.addView(startOverButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(statusRow);
 
         // A page the audiobook text does not contain is a recoverable state,
         // not a dead end: pause, show why, and let the reader choose between
@@ -583,6 +606,9 @@ public class ReadAlongActivity extends Activity {
         stopPolling();
         clearNetworkError();
         setKeepScreenOn(false);
+        if (startOverButton != null) {
+            startOverButton.setVisibility(View.GONE);
+        }
         if (player != null) {
             try {
                 player.pause();
@@ -646,6 +672,9 @@ public class ReadAlongActivity extends Activity {
         // Play would restart the audio under a page we cannot sync to. Skip and
         // Re-sync are the two actions that can resolve this state.
         playButton.setEnabled(false);
+        if (startOverButton != null) {
+            startOverButton.setVisibility(View.GONE);
+        }
         // Stay lit: Re-sync needs the network, and the screen going off is what
         // blocks it on the devices this app runs on.
         setKeepScreenOn(true);
@@ -919,15 +948,50 @@ public class ReadAlongActivity extends Activity {
                 PageText page = KindleClient.pageText(host);
                 PageMatcher.Range range = built.locateRange(page.text);
                 String editionWarning = EditionWarning.check(loaded, state.book, page.text);
-                ui.post(() -> begin(loaded, built, audio, page, range, editionWarning));
+                // Read the cached reading position on this worker: the start
+                // decision has to be made before the first frame is painted,
+                // and the cache is one small local file, not a network call.
+                ProgressEntry saved = savedProgress(state.book);
+                ui.post(() -> begin(loaded, built, audio, page, range,
+                        editionWarning, saved));
             } catch (IOException e) {
                 ui.post(() -> fail("Kindle at " + host + ": " + e.getMessage()));
             }
         });
     }
 
+    /**
+     * The saved position of the open book, or {@code null} when the library
+     * cache has none.
+     *
+     * <p>Progress lives in the library cache the library screen already
+     * maintains; reading it here avoids a second CWA request and keeps working
+     * offline. The book identity is the same slug the audiobook folder uses,
+     * so the entry that matches is also the entry for this audio.
+     */
+    private ProgressEntry savedProgress(String book) {
+        String slug = PageMatcher.slugFor(book);
+        if (slug.isEmpty()) {
+            return null;
+        }
+        String key = LibraryCache.key(
+                prefs.getString(KEY_CWA_URL, ""),
+                prefs.getString(KEY_CWA_USER, ""));
+        LibraryCache.State cache = LibraryCache.read(getFilesDir(), key);
+        if (cache == null || cache.progress == null) {
+            return null;
+        }
+        for (ProgressEntry entry : cache.progress) {
+            if (slug.equals(PageMatcher.slugFor(entry.name))) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
     private void begin(AudiobookAlignment loaded, PageMatcher built, File audio,
-                       PageText page, PageMatcher.Range range, String editionWarning) {
+                       PageText page, PageMatcher.Range range,
+                       String editionWarning, ProgressEntry saved) {
         if (released) {
             return;
         }
@@ -965,19 +1029,63 @@ public class ReadAlongActivity extends Activity {
             return;
         }
 
+        // The Kindle page still owns the range that turns when; the saved
+        // reading position owns where the listener starts. applyRange sets the
+        // range, then the seek below cues the chosen unit without playing.
         applyRange(page, range, true);
-        // The edition warning goes up before `start` so the first thing the
-        // reader sees is not a normal page status that hides the caveat.
-        if (editionWarning != null) {
-            warnStatus(editionWarning);
+
+        int cueUnit = 0;
+        int percent = -1;
+        String reason;
+        if (saved == null || saved.percent <= 0) {
+            reason = saved == null ? "no saved progress" : "saved progress is 0%";
+        } else if (saved.finished) {
+            // The end of a finished book is not a place to resume from.
+            reason = "saved progress is finished";
         } else {
-            status(pageStatus(page, range));
+            cueUnit = Resume.startUnit(saved.percent, false,
+                    loaded.startTimesMs(), loaded.endTimesMs(), loaded.paragraphKeys());
+            if (cueUnit == Resume.NO_UNIT) {
+                cueUnit = 0;
+                reason = "alignment has no units";
+            } else {
+                percent = Math.min(100, saved.percent);
+                reason = "saved progress";
+            }
         }
-        player.start();
-        applySpeed();
-        playButton.setText("Pause");
-        setKeepScreenOn(true);
-        startPolling();
+
+        long startMs = loaded.units.get(cueUnit).startMs();
+        player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0, startMs)));
+        seekAt = SystemClock.elapsedRealtime();
+        heardStart = false;
+        updateSentence(startMs);
+        updatePlaybackState();
+        Log.i(TAG, "read-along: start cue unit=" + cueUnit
+                + " percent=" + (percent < 0 ? "none" : percent)
+                + " reason=" + reason);
+
+        if (percent > 0) {
+            resumePercent = percent;
+            // The label is the reason the audio will not begin at unit zero.
+            playButton.setText("Continue from " + resumePercent + "%");
+            startOverButton.setVisibility(View.VISIBLE);
+            String message = "Saved reading position: " + resumePercent
+                    + "%. Press Continue to pick up there.";
+            if (editionWarning != null) {
+                warnStatus(message + "\n" + editionWarning);
+            } else {
+                status(message);
+            }
+        } else {
+            resumePercent = -1;
+            playButton.setText("Play");
+            startOverButton.setVisibility(View.GONE);
+            if (editionWarning != null) {
+                warnStatus(editionWarning);
+            } else {
+                status(pageStatus(page, range));
+            }
+        }
     }
 
     // ------------------------------------------------------------- download
@@ -1004,6 +1112,8 @@ public class ReadAlongActivity extends Activity {
         sentenceLabel.setText("");
         playButton.setText("Play");
         playButton.setEnabled(false);
+        resumePercent = -1;
+        startOverButton.setVisibility(View.GONE);
         refreshCatalog();
     }
 
@@ -1303,6 +1413,33 @@ public class ReadAlongActivity extends Activity {
         } else {
             play();
         }
+    }
+
+    /**
+     * Cues the audiobook at unit zero.
+     *
+     * <p>A saved percentage is an estimate, so the reader gets the other half
+     * of the choice: if the guess is wrong, the start of the book is one tap
+     * away. Playback stays wherever it was — paused remains paused — because
+     * this is a position change, not a transport command.
+     */
+    private void startOver() {
+        if (released || player == null || alignment == null || alignment.units.isEmpty()) {
+            return;
+        }
+        long startMs = alignment.units.get(0).startMs();
+        player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0, startMs)));
+        seekAt = SystemClock.elapsedRealtime();
+        heardStart = false;
+        updateSentence(startMs);
+        updatePlaybackState();
+        if (!playing()) {
+            playButton.setText("Play");
+        }
+        resumePercent = -1;
+        startOverButton.setVisibility(View.GONE);
+        status("Starting from the beginning.");
+        Log.i(TAG, "read-along: start over unit=0");
     }
 
     /**

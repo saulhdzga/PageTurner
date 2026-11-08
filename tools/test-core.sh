@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Compile and run the pure re-anchoring checks.
+# Compile and run the pure read-along checks.
 #
 # The project has no JUnit, so this is a plain javac harness: it needs only the
 # JDK, no Gradle, no Android SDK and no device. A local javac is used when one
@@ -17,7 +17,9 @@ CORE="core/src/main/java/dev/pageturner/core"
 SOURCES=(
     "$CORE/PageMatcher.java"
     "$CORE/Reanchor.java"
+    "$CORE/Resume.java"
     "tools/core-check/ReanchorCheck.java"
+    "tools/core-check/ResumeCheck.java"
 )
 
 if command -v javac >/dev/null 2>&1; then
@@ -25,6 +27,7 @@ if command -v javac >/dev/null 2>&1; then
     trap 'rm -rf "$OUT"' EXIT
     javac -d "$OUT" "${SOURCES[@]}"
     java -cp "$OUT" dev.pageturner.core.ReanchorCheck
+    java -cp "$OUT" dev.pageturner.core.ResumeCheck
     exit 0
 fi
 
@@ -33,6 +36,7 @@ echo "==> no local javac; compiling on $LAB in $REMOTE"
 tar -C "$PROJECT_DIR" -cf - "${SOURCES[@]}" \
     | ssh "$LAB" "tar -xf - -C '$REMOTE'"
 ssh "$LAB" "docker run --rm -v '$REMOTE':/src -w /src '$IMAGE' bash -lc '
-    rm -rf /tmp/reanchor-out && mkdir -p /tmp/reanchor-out &&
-    javac -d /tmp/reanchor-out $CORE/PageMatcher.java $CORE/Reanchor.java tools/core-check/ReanchorCheck.java &&
-    java -cp /tmp/reanchor-out dev.pageturner.core.ReanchorCheck'"
+    rm -rf /tmp/core-check-out && mkdir -p /tmp/core-check-out &&
+    javac -d /tmp/core-check-out $CORE/PageMatcher.java $CORE/Reanchor.java $CORE/Resume.java tools/core-check/ReanchorCheck.java tools/core-check/ResumeCheck.java &&
+    java -cp /tmp/core-check-out dev.pageturner.core.ReanchorCheck &&
+    java -cp /tmp/core-check-out dev.pageturner.core.ResumeCheck'"
