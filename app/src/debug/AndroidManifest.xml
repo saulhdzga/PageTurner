@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      Debug builds only. The documented emulator workflow serves the lab's
+      audiobook tree at http://10.0.2.2:PORT, and the platform default for
+      targetSdk 34 refuses cleartext. Release builds keep that default: the
+      real lab is reached over HTTPS through Cloudflare Access.
+    -->
+    <application android:usesCleartextTraffic="true" />
+
+</manifest>

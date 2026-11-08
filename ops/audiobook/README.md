@@ -318,8 +318,28 @@ into one book.
 
 ```bash
 python3 publish.py --out /tmp/ab-daemon-edge --dest ~/docker/calibre-web-automated/audiobooks \
-    --slug daniel-su-rez-daemon
+    --slug daniel-su-rez-daemon --render jorge-t07 --calibre-id 2
 ```
+
+Every publish also writes `manifest.json` beside the pair with the SHA-256 and
+size of both files, the render id, voice, duration and unit count. The phone
+verifies both hashes once at download time and caches the result in
+`verified.json`; a pair that does not match is refused with an error naming the
+file, never played as if it were fine. A publication without a manifest is an
+older render and still plays, unverified.
+
+`--render` names the take (default: a UTC timestamp plus the engine). The latest
+render is copied to the slug root so existing clients keep working, and every
+render is retained under `<slug>/renders/<id>/` and listed in `index.json`; the
+app offers the list when a book has more than one.
+
+`--calibre-id` adds the M4B to an existing Calibre record as a format by running
+`calibredb add_format` in the CWA container. Because CWA installs its Calibre
+binaries at container start rather than in the image, the file is copied into
+the live container, used, and removed. `--calibre-container` (default
+`calibre-web-automated`) and `--calibre-library` (default `/calibre-library`)
+select the target. Docker or container failures are warnings: the audiobook is
+already published.
 
 On the lab that directory is mounted read-only into the public Caddy container
 and served at `/ingest/audiobooks/*` via `handle_path`, deliberately under

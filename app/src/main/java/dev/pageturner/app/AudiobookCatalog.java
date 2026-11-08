@@ -50,6 +50,9 @@ public final class AudiobookCatalog {
      */
     private static final Pattern SAFE_SLUG = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
 
+    /** Render ids travel the same way: an index entry, then a URL path segment. */
+    private static final Pattern SAFE_RENDER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
+
     private AudiobookCatalog() {
     }
 
@@ -76,9 +79,14 @@ public final class AudiobookCatalog {
         public final int units;
         public final long bytes;
         public final String published;
+        /** Id of the render the slug root currently serves, or "" when unversioned. */
+        public final String render;
+        /** Every retained render, oldest id first; never empty. */
+        public final List<Render> renders;
 
         Entry(String slug, String title, String author, String language, String voice,
-              String engine, double duration, int units, long bytes, String published) {
+              String engine, double duration, int units, long bytes, String published,
+              String render, List<Render> renders) {
             this.slug = slug;
             this.title = title == null ? "" : title;
             this.author = author == null ? "" : author;
@@ -89,6 +97,8 @@ public final class AudiobookCatalog {
             this.units = units;
             this.bytes = bytes;
             this.published = published == null ? "" : published;
+            this.render = render == null ? "" : render;
+            this.renders = renders;
         }
 
         /**
@@ -99,9 +109,75 @@ public final class AudiobookCatalog {
             return bytes <= 0 ? 0 : Math.max(1, Math.round(bytes / 1_000_000.0));
         }
 
+        /** The render a download should use when the reader does not choose one. */
+        public Render current() {
+            for (Render candidate : renders) {
+                if (candidate.current) {
+                    return candidate;
+                }
+            }
+            for (Render candidate : renders) {
+                if (!render.isEmpty() && render.equals(candidate.id)) {
+                    return candidate;
+                }
+            }
+            return renders.get(0);
+        }
+
         @Override
         public String toString() {
             return author.isEmpty() ? title : title + " — " + author;
+        }
+    }
+
+    /**
+     * One retained render of a book. An old index has no render list; the
+     * single synthetic entry then points at the slug root, which is exactly
+     * what the app used before render ids existed.
+     */
+    public static final class Render {
+        /** Empty for the root-only layout of an older publication. */
+        public final String id;
+        public final boolean current;
+        public final String voice;
+        public final String engine;
+        public final double duration;
+        public final int units;
+        public final long bytes;
+        public final String published;
+
+        Render(String id, boolean current, String voice, String engine, double duration,
+               int units, long bytes, String published) {
+            this.id = id == null ? "" : id;
+            this.current = current;
+            this.voice = voice == null ? "" : voice;
+            this.engine = engine == null ? "" : engine;
+            this.duration = duration;
+            this.units = units;
+            this.bytes = bytes;
+            this.published = published == null ? "" : published;
+        }
+
+        /**
+         * What the chooser shows. Voice alone is not enough: two renders of the
+         * same voice can differ by engine and sampler, and the reader is
+         * choosing which one they want to hear.
+         */
+        public String label() {
+            String who;
+            if (voice.isEmpty()) {
+                who = engine.isEmpty() ? id : engine;
+            } else if (engine.isEmpty()) {
+                who = voice;
+            } else {
+                who = voice + " (" + engine + ")";
+            }
+            if (who.isEmpty()) {
+                who = "render";
+            }
+            int minutes = (int) Math.round(duration / 60.0);
+            String length = minutes > 0 ? " · " + minutes + " min" : "";
+            return who + length + (current ? " · current" : "");
         }
     }
 
@@ -139,17 +215,25 @@ public final class AudiobookCatalog {
                     // Without a slug the book cannot be addressed at all.
                     continue;
                 }
+                String voice = b.optString("voice");
+                String engine = b.optString("engine");
+                double duration = b.optDouble("duration", 0);
+                int units = b.optInt("units", 0);
+                long bytes = b.optLong("bytes", 0);
+                String published = b.optString("published");
                 out.add(new Entry(
                         slug,
                         b.optString("title"),
                         b.optString("author"),
                         b.optString("language"),
-                        b.optString("voice"),
-                        b.optString("engine"),
-                        b.optDouble("duration", 0),
-                        b.optInt("units", 0),
-                        b.optLong("bytes", 0),
-                        b.optString("published")));
+                        voice,
+                        engine,
+                        duration,
+                        units,
+                        bytes,
+                        published,
+                        b.optString("render"),
+                        renders(b, voice, engine, duration, units, bytes, published)));
             }
             return out;
         } catch (JSONException e) {
@@ -160,23 +244,76 @@ public final class AudiobookCatalog {
     }
 
     /**
-     * Downloads both artefacts of one book into {@code destDir}, leaving it in
-     * the layout the player expects: {@code audio.m4b} and {@code alignment.json}.
+     * The render list of one index entry.
+     *
+     * <p>An index written before render ids existed has no list; the root is
+     * the only place its files can be, so one synthetic root render keeps every
+     * caller on the same code path. Entries with an unusable id are dropped
+     * rather than turned into a download URL.
+     */
+    private static List<Render> renders(JSONObject book, String voice, String engine,
+                                        double duration, int units, long bytes,
+                                        String published) {
+        List<Render> out = new ArrayList<>();
+        JSONArray array = book.optJSONArray("renders");
+        for (int i = 0; array != null && i < array.length(); i++) {
+            JSONObject item = array.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            String id = item.optString("id", "");
+            if (id.isEmpty() || !SAFE_RENDER.matcher(id).matches()) {
+                continue;
+            }
+            out.add(new Render(
+                    id,
+                    item.optBoolean("current", false),
+                    item.optString("voice", voice),
+                    item.optString("engine", engine),
+                    item.optDouble("duration", duration),
+                    item.optInt("units", units),
+                    item.optLong("bytes", bytes),
+                    item.optString("published", published)));
+        }
+        if (out.isEmpty()) {
+            out.add(new Render("", true, voice, engine, duration, units, bytes, published));
+        }
+        return out;
+    }
+
+    /**
+     * Downloads one render of a book into {@code destDir}, leaving it in the
+     * layout the player expects: {@code audio.m4b} and {@code alignment.json}
+     * at the folder root.
      *
      * <p>The audio goes first and the alignment last. The app treats the folder
      * as a local audiobook when {@code alignment.json} is present, so writing it
      * at the very end means a download interrupted between the two files can
      * never masquerade as a complete one.
      *
+     * <p>The manifest is fetched after both files and each one is checked
+     * against it before this method returns; a mismatch throws, naming the
+     * file. An older publication has no manifest, and then there is nothing to
+     * check, which is the behaviour the app had before render ids existed.
+     *
+     * @param renderId retained render to fetch, or null/empty for the slug root
      * @param listener progress sink, called on the caller's thread; may be null
      * @throws IOException on any failure, with the HTTP code when there is one
      */
     public static void download(String baseUrl, String cfId, String cfSecret, String slug,
-                                File destDir, ProgressListener listener) throws IOException {
+                                String renderId, File destDir, ProgressListener listener)
+            throws IOException {
         if (slug == null || !SAFE_SLUG.matcher(slug).matches()) {
             throw new IOException("bad audiobook slug: " + slug);
         }
+        String render = renderId == null ? "" : renderId;
+        if (!render.isEmpty() && !SAFE_RENDER.matcher(render).matches()) {
+            throw new IOException("bad render id: " + render);
+        }
         String root = CwaClient.normalizeBase(baseUrl) + "/ingest/audiobooks/" + slug + "/";
+        if (!render.isEmpty()) {
+            root += "renders/" + render + "/";
+        }
         if (!destDir.isDirectory() && !destDir.mkdirs()) {
             throw new IOException("cannot create " + destDir.getAbsolutePath());
         }
@@ -191,6 +328,59 @@ public final class AudiobookCatalog {
             listener.onProgress(audio.length(), total < 0 ? 0 : total);
         }
         transfer(root + ALIGNMENT, new File(destDir, ALIGNMENT), cfId, cfSecret, null);
+
+        File manifestFile = new File(destDir, AudiobookManifest.FILE);
+        AudiobookManifest manifest = fetchManifest(
+                root + AudiobookManifest.FILE, manifestFile, cfId, cfSecret);
+        if (manifest == null) {
+            // No manifest means an older publication, not a broken one: drop
+            // anything left from a previous download so playback does not
+            // verify today's files against another render's record.
+            manifestFile.delete();
+            AudiobookManifest.forget(destDir);
+            return;
+        }
+        // Hashes both files once, here, and caches the result so playback does
+        // not pay for it again.
+        AudiobookManifest.verifyOnce(destDir, manifestFile);
+    }
+
+    /**
+     * Downloads {@code manifest.json}, writing it beside the artefacts.
+     *
+     * @return the parsed manifest, or null when the publication predates them
+     */
+    private static AudiobookManifest fetchManifest(String url, File target,
+                                                   String cfId, String cfSecret)
+            throws IOException {
+        HttpURLConnection connection = open(url, cfId, cfSecret);
+        File part = new File(target.getParentFile(), target.getName() + ".part");
+        try {
+            int code = connection.getResponseCode();
+            if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+                return null;
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException(AudiobookManifest.FILE + " HTTP " + code);
+            }
+            try (InputStream in = new BufferedInputStream(connection.getInputStream());
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(part))) {
+                byte[] buffer = new byte[BUFFER];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+            }
+            if (!part.renameTo(target)) {
+                throw new IOException("could not move " + AudiobookManifest.FILE + " into place");
+            }
+        } finally {
+            if (part.exists()) {
+                part.delete();
+            }
+            connection.disconnect();
+        }
+        return AudiobookManifest.read(target);
     }
 
     /**
