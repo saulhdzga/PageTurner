@@ -92,3 +92,50 @@ is `exported="false"` and the shell gets a `Permission Denial`.
 - Changing the URL or user changes the file name. The app deletes caches for
   accounts it no longer has configured (`LibraryCache.prune`), so regenerate
   instead of renaming the file.
+
+## Mock Kindle
+
+`mock_kindle.py` answers the UDP protocol from a script, so the read-along
+screen can be driven with no Kindle. It is stdlib-only and speaks the same
+packets as `pageturn.koplugin`: `ping`, `next`, `prev`, `status`, `text`,
+plus `diag` for the heartbeat work.
+
+Run it on the machine the emulator can reach. Inside `android-container`,
+`0.0.0.0` on port 9099 is reachable from the guest as **`10.0.2.2`** (the
+emulator's host alias), which is the address to store as `kindle_ip`.
+
+```sh
+# Write a script, the matching alignment.json and a silent audio.wav.
+python3 ops/app-dev/mock_kindle.py --write-fixtures /tmp/reanchor
+
+# Serve the built-in drift fixture.
+python3 ops/app-dev/mock_kindle.py --demo-drift
+
+# Or serve a file, with a timer that simulates the reader turning pages.
+python3 ops/app-dev/mock_kindle.py --script /tmp/reanchor/script.tsv \
+    --auto-advance-ms 8000 --transcript /tmp/mock-kindle.log
+```
+
+The script is TSV, one page per step:
+
+```
+# page<TAB>pages<TAB>text
+1	10	The first page on screen.
+1	10	The same page number, but text from page three.
+```
+
+The page number and the text are separate on purpose. Drift is a page whose
+text belongs to another page, and consecutive steps may keep the same page
+number while the text moves; that is the case the page-number poll cannot see,
+so it exercises the periodic re-anchor rather than the page-turn path.
+
+Two commands are test controls, not part of the device protocol:
+
+- `goto <step>` jumps to a script step, so a host can inject a drift at a
+  chosen moment instead of waiting for the timer.
+- `drop <command>|none` stops answering one command while the rest keep
+  working, which is how a sleeping Kindle looks to a single request.
+
+`--transcript FILE` appends every request, reply and drop with a timestamp. A
+device session can be reviewed from that file the same way the app's logcat
+line (`PageTurner/media`) is reviewed.

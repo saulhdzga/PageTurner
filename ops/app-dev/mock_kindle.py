@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""A fake Kindle that speaks the PageTurner UDP protocol.
+
+The app normally talks to KOReader's `pageturn.koplugin` over plain-text UDP on
+port 9099. That plugin needs a jailbroken Kindle and a book open, which makes
+the read-along screens impossible to exercise in an emulator. This responder
+answers the same commands from a script, so the app can be driven with no
+hardware.
+
+It is deliberately stdlib-only: the emulator container has Python 3 and no
+package manager, and a test helper is not worth a dependency.
+
+Script format
+-------------
+
+Tab-separated pages, one per step, in this order::
+
+    # page<TAB>pages<TAB>text
+    1       10      The first page on screen.
+    2       10      The second page on screen.
+
+Blank lines and ``#`` comments are ignored. The page number is what ``status``
+reports; the text is what ``text`` reports. They are separate on purpose: drift
+is a page whose text belongs to another page, including consecutive steps with
+the *same* page number and different text. The second case is how the periodic
+re-anchor is tested, because the app's page poll sees no page turn at all.
+
+Commands
+--------
+
+``ping``, ``next``, ``prev``, ``ok``, ``status``, ``text``, ``diag``, ``help``.
+``next`` and ``prev`` move through the script; ``--auto-advance-ms`` also moves
+it on a timer, which simulates a reader turning pages on the device. The script
+does not wrap: at the end the last page stays up.
+
+``goto <step>`` and ``drop <command>|none`` are test controls, not part of the
+device protocol. ``goto`` jumps to a script step, which lets a host inject a
+text drift while the reported page number stays the same; that is how the
+periodic re-anchor is exercised without waiting for a page turn. ``drop``
+stops answering one command while the others keep working, which is how a
+sleeping Kindle looks to a single request.
+
+Examples
+--------
+
+Run the built-in drift fixture and write the files the app needs::
+
+    python3 ops/app-dev/mock_kindle.py --write-fixtures /tmp/reanchor
+    python3 ops/app-dev/mock_kindle.py --demo-drift --port 9099
+
+Answer a scripted file::
+
+    python3 ops/app-dev/mock_kindle.py --script /tmp/reanchor/script.tsv \\
+        --book /mnt/us/documents/Calibre/readalong-drift.epub \\
+        --auto-advance-ms 8000 --transcript /tmp/mock-kindle.log
+
+Features 6 (heartbeat) and 9 (UDP auth) are expected to reuse the responder:
+heartbeat needs ``ping``/``status`` while the device is idle, and auth needs to
+inspect or reject a datagram before it is handled. Both fit the command table
+below, so extend it rather than forking this file.
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import wave
+
+DEFAULT_PORT = 9099
+DEFAULT_BOOK = "/mnt/us/documents/Calibre/readalong-drift.epub"
+DEMO_SENTENCES_PER_PAGE = 3
+DEMO_PAGES = 10
+DEMO_UNIT_SECONDS = 2.0
+DEMO_SAMPLE_RATE = 8000
+
+
+class Step:
+    """One scripted page: what status reports and what text returns."""
+
+    __slots__ = ("page", "pages", "text")
+
+    def __init__(self, page, pages, text):
+        self.page = page
+        self.pages = pages
+        self.text = text
+
+
+def parse_script(path):
+    steps = []
+    with open(path, "r", encoding="utf-8") as handle:
+        for number, raw in enumerate(handle, 1):
+            line = raw.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t", 2)
+            if len(parts) < 3:
+                raise ValueError(f"{path}:{number}: expected page<TAB>pages<TAB>text")
+            try:
+                page = int(parts[0])
+                pages = int(parts[1])
+            except ValueError as exc:
+                raise ValueError(f"{path}:{number}: {exc}") from exc
+            steps.append(Step(page, pages, parts[2]))
+    if not steps:
+        raise ValueError(f"{path}: no pages")
+    return steps
+
+
+def demo_sentence(page, index):
+    """A unique, human-readable sentence for the built-in fixture."""
+    return (f"Page {page} sentence {index} belongs to this page and to no other "
+            f"page in the demonstration book.")
+
+
+def demo_steps():
+    """
+    A ten-page book with three kinds of page.
+
+    Steps 3 and 6 keep the same page number as their predecessor while serving
+    another page's text. That is a mismatch the page-number poll cannot see, so
+    only the windowed re-anchor can correct it.
+    """
+    # page -> served text page, or a driver tuple (page, source page).
+    script = [
+        (1, 1), (2, 2), (3, 3),
+        (3, 5),                  # same page number, text two pages ahead
+        (4, 4), (5, 5), (6, 6),
+        (6, 3),                  # same page number, text three pages behind
+        (7, 7), (8, 8), (9, 9), (10, 10),
+    ]
+    steps = []
+    for page, source in script:
+        text = " ".join(demo_sentence(source, i) for i in range(DEMO_SENTENCES_PER_PAGE))
+        steps.append(Step(page, DEMO_PAGES, text))
+    return steps
+
+
+def demo_alignment():
+    """The alignment.json the app needs, built from the same sentences."""
+    units = []
+    index = 0
+    start = 0.0
+    for page in range(1, DEMO_PAGES + 1):
+        for sentence in range(DEMO_SENTENCES_PER_PAGE):
+            units.append({
+                "index": index,
+                "text": demo_sentence(page, sentence),
+                "start": round(start, 3),
+                "end": round(start + DEMO_UNIT_SECONDS, 3),
+            })
+            index += 1
+            start += DEMO_UNIT_SECONDS
+    return {
+        "schema": 1,
+        "book": {"title": "Read-along drift test", "language": "en"},
+        "audio": {"file": "audio.wav"},
+        "units": units,
+    }
+
+
+def write_demo_audio(path, alignment):
+    """A silent WAV long enough for every unit. The app only needs a player."""
+    total = alignment["units"][-1]["end"] if alignment["units"] else 1.0
+    frames = int(total * DEMO_SAMPLE_RATE)
+    with wave.open(path, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(DEMO_SAMPLE_RATE)
+        audio.writeframes(b"\x00\x00" * frames)
+
+
+def write_fixtures(directory):
+    os.makedirs(directory, exist_ok=True)
+    script = os.path.join(directory, "script.tsv")
+    alignment_path = os.path.join(directory, "alignment.json")
+    audio_path = os.path.join(directory, "audio.wav")
+
+    with open(script, "w", encoding="utf-8") as handle:
+        handle.write("# page\tpages\ttext\n")
+        for step in demo_steps():
+            handle.write(f"{step.page}\t{step.pages}\t{step.text}\n")
+
+    alignment = demo_alignment()
+    with open(alignment_path, "w", encoding="utf-8") as handle:
+        json.dump(alignment, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    write_demo_audio(audio_path, alignment)
+
+    print(f"script:    {script}")
+    print(f"alignment: {alignment_path}")
+    print(f"audio:     {audio_path}")
+    print(f"book:      {DEFAULT_BOOK}")
+
+
+class MockKindle:
+    def __init__(self, steps, book, battery, light, transcript=None):
+        self.steps = steps
+        self.book = book
+        self.battery = battery
+        self.light = light
+        self.index = 0
+        self.lock = threading.Lock()
+        self.transcript = transcript
+        self.ended = False
+        self.dropped = set()
+
+    def current(self):
+        return self.steps[self.index]
+
+    def advance(self, delta):
+        with self.lock:
+            moved = self.index
+            self.index = max(0, min(len(self.steps) - 1, self.index + delta))
+            if self.index == len(self.steps) - 1 and moved != self.index:
+                self.ended = True
+            return self.current()
+
+    def status_json(self):
+        with self.lock:
+            step = self.current()
+            percent = int(round(100.0 * step.page / step.pages)) if step.pages else 0
+            return json.dumps({
+                "in_book": True,
+                "book": self.book,
+                "page": step.page,
+                "pages": step.pages,
+                "percent": percent,
+                "battery": self.battery,
+                "light": self.light,
+            }, separators=(",", ":"))
+
+    def text_json(self):
+        with self.lock:
+            step = self.current()
+            # The plugin replaces control characters with spaces so the reply
+            # stays single-line JSON; mirror that here.
+            text = "".join(" " if ord(char) < 32 else char for char in step.text)
+            return json.dumps({
+                "page": step.page,
+                "pages": step.pages,
+                "chars": len(text),
+                "pos0": "/body/DocFragment[1]/body/p[1]/text().0",
+                "pos1": "/body/DocFragment[1]/body/p[1]/text().1",
+                "text": text,
+            }, ensure_ascii=False, separators=(",", ":"))
+
+    def command(self, raw):
+        command = raw.strip()
+        if not command:
+            return "error: empty command"
+        name = command.split(None, 1)[0]
+
+        if name in self.dropped:
+            # A test can make one command hang while the rest still answers,
+            # which is how a sleeping Kindle looks to a single request.
+            return None
+
+        if name == "ping":
+            return "pong"
+        if name == "next":
+            self.advance(1)
+            return "ok"
+        if name == "prev":
+            self.advance(-1)
+            return "ok"
+        if name == "ok":
+            return "ok"
+        if name == "status":
+            return self.status_json()
+        if name == "text":
+            return self.text_json()
+        if name == "goto":
+            # Test control, not part of the device protocol: jump to a script
+            # step so a host can inject a drift while the page number stays
+            # the same. The app never sends this.
+            parts = command.split(None, 1)
+            if len(parts) < 2:
+                return "error: goto needs a step index"
+            try:
+                target = int(parts[1])
+            except ValueError:
+                return "error: goto needs a number"
+            with self.lock:
+                self.index = max(0, min(len(self.steps) - 1, target))
+                return f"ok: step {self.index} page {self.current().page}"
+        if name == "drop":
+            # Test control: drop a command (simulate a hung kindle), or clear.
+            parts = command.split(None, 1)
+            if len(parts) < 2:
+                return "error: drop needs a command or none"
+            target = parts[1].strip()
+            with self.lock:
+                if target == "none":
+                    self.dropped.clear()
+                else:
+                    self.dropped.add(target)
+                return "ok: dropping " + (",".join(sorted(self.dropped)) or "none")
+        if name == "diag":
+            # The heartbeat feature will ask for this shape; returning the
+            # same keys now means one mock serves both features.
+            return json.dumps({
+                "input_hook": True,
+                "charging": False,
+                "can_suspend": True,
+                "suspend_timeout": 900,
+                "pause_auto_suspend": False,
+                "keepalive": 0,
+                "input_subscribers": 1,
+            }, separators=(",", ":"))
+        if name == "help":
+            return "ping next prev ok status text diag help"
+        return f"error: unknown command {name}"
+
+    def append_transcript(self, request, reply):
+        if not self.transcript:
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        with open(self.transcript, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp}\t{request}\t{reply}\n")
+
+
+def auto_advance(kindle, interval_ms):
+    interval = interval_ms / 1000.0
+    while True:
+        time.sleep(interval)
+        before = kindle.index
+        kindle.advance(1)
+        if kindle.index != before:
+            step = kindle.current()
+            print(f"auto-advance: step {kindle.index} page {step.page} "
+                  f"({len(step.text)} chars)", flush=True)
+        elif kindle.ended:
+            # Nothing left to show; leaving the last page up is closer to a
+            # reader who stopped turning than wrapping to page one.
+            return
+
+
+def serve(args):
+    if args.demo_drift:
+        steps = demo_steps()
+    else:
+        if not args.script:
+            raise SystemExit("either --script or --demo-drift is required")
+        steps = parse_script(args.script)
+
+    kindle = MockKindle(steps, book=args.book, battery=args.battery,
+                        light=args.light, transcript=args.transcript)
+
+    if args.auto_advance_ms > 0:
+        thread = threading.Thread(target=auto_advance,
+                                  args=(kindle, args.auto_advance_ms),
+                                  daemon=True)
+        thread.start()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((args.bind, args.port))
+    print(f"mock kindle listening on {args.bind}:{args.port} "
+          f"({len(steps)} scripted pages)", flush=True)
+
+    try:
+        while True:
+            data, address = sock.recvfrom(65535)
+            request = data.decode("utf-8", "replace")
+            reply = kindle.command(request)
+            if reply is None:
+                if not args.quiet:
+                    print(f"{address[0]}:{address[1]}  {request.strip()!r} -> "
+                          f"(dropped)", flush=True)
+                kindle.append_transcript(request.strip(), "<dropped>")
+                continue
+            if not args.quiet:
+                print(f"{address[0]}:{address[1]}  {request.strip()!r} -> "
+                      f"{reply[:120]!r}", flush=True)
+            kindle.append_transcript(request.strip(), reply)
+            sock.sendto(reply.encode("utf-8"), address)
+    except KeyboardInterrupt:
+        print("\nstopped", flush=True)
+    finally:
+        sock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fake Kindle: answer the PageTurner UDP protocol from a script.")
+    parser.add_argument("--script", help="TSV file: page<TAB>pages<TAB>text")
+    parser.add_argument("--demo-drift", action="store_true",
+                        help="use the built-in ten-page drift fixture")
+    parser.add_argument("--write-fixtures", metavar="DIR",
+                        help="write script.tsv, alignment.json and audio.wav, then exit")
+    parser.add_argument("--bind", default="0.0.0.0", help="address to bind (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help=f"UDP port (default {DEFAULT_PORT})")
+    parser.add_argument("--book", default=DEFAULT_BOOK,
+                        help="book path reported by status and text")
+    parser.add_argument("--battery", type=int, default=100,
+                        help="battery percentage reported by status")
+    parser.add_argument("--light", type=int, default=0,
+                        help="frontlight level reported by status")
+    parser.add_argument("--auto-advance-ms", type=int, default=0,
+                        metavar="MS",
+                        help="advance the script on a timer; simulates the reader turning pages")
+    parser.add_argument("--transcript", metavar="FILE",
+                        help="append every request/reply to FILE")
+    parser.add_argument("--quiet", action="store_true", help="do not print each request")
+    args = parser.parse_args()
+
+    if args.write_fixtures:
+        write_fixtures(args.write_fixtures)
+        return
+    try:
+        serve(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

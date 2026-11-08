@@ -32,6 +32,7 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -40,6 +41,7 @@ import dev.pageturner.core.KindleStatus;
 import dev.pageturner.core.PageMatcher;
 import dev.pageturner.core.PageText;
 import dev.pageturner.core.Protocol;
+import dev.pageturner.core.Reanchor;
 
 /**
  * Read along: plays a pre-generated audiobook for the book open on the Kindle
@@ -84,6 +86,19 @@ public class ReadAlongActivity extends Activity {
      * within a couple of seconds.
      */
     private static final long PAGE_CHECK_MS = 2500;
+    /**
+     * A full page of text is far more expensive than a page number, so the
+     * windowed re-anchor runs on its own slow timer. Page checks ask the
+     * Kindle's {@code status} (a few dozen bytes); only this loop and a page
+     * turn ask for {@code text}.
+     */
+    private static final long REANCHOR_MS = 12_000;
+    /**
+     * Also verify the page after this many placements. A page turn already
+     * fetched its text, but three turns without a periodic check is enough for
+     * a one-page drift to become three pages of narration.
+     */
+    private static final int REANCHOR_EVERY_PAGES = 3;
     /** A page turn that fails this many times in a row stops with an error. */
     private static final int MAX_FAILURES = 3;
     /**
@@ -141,6 +156,14 @@ public class ReadAlongActivity extends Activity {
     private boolean skipActive;
     /** The title/language check said the audiobook came from another edition. */
     private boolean editionMismatch;
+    /**
+     * Page placements since the last windowed text check. A placement is any
+     * page the audio was moved onto; three of them arm an early re-anchor.
+     */
+    private int placements;
+    /** Last backward correction, so the same target cannot be replayed in a loop. */
+    private long lastBackSeekAt = Long.MIN_VALUE;
+    private int lastBackSeekTarget = -1;
     private boolean polling;
     private boolean released;
 
@@ -808,7 +831,9 @@ public class ReadAlongActivity extends Activity {
         hideMiss();
         skipActive = false;
         status(pageStatus(page, range) + " \u2014 resuming.");
+        logCorrection("resync", page, range);
         applyRange(page, range, true);
+        notePlacement();
         play();
     }
 
@@ -1258,6 +1283,9 @@ public class ReadAlongActivity extends Activity {
         missedPage = null;
         skipActive = false;
         editionMismatch = false;
+        placements = 0;
+        lastBackSeekAt = Long.MIN_VALUE;
+        lastBackSeekTarget = -1;
         if (missArea != null) {
             missArea.setVisibility(View.GONE);
         }
@@ -1401,14 +1429,17 @@ public class ReadAlongActivity extends Activity {
         polling = true;
         ui.removeCallbacks(poll);
         ui.removeCallbacks(pageCheck);
+        ui.removeCallbacks(reanchorCheck);
         ui.postDelayed(poll, POLL_MS);
         ui.postDelayed(pageCheck, PAGE_CHECK_MS);
+        ui.postDelayed(reanchorCheck, REANCHOR_MS);
     }
 
     private void stopPolling() {
         polling = false;
         ui.removeCallbacks(poll);
         ui.removeCallbacks(pageCheck);
+        ui.removeCallbacks(reanchorCheck);
     }
 
     // ------------------------------------------------------ network blocked
@@ -1496,8 +1527,14 @@ public class ReadAlongActivity extends Activity {
                 ui.postDelayed(this, PAGE_CHECK_MS);
                 return;
             }
+            if (matcher == null) {
+                // The audiobook was released while the block was being retried.
+                return;
+            }
             turning = true;
-            net.execute(ReadAlongActivity.this::syncPageOnWorker);
+            final int from = windowFrom();
+            final int to = windowTo();
+            net.execute(() -> syncPageTextOnWorker(from, to));
         }
     };
 
@@ -1548,9 +1585,36 @@ public class ReadAlongActivity extends Activity {
             // check would only put the screen back into the same miss state.
             if (!turning && !awaitingText && !skipActive && matcher != null && playing()) {
                 turning = true;
-                net.execute(ReadAlongActivity.this::syncPageOnWorker);
+                // The page number is a few bytes; the page text is a whole
+                // screen and is only fetched when the number moved.
+                final int knownPage = lastPage;
+                final int from = windowFrom();
+                final int to = windowTo();
+                net.execute(() -> checkPageOnWorker(knownPage, from, to));
             }
             ui.postDelayed(this, PAGE_CHECK_MS);
+        }
+    };
+
+    /**
+     * The slow text check that keeps the audio and the page together.
+     *
+     * <p>It samples the window around the unit actually being spoken, not the
+     * page range the last match produced: after a backward drift the range is
+     * behind the audio, and a window around the stale range would only find the
+     * same text again and agree with itself.
+     */
+    private final Runnable reanchorCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (released || !polling) {
+                return;
+            }
+            if (!turning && !awaitingText && !skipActive && !netBlocked
+                    && matcher != null && alignment != null && playing()) {
+                requestReanchor();
+            }
+            ui.postDelayed(this, REANCHOR_MS);
         }
     };
 
@@ -1587,6 +1651,8 @@ public class ReadAlongActivity extends Activity {
         }
         turning = true;
         status("Turning...");
+        final int from = windowFrom();
+        final int to = windowTo();
         net.execute(() -> {
             try {
                 String reply = Protocol.send(host, Protocol.CMD_NEXT, 3000);
@@ -1597,7 +1663,7 @@ public class ReadAlongActivity extends Activity {
                 ui.post(() -> turnFailed(e, "next: ", false));
                 return;
             }
-            fetchPageTextOnWorker(false);
+            fetchPageTextOnWorker(false, from, to);
         });
     }
 
@@ -1615,6 +1681,8 @@ public class ReadAlongActivity extends Activity {
         }
         turning = true;
         status(forward ? "Next page..." : "Previous page...");
+        final int from = windowFrom();
+        final int to = windowTo();
         net.execute(() -> {
             try {
                 String reply = Protocol.send(host,
@@ -1627,7 +1695,7 @@ public class ReadAlongActivity extends Activity {
                 ui.post(() -> turnFailed(e, label, false));
                 return;
             }
-            fetchPageTextOnWorker(true);
+            fetchPageTextOnWorker(true, from, to);
         });
     }
 
@@ -1636,10 +1704,12 @@ public class ReadAlongActivity extends Activity {
             return;
         }
         turning = true;
-        net.execute(() -> fetchPageTextOnWorker(false));
+        final int from = windowFrom();
+        final int to = windowTo();
+        net.execute(() -> fetchPageTextOnWorker(false, from, to));
     }
 
-    private void fetchPageTextOnWorker(boolean seek) {
+    private void fetchPageTextOnWorker(boolean seek, int from, int to) {
         PageText page;
         try {
             page = KindleClient.pageText(host);
@@ -1647,7 +1717,7 @@ public class ReadAlongActivity extends Activity {
             ui.post(() -> turnFailed(e, "text: ", true));
             return;
         }
-        PageMatcher.Range range = matcher == null ? null : matcher.locateRange(page.text);
+        PageMatcher.Range range = locatePage(page, from, to);
         ui.post(() -> onAdvanced(page, range, seek));
     }
 
@@ -1664,20 +1734,290 @@ public class ReadAlongActivity extends Activity {
         }
         hideMiss();
         skipActive = false;
-        status(pageStatus(page, range));
-        // Our own turn leaves the audio alone (it is already mid-sentence at
-        // the boundary); a manual turn has to jump to the new page.
-        applyRange(page, range, seek);
+        if (seek) {
+            // A manual turn is a deliberate change of position: follow it
+            // anywhere, exactly as before.
+            status(pageStatus(page, range));
+            logCorrection("manual-turn", page, range);
+            applyRange(page, range, true);
+            notePlacement();
+        } else {
+            // Our own turn should leave the audio alone (it is already
+            // mid-sentence at the boundary), but a drifted page can point
+            // somewhere else. The policy decides, and refuses a bad guess.
+            autoPlace(page, range, "page-turn");
+        }
         // A manual turn completed the recovery a retry was waiting for.
         finishRecovery(resume);
     }
 
     /**
-     * Reads the current page without touching the Kindle's navigation. Runs on
-     * the network executor; the reply is applied on the UI thread. Shared by
-     * the periodic check and the blocked-network retry.
+     * Places a page without seeking when the audio is already on it.
+     *
+     * <p>This is the automatic path: our own page turn and the periodic
+     * re-anchor. {@link Reanchor} owns the decision, including the backward
+     * cap; a refused decision leaves playback exactly where it was, which is
+     * the only safe answer when the alternative is a loop.
+     *
+     * @return true when the page was applied, false when the audio was left
+     *         where it is
      */
-    private void syncPageOnWorker() {
+    private boolean autoPlace(PageText page, PageMatcher.Range range, String source) {
+        int at = position();
+        int audioUnit = at < 0 || alignment == null ? -1 : alignment.unitAt(at);
+        if (audioUnit < 0) {
+            // No position to compare, which happens before the first start.
+            // Keeping the old no-seek behaviour is the conservative choice.
+            status(pageStatus(page, range));
+            applyRange(page, range, false);
+            notePlacement();
+            return true;
+        }
+        if (covers(range, audioUnit) || nearPageBoundary(range, at)) {
+            status(pageStatus(page, range));
+            applyRange(page, range, false);
+            notePlacement();
+            return true;
+        }
+        Reanchor.Decision decision = Reanchor.decide(
+                audioUnit, audioUnit, range, sinceBackSeekMs(), lastBackSeekTarget);
+        if (!decision.corrected()) {
+            Log.d(TAG, "read-along: correction refused source=" + source
+                    + " audioUnit=" + audioUnit
+                    + " unit=" + range.firstUnit + "-" + range.lastUnit
+                    + " page=" + page.page + "/" + page.pages
+                    + " confidence=" + confidence(range)
+                    + " reason=" + decision.reason);
+            return false;
+        }
+        logCorrection(source, page, range);
+        status(pageStatus(page, range) + " (auto-corrected)");
+        applyRange(page, range, true);
+        noteBackSeek(decision);
+        notePlacement();
+        return true;
+    }
+
+    private static boolean covers(PageMatcher.Range range, int unit) {
+        return unit >= range.firstUnit && unit <= range.lastUnit;
+    }
+
+    /** True when the match's units and the page range share at least one unit. */
+    private static boolean overlaps(int first, int last, PageMatcher.Range range) {
+        return range != null && range.firstUnit <= last && range.lastUnit >= first;
+    }
+
+    /**
+     * True when the audio sits within three quarters of a second of the page.
+     *
+     * <p>Our own page turn fires on the boundary, so the player is often one
+     * unit before the new page starts (or a fraction past its end). Treating
+     * that as a mismatch would seek to the page start and replay the sentence
+     * that straddles the turn, which is the exact behaviour the no-seek path
+     * exists to avoid.
+     */
+    private boolean nearPageBoundary(PageMatcher.Range range, int at) {
+        if (at < 0 || alignment == null) {
+            return false;
+        }
+        long start = alignment.units.get(range.firstUnit).startMs();
+        long end = alignment.units.get(range.lastUnit).endMs();
+        return at + 750 >= start && at <= end + 750;
+    }
+
+    // ------------------------------------------------------- auto re-anchor
+
+    /** First unit of the search window, from the page the audio is on. */
+    private int windowFrom() {
+        if (matcher == null || startUnit < 0) {
+            return 0;
+        }
+        return Reanchor.windowFrom(startUnit);
+    }
+
+    /** Last unit of the search window, clamped to the audiobook. */
+    private int windowTo() {
+        if (matcher == null) {
+            return -1;
+        }
+        if (endUnit < 0) {
+            return matcher.unitCount() - 1;
+        }
+        return Reanchor.windowTo(endUnit, matcher.unitCount());
+    }
+
+    /**
+     * Asks the Kindle for its visible text and matches it inside the window
+     * around the spoken unit. Runs on the UI thread; the request is handed to
+     * the network executor.
+     */
+    private void requestReanchor() {
+        if (turning || matcher == null || alignment == null) {
+            return;
+        }
+        int at = position();
+        if (at < 0) {
+            return;
+        }
+        final PageMatcher active = matcher;
+        final int audioUnit = alignment.unitAt(at);
+        final int from = Reanchor.windowFrom(audioUnit);
+        final int to = Reanchor.windowTo(audioUnit, active.unitCount());
+        if (from < 0 || to < from) {
+            return;
+        }
+        turning = true;
+        net.execute(() -> {
+            PageText page;
+            try {
+                page = KindleClient.pageText(host);
+            } catch (IOException e) {
+                ui.post(() -> onReanchorFailed(e));
+                return;
+            }
+            PageMatcher.Range match = active.locateRange(page.text, from, to);
+            ui.post(() -> onReanchored(page, match, from, to));
+        });
+    }
+
+    /**
+     * Applies a windowed match, or deliberately does not.
+     *
+     * <p>The window was centred on the audio position when the request went
+     * out; twelve seconds of narration is a few units, so the decision uses
+     * the position at reply time and the window only bounds the search.
+     */
+    private void onReanchored(PageText page, PageMatcher.Range match, int from, int to) {
+        turning = false;
+        if (released || !polling) {
+            return;
+        }
+        failures = 0;
+        clearNetworkError();
+        int at = position();
+        int audioUnit = at < 0 || alignment == null ? -1 : alignment.unitAt(at);
+        if (audioUnit < 0) {
+            return;
+        }
+
+        if (startUnit >= 0 && endUnit >= startUnit && overlaps(startUnit, endUnit, match)) {
+            // The text is the page the audio is already on. Near the page
+            // boundary the player can be a unit past endUnit while the Kindle
+            // still shows that page; that is a turn waiting to happen, not
+            // drift, and seeking back would replay the page.
+            lastPage = page.page;
+            setPage(page.page, page.pages);
+            Log.d(TAG, "read-along: reanchor none audioUnit=" + audioUnit
+                    + " page=" + page.page + "/" + page.pages
+                    + " confidence=" + confidence(match)
+                    + " reason=page already covers the placement"
+                    + " window=" + from + "-" + to);
+            return;
+        }
+
+        Reanchor.Decision decision = Reanchor.decide(
+                audioUnit, audioUnit, match, sinceBackSeekMs(), lastBackSeekTarget);
+        if (!decision.corrected()) {
+            if (match != null && covers(match, audioUnit)) {
+                // The text is the page being spoken; the number may simply be
+                // stale. Record it so the page check does not re-read it.
+                lastPage = page.page;
+                setPage(page.page, page.pages);
+            }
+            Log.d(TAG, "read-along: reanchor none audioUnit=" + audioUnit
+                    + " page=" + page.page + "/" + page.pages
+                    + " confidence=" + (match == null ? "0.00" : confidence(match))
+                    + " reason=" + decision.reason
+                    + " window=" + from + "-" + to);
+            return;
+        }
+
+        logCorrection("reanchor", page, match);
+        status(pageStatus(page, match) + " (auto-corrected)");
+        applyRange(page, match, true);
+        noteBackSeek(decision);
+    }
+
+    /**
+     * A failed background text read is not a playback failure.
+     *
+     * <p>A sleeping Kindle stops answering, and nothing the reader did caused
+     * it. It does not count toward {@link #MAX_FAILURES} and it does not pause
+     * audio: the next page check is the one that reports a real outage.
+     */
+    private void onReanchorFailed(IOException e) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        Log.d(TAG, "read-along: reanchor skipped (" + e.getMessage() + ")");
+    }
+
+    /** One placement closer to the early re-anchor cadence. */
+    private void notePlacement() {
+        placements++;
+        if (placements >= REANCHOR_EVERY_PAGES) {
+            placements = 0;
+            ui.removeCallbacks(reanchorCheck);
+            ui.post(reanchorCheck);
+        }
+    }
+
+    private long sinceBackSeekMs() {
+        if (lastBackSeekAt == Long.MIN_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return SystemClock.elapsedRealtime() - lastBackSeekAt;
+    }
+
+    private void noteBackSeek(Reanchor.Decision decision) {
+        if (decision.action != Reanchor.Action.SEEK_BACK) {
+            return;
+        }
+        lastBackSeekAt = SystemClock.elapsedRealtime();
+        lastBackSeekTarget = decision.targetUnit;
+    }
+
+    /**
+     * The diagnostics trail for a device session.
+     *
+     * <p>The app has one logging channel, {@link #TAG} on logcat; a session is
+     * reviewed with {@code adb logcat -d -s PageTurner/media}. Every automatic
+     * move writes the unit, the page and the match confidence here, because
+     * those three numbers are what tell a reviewer whether the correction was
+     * justified or whether the matcher picked the wrong occurrence.
+     */
+    private void logCorrection(String source, PageText page, PageMatcher.Range range) {
+        Log.i(TAG, "read-along: correction source=" + source
+                + " unit=" + range.firstUnit + "-" + range.lastUnit
+                + " page=" + page.page + "/" + page.pages
+                + " confidence=" + confidence(range)
+                + (range.approximate ? " approximate=true" : ""));
+    }
+
+    private static String confidence(PageMatcher.Range range) {
+        return String.format(Locale.ROOT, "%.2f", range.confidence);
+    }
+
+    /**
+     * Reads the Kindle's page number without touching its navigation.
+     *
+     * <p>The page number is the cheap poll; the page text is fetched only when
+     * the number actually moved. The window is passed in from the UI thread so
+     * this worker never reads mutable page state.
+     */
+    private void checkPageOnWorker(int knownPage, int from, int to) {
+        KindleStatus state;
+        try {
+            state = KindleClient.status(host);
+        } catch (IOException e) {
+            ui.post(() -> onPageSyncFailed(e));
+            return;
+        }
+        if (state.page == knownPage) {
+            ui.post(this::onPageUnchanged);
+            return;
+        }
         PageText page;
         try {
             page = KindleClient.pageText(host);
@@ -1685,8 +2025,59 @@ public class ReadAlongActivity extends Activity {
             ui.post(() -> onPageSyncFailed(e));
             return;
         }
-        PageMatcher.Range range = matcher == null ? null : matcher.locateRange(page.text);
+        PageMatcher.Range range = locatePage(page, from, to);
         ui.post(() -> onPageSynced(page, range));
+    }
+
+    /**
+     * Reads the visible page text, with no page-number poll in front. Used by
+     * the blocked-network retry and by the first sync, where the point is the
+     * text itself rather than noticing a turn.
+     */
+    private void syncPageTextOnWorker(int from, int to) {
+        PageText page;
+        try {
+            page = KindleClient.pageText(host);
+        } catch (IOException e) {
+            ui.post(() -> onPageSyncFailed(e));
+            return;
+        }
+        PageMatcher.Range range = locatePage(page, from, to);
+        ui.post(() -> onPageSynced(page, range));
+    }
+
+    /**
+     * Window first, whole book second.
+     *
+     * <p>A repeated phrase near the audio must win over the same words in
+     * chapter one. If the page is not in the window, a manual turn may have
+     * moved the reader far away, so the global search still gets a chance:
+     * it is the old behaviour and the only way to follow a long jump.
+     */
+    private PageMatcher.Range locatePage(PageText page, int from, int to) {
+        if (matcher == null) {
+            return null;
+        }
+        PageMatcher.Range nearby = matcher.locateRange(page.text, from, to);
+        if (nearby != null) {
+            return nearby;
+        }
+        return matcher.locateRange(page.text);
+    }
+
+    /** The page number did not move; nothing to place. */
+    private void onPageUnchanged() {
+        turning = false;
+        if (released) {
+            return;
+        }
+        failures = 0;
+        if (netBlocked) {
+            // The status reply proves the transport works again.
+            boolean resume = resumeAfterBlock;
+            clearNetworkError();
+            finishRecovery(resume);
+        }
     }
 
     private void onPageSynced(PageText page, PageMatcher.Range range) {
@@ -1717,7 +2108,11 @@ public class ReadAlongActivity extends Activity {
             skipActive = false;
             status(pageStatus(page, range)
                     + (samePage ? " (network back)" : " (turned on the Kindle)"));
+            if (!samePage) {
+                logCorrection("network-recovery", page, range);
+            }
             applyRange(page, range, !samePage);
+            notePlacement();
             finishRecovery(resume);
             return;
         }
@@ -1729,7 +2124,9 @@ public class ReadAlongActivity extends Activity {
         hideMiss();
         skipActive = false;
         status(pageStatus(page, range) + " (turned on the Kindle)");
+        logCorrection("kindle-turn", page, range);
         applyRange(page, range, true);
+        notePlacement();
     }
 
     private void onPageSyncFailed(IOException e) {

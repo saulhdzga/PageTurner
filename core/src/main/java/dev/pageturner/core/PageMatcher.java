@@ -187,12 +187,24 @@ public final class PageMatcher {
          * listener knows a page may be off by a sentence or two.
          */
         public final boolean approximate;
+        /**
+         * How much text agreed with the match, in {@code [0, 1]}.
+         *
+         * <p>An exact prefix is 1.0: the page's opening characters are literally
+         * in the stream, which leaves no room for a wrong edition or a different
+         * book. The approximate fallback reports the share of its eight-word
+         * window that agreed, so a correction can require a stronger match than
+         * the bare 0.65 acceptance bar before it moves audio.
+         */
+        public final double confidence;
 
-        Range(int firstUnit, int lastUnit, double firstFraction, boolean approximate) {
+        Range(int firstUnit, int lastUnit, double firstFraction, boolean approximate,
+              double confidence) {
             this.firstUnit = firstUnit;
             this.lastUnit = lastUnit;
             this.firstFraction = firstFraction;
             this.approximate = approximate;
+            this.confidence = confidence;
         }
     }
 
@@ -219,8 +231,43 @@ public final class PageMatcher {
      * @return the range, or {@code null} when neither match succeeds
      */
     public Range locateRange(String pageText) {
+        return locateRange(pageText, 0, starts.length - 1);
+    }
+
+    /**
+     * Finds a page inside a slice of the unit stream.
+     *
+     * <p>Re-anchoring searches only around the audio's current unit. The
+     * alternative — the whole book — lets a repeated phrase (a running header,
+     * a chapter epigraph, boilerplate) win over the place the reader actually
+     * is, and a bad winner far away is exactly what makes the audio loop. The
+     * window bounds both the forward and the backward blast radius of a wrong
+     * match.
+     *
+     * <p>The page's start is what must fall inside the window. A page that
+     * begins in the last unit of the window may legitimately continue past it,
+     * so {@link Range#lastUnit} can be larger than {@code toUnit}.
+     *
+     * @param fromUnit first unit searched, inclusive, clamped to the stream
+     * @param toUnit   last unit searched, inclusive, clamped to the stream
+     * @return the range, or {@code null} when nothing in the window matches
+     */
+    public Range locateRange(String pageText, int fromUnit, int toUnit) {
         String page = compact(pageText);
-        if (page.isEmpty() || stream.isEmpty()) {
+        if (page.isEmpty() || stream.isEmpty() || starts.length == 0) {
+            return null;
+        }
+        if (fromUnit > toUnit || toUnit < 0) {
+            // An inverted or empty window is empty, not a one-unit search.
+            return null;
+        }
+
+        int from = Math.max(0, Math.min(fromUnit, starts.length - 1));
+        int to = Math.max(from, Math.min(toUnit, starts.length - 1));
+        int windowStart = starts[from];
+        int windowEnd = ends[to];
+        if (windowEnd <= windowStart) {
+            // Every unit in the window is empty, so it cannot contain a page.
             return null;
         }
 
@@ -230,15 +277,32 @@ public final class PageMatcher {
             if (length <= 0) {
                 break;
             }
-            at = stream.indexOf(page.substring(0, length));
+            at = indexInWindow(page.substring(0, length), windowStart, windowEnd);
             if (at >= 0) {
                 break;
             }
         }
-        if (at < 0) {
-            return approximate(pageText);
+        if (at >= 0) {
+            return rangeAt(at, page, false, 1.0);
         }
-        return rangeAt(at, page, false);
+        return approximate(pageText, page, windowStart, windowEnd);
+    }
+
+    /**
+     * {@link String#indexOf(String)} bounded to the compacted window.
+     *
+     * <p>Unbounded {@code indexOf} would scan the rest of the book before
+     * admitting the match is outside the window; a book is a few million
+     * characters and this runs on every re-anchor.
+     */
+    private int indexInWindow(String needle, int windowStart, int windowEnd) {
+        int last = Math.min(windowEnd, stream.length()) - needle.length();
+        for (int i = Math.max(0, windowStart); i <= last; i++) {
+            if (stream.startsWith(needle, i)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -254,23 +318,21 @@ public final class PageMatcher {
      * <p>Only the best window above {@link #FALLBACK_THRESHOLD} is accepted. A
      * page from a different edition still matches most content words, while a
      * page from a different book does not.
+     *
+     * <p>The candidate starts are restricted to the same compacted window as
+     * the exact search, so a repeated passage elsewhere in the book cannot win.
      */
-    private Range approximate(String pageText) {
+    private Range approximate(String pageText, String page, int windowStart, int windowEnd) {
         List<String> pageWords = compactedWords(pageText);
         int count = pageWords.size();
         if (count < FALLBACK_MIN_WORDS) {
             return null;
         }
 
-        // Concatenating the words without a separator is exactly
-        // compact(pageText), which is what rangeAt needs.
-        StringBuilder joined = new StringBuilder();
-        for (int i = 0; i < count; i++) {
-            joined.append(pageWords.get(i));
-        }
-        String page = joined.toString();
-
-        int streamWords = wordStarts.length - 1;
+        int firstWord = firstWordAtOrAfter(windowStart);
+        // A word that starts exactly at windowEnd belongs to the next unit,
+        // which is outside the window.
+        int lastWord = firstWordAtOrAfter(windowEnd) - 1;
         double bestScore = 0.0;
         Range best = null;
 
@@ -279,7 +341,7 @@ public final class PageMatcher {
             if (window < FALLBACK_MIN_WORDS) {
                 break;
             }
-            for (int start = 0; start + window <= streamWords; start += FALLBACK_STRIDE) {
+            for (int start = firstWord; start + window - 1 <= lastWord; start += FALLBACK_STRIDE) {
                 double score = windowScore(pageWords, skip, start, window);
                 if (score <= bestScore) {
                     continue;
@@ -293,7 +355,7 @@ public final class PageMatcher {
                 if (at >= stream.length()) {
                     at = stream.length() - 1;
                 }
-                best = rangeAt(at, page, true);
+                best = rangeAt(at, page, true, score);
             }
         }
 
@@ -302,6 +364,22 @@ public final class PageMatcher {
         // the following words while pointing at the wrong unit. The skip that
         // aligns the page exactly scores higher and wins.
         return bestScore >= FALLBACK_THRESHOLD ? best : null;
+    }
+
+    /** Index of the first stream word starting at or after {@code offset}. */
+    private int firstWordAtOrAfter(int offset) {
+        int streamWords = wordStarts.length - 1;
+        int low = 0;
+        int high = streamWords;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (wordStarts[mid] < offset) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
     }
 
     /** Share of {@code window} page words that agree with the stream window. */
@@ -403,7 +481,7 @@ public final class PageMatcher {
     }
 
     /** Builds a range from a compacted stream offset. */
-    private Range rangeAt(int at, String page, boolean approximate) {
+    private Range rangeAt(int at, String page, boolean approximate, double confidence) {
         int first = unitAt(at);
         if (first < 0) {
             return null;
@@ -431,7 +509,7 @@ public final class PageMatcher {
             // A page cannot start past the end of the unit that contains it.
             fraction = 0.999999;
         }
-        return new Range(first, last, fraction, approximate);
+        return new Range(first, last, fraction, approximate, confidence);
     }
 
     /**
