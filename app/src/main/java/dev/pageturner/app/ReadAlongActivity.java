@@ -185,6 +185,20 @@ public class ReadAlongActivity extends Activity {
     /** Last backward correction, so the same target cannot be replayed in a loop. */
     private long lastBackSeekAt = Long.MIN_VALUE;
     private int lastBackSeekTarget = -1;
+    /**
+     * When the reader last selected a passage to jump to, or {@link Long#MIN_VALUE}.
+     * A seek moves the audio, not the page, so the automatic corrections are
+     * muted briefly afterwards; without this the page loop undid the jump.
+     */
+    private long lastManualSeekAt = Long.MIN_VALUE;
+    /** Automatic corrections already muted by that seek; only the first is skipped. */
+    private int seekMutedCorrections;
+    /**
+     * The seek landed outside the displayed page's range. From then on the
+     * audio is authoritative until a page actually contains it, so the page
+     * follows the audio instead of the audio snapping to the page.
+     */
+    private boolean seekAudioAuthoritative;
     private boolean polling;
     /** The Kindle reported its screensaver; page turns wait for the wake. */
     private boolean asleep;
@@ -1664,6 +1678,9 @@ public class ReadAlongActivity extends Activity {
         placements = 0;
         lastBackSeekAt = Long.MIN_VALUE;
         lastBackSeekTarget = -1;
+        lastManualSeekAt = Long.MIN_VALUE;
+        seekMutedCorrections = 0;
+        seekAudioAuthoritative = false;
         // No alignment means no unit index, so Report is meaningless until
         // begin() loads one again. Share stays where it is: moving a control
         // the reader has just used is worse than one that reports "nothing
@@ -1977,11 +1994,144 @@ public class ReadAlongActivity extends Activity {
         status("Jumped to \u201c"
                 + preview(current.units.get(match.firstUnit).text) + "\u201d.");
         notePlacement();
+        noteManualSeek();
         startPolling();
         Log.i(TAG, "read-along: seek unit=" + match.firstUnit + "-" + match.lastUnit
                 + " page=" + push.page + " confidence=" + confidence(match)
                 + " anchor=" + anchor
                 + (match.approximate ? " approximate=true" : ""));
+        // A seek is one sentence; the page is a screenful. Holding the
+        // sentence as the page range made the turn loop advance six seconds
+        // later and skip the rest of the page, so the page is re-read and its
+        // range adopted before that can happen.
+        reconcileSeekPage(match);
+    }
+
+    /** Records a deliberate seek, arming the short automatic-correction mute. */
+    private void noteManualSeek() {
+        lastManualSeekAt = SystemClock.elapsedRealtime();
+        seekMutedCorrections = 0;
+        seekAudioAuthoritative = false;
+    }
+
+    /**
+     * Re-reads the displayed page so the seek is reconciled with it.
+     *
+     * <p>This never moves the audio: the seek already did. The read only
+     * decides which range the session holds. A page that contains the sought
+     * unit is the normal case and its whole range replaces the selection's; a
+     * page that does not contain it is a cross-page selection or an edition
+     * mismatch, and then the seek stays authoritative and the page follows the
+     * audio. Failure to read leaves the selection range in place: the seek
+     * worked, and this read is a refinement.
+     */
+    private void reconcileSeekPage(PageMatcher.Range match) {
+        final PageMatcher active = matcher;
+        if (released || active == null || active != matcher || turning) {
+            return;
+        }
+        final int from = Reanchor.seekWindowFrom(match.firstUnit);
+        final int to = Reanchor.seekWindowTo(match.lastUnit, active.unitCount());
+        if (to < from) {
+            return;
+        }
+        turning = true;
+        net.execute(() -> {
+            PageText page;
+            try {
+                page = KindleClient.pageText(host);
+            } catch (IOException e) {
+                ui.post(() -> onSeekPageFailed(e));
+                return;
+            }
+            PageMatcher.Range pageRange = active.locateRange(page.text, from, to);
+            ui.post(() -> onSeekPage(page, pageRange, match, active, from, to));
+        });
+    }
+
+    private void onSeekPage(PageText page, PageMatcher.Range pageRange,
+                            PageMatcher.Range sought, PageMatcher active,
+                            int from, int to) {
+        turning = false;
+        if (released || matcher != active) {
+            return;
+        }
+        Reanchor.SeekPlacement placement = Reanchor.placeSeek(
+                sought.firstUnit, sought.lastUnit, pageRange, active.unitCount());
+        startUnit = placement.firstUnit;
+        endUnit = placement.lastUnit;
+        // A page that disagrees with the seek is the one case where the audio
+        // must not be corrected back to it. A page that could not be placed is
+        // no evidence, so it relies on the time window alone.
+        seekAudioAuthoritative = placement.audioAuthoritative() && pageRange != null;
+        if (page.page > 0) {
+            lastPage = page.page;
+            if (page.pages > 0) {
+                setPage(page.page, page.pages);
+            }
+        }
+        Log.i(TAG, "read-along: seek page fit=" + placement.fit
+                + " unit=" + startUnit + "-" + endUnit
+                + " page=" + page.page + "/" + page.pages
+                + " pageUnit=" + (pageRange == null ? "none"
+                        : pageRange.firstUnit + "-" + pageRange.lastUnit)
+                + " confidence=" + (pageRange == null ? "0.00" : confidence(pageRange))
+                + " authoritative=" + seekAudioAuthoritative
+                + " window=" + from + "-" + to
+                + " reason=" + placement.reason);
+    }
+
+    private void onSeekPageFailed(IOException e) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        Log.i(TAG, "read-along: seek page read failed (" + e.getMessage()
+                + "); selection range stays the page range");
+    }
+
+    private long sinceManualSeekMs() {
+        if (lastManualSeekAt == Long.MIN_VALUE) {
+            return -1;
+        }
+        return SystemClock.elapsedRealtime() - lastManualSeekAt;
+    }
+
+    /**
+     * Whether an automatic correction must be skipped because of a manual seek.
+     *
+     * <p>Two guards, deliberately separate. A seek that landed outside the
+     * displayed page makes the audio authoritative until a page contains it, so
+     * that one is not a window. Every other seek only mutes the first automatic
+     * correction for {@link Reanchor#SEEK_SUPPRESS_MS}; the re-anchor path for
+     * genuine drift is live again immediately afterwards.
+     */
+    private boolean muteCorrection(String source, PageText page, PageMatcher.Range range,
+                                   int audioUnit, Reanchor.Decision decision) {
+        long since = sinceManualSeekMs();
+        Log.d(TAG, "read-along: correction gate source=" + source
+                + " audioUnit=" + audioUnit
+                + " authoritative=" + seekAudioAuthoritative
+                + " sinceSeek=" + since
+                + " muted=" + seekMutedCorrections);
+        if (seekAudioAuthoritative) {
+            Log.i(TAG, "read-along: correction muted source=" + source
+                    + " reason=seek wins: audioUnit=" + audioUnit
+                    + " outside displayed page"
+                    + " unit=" + range.firstUnit + "-" + range.lastUnit
+                    + " page=" + page.page + "/" + page.pages);
+            return true;
+        }
+        if (!Reanchor.muteCorrection(since, seekMutedCorrections)) {
+            return false;
+        }
+        seekMutedCorrections++;
+        Log.i(TAG, "read-along: correction muted source=" + source
+                + " reason=manual seek " + since + " ms ago"
+                + " would " + decision.action
+                + " to unit=" + decision.targetUnit + "-" + decision.targetLastUnit
+                + " page=" + page.page + "/" + page.pages);
+        return true;
     }
 
     private void startPolling() {
@@ -2372,6 +2522,15 @@ public class ReadAlongActivity extends Activity {
             return true;
         }
         if (covers(range, audioUnit) || nearPageBoundary(range, at)) {
+            // The page genuinely covers the audio again, so a seek-driven
+            // conflict, if any, is resolved and corrections are allowed.
+            if (seekAudioAuthoritative) {
+                Log.i(TAG, "read-along: seek conflict cleared source=" + source
+                        + " audioUnit=" + audioUnit + " position=" + at
+                        + " unit=" + range.firstUnit + "-" + range.lastUnit
+                        + " page=" + page.page + "/" + page.pages);
+            }
+            seekAudioAuthoritative = false;
             status(pageStatus(page, range));
             applyRange(page, range, false);
             notePlacement();
@@ -2386,6 +2545,22 @@ public class ReadAlongActivity extends Activity {
                     + " page=" + page.page + "/" + page.pages
                     + " confidence=" + confidence(range)
                     + " reason=" + decision.reason);
+            return false;
+        }
+        if (muteCorrection(source, page, range, audioUnit, decision)) {
+            // Keep the audio where the seek put it, but adopt the fetched
+            // page's range for turn timing. Without this the old, sentence-
+            // sized range made maybeAdvance fire again immediately, turning
+            // one page per poll. Adopting the range also means an ahead page
+            // is not turned again until the audio reaches it, and a behind
+            // page is turned again on the next poll: the page follows the
+            // audio, one page at a time, without moving it.
+            startUnit = range.firstUnit;
+            endUnit = Math.max(range.firstUnit, range.lastUnit);
+            lastPage = page.page;
+            if (page.pages > 0) {
+                setPage(page.page, page.pages);
+            }
             return false;
         }
         logCorrection(source, page, range);
@@ -2502,13 +2677,18 @@ public class ReadAlongActivity extends Activity {
             // The text is the page the audio is already on. Near the page
             // boundary the player can be a unit past endUnit while the Kindle
             // still shows that page; that is a turn waiting to happen, not
-            // drift, and seeking back would replay the page.
+            // drift, and seeking back would replay the page. A seek conflict
+            // clears only when the audio itself is inside the match: the
+            // stored range may already be a page the audio has not reached.
+            if (covers(match, audioUnit)) {
+                seekAudioAuthoritative = false;
+            }
             lastPage = page.page;
             setPage(page.page, page.pages);
             Log.d(TAG, "read-along: reanchor none audioUnit=" + audioUnit
                     + " page=" + page.page + "/" + page.pages
                     + " confidence=" + confidence(match)
-                    + " reason=page already covers the placement"
+                    + " reason=stored range overlaps the placement"
                     + " window=" + from + "-" + to);
             return;
         }
@@ -2519,6 +2699,7 @@ public class ReadAlongActivity extends Activity {
             if (match != null && covers(match, audioUnit)) {
                 // The text is the page being spoken; the number may simply be
                 // stale. Record it so the page check does not re-read it.
+                seekAudioAuthoritative = false;
                 lastPage = page.page;
                 setPage(page.page, page.pages);
             }
@@ -2527,6 +2708,14 @@ public class ReadAlongActivity extends Activity {
                     + " confidence=" + (match == null ? "0.00" : confidence(match))
                     + " reason=" + decision.reason
                     + " window=" + from + "-" + to);
+            return;
+        }
+
+        if (muteCorrection("reanchor", page, match, audioUnit, decision)) {
+            lastPage = page.page;
+            if (page.pages > 0) {
+                setPage(page.page, page.pages);
+            }
             return;
         }
 
