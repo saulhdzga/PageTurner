@@ -752,6 +752,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="reuse WAVs already in --out from an interrupted run",
     )
     parser.add_argument(
+        "--qa",
+        action="store_true",
+        help="write qa.json ranking likely synthesis defects after the render",
+    )
+    parser.add_argument(
+        "--qa-strict",
+        action="store_true",
+        help=(
+            "run the QA gate (implies --qa) and exit non-zero if any unit is "
+            "flagged, so a batch render can refuse to publish"
+        ),
+    )
+    parser.add_argument(
         "--data-dir",
         default=DEFAULT_DATA_DIR,
         help=f"directory holding <voice>.onnx (default {DEFAULT_DATA_DIR})",
@@ -1061,6 +1074,26 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "alignment.json").write_text(
         json.dumps(alignment, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+
+    if args.qa or args.qa_strict:
+        # Imported here rather than at module scope so a normal render does not
+        # pay for (or depend on) the QA module, which is optional tooling.
+        import qa
+
+        _log("==> checking the render for likely defects")
+        qa_report = qa.analyse(out_dir / "alignment.json", work / "units")
+        qa.write_report(qa_report, out_dir / "qa.json")
+        summary = qa_report["summary"]
+        _log(
+            f"==> qa: {summary['flagged_units']}/{qa_report['units']} units flagged "
+            f"({summary['flag_entries']} entries); qa.json written"
+        )
+        if args.qa_strict and summary["flagged_units"] > 0:
+            _log(
+                f"error: QA gate flagged {summary['flagged_units']} unit(s); "
+                "refusing to publish a render with --qa-strict"
+            )
+            return 1
 
     _log(
         f"==> wrote {audio_path} ({duration:.3f} s of source audio, "

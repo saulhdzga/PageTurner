@@ -1,0 +1,443 @@
+"""Synthetic-render tests for the QA gate.
+
+Each test builds the smallest WAV set that exercises one signal. The real
+render is exercised manually (see the feature task); these tests exist so a
+threshold or mapping change fails loudly without waiting for a 19-hour book.
+"""
+
+from __future__ import annotations
+
+import array
+import json
+import sys
+import wave
+from pathlib import Path
+
+import pytest
+
+import qa
+
+
+RATE = 1000
+
+
+def _write_wav(path: Path, samples: list[int], rate: int = RATE) -> None:
+    """Write mono 16-bit PCM, the format every engine in this pipeline uses."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = array.array("h", samples)
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm.tobytes())
+
+
+def _tone(frames: int, amplitude: int = 12000) -> list[int]:
+    """Square wave: peak and RMS both equal `amplitude`, and no silent edge."""
+    return [amplitude if index % 2 == 0 else -amplitude for index in range(frames)]
+
+
+def _build(
+    tmp_path: Path,
+    specs: list[dict],
+    *,
+    engine: str = "piper",
+    rate: int = RATE,
+) -> Path:
+    """Write alignment.json plus one WAV per spec, in synthesis order."""
+    units: list[dict] = []
+    start = 0.0
+    for position, spec in enumerate(specs):
+        frames = int(spec["frames"])
+        duration = frames / rate
+        units.append(
+            {
+                "index": position,
+                "chapter": spec.get("chapter", 0),
+                "paragraph": 0,
+                "sentence": position,
+                "text": spec["text"],
+                "start": start,
+                "end": start + duration,
+            }
+        )
+        start += duration
+        file_index = spec.get("file_index", position)
+        _write_wav(
+            tmp_path / "work" / "units" / "chapter_0000" / f"unit_{file_index:05d}.wav",
+            spec["samples"],
+            rate,
+        )
+
+    alignment = {
+        "schema": 1,
+        "voice": {"engine": engine, "sample_rate": rate},
+        "units": units,
+        "chapters": [],
+    }
+    (tmp_path / "alignment.json").write_text(
+        json.dumps(alignment, ensure_ascii=False), encoding="utf-8"
+    )
+    return tmp_path
+
+
+def _report(tmp_path: Path, **kwargs) -> dict:
+    return qa.analyse(tmp_path / "alignment.json", tmp_path / "work" / "units", **kwargs)
+
+
+def _reasons(report: dict) -> set[str]:
+    return {entry["reason"] for entry in report["flagged"]}
+
+
+def _normal_specs(count: int = 30) -> list[dict]:
+    """Units with a nearly constant rate and healthy levels.
+
+    The tiny variation keeps MAD above zero, which is what a real book has;
+    identical values would take the degenerate-sigma fallback and hide the
+    maths under test.
+    """
+    specs = []
+    for index in range(count):
+        frames = 1000 + (index % 3) * 10
+        specs.append(
+            {
+                "text": f"Unique sentence number {index}.",
+                "frames": frames,
+                "samples": _tone(frames),
+            }
+        )
+    return specs
+
+
+def test_clean_render_has_no_flags(tmp_path):
+    _build(tmp_path, _normal_specs())
+    report = _report(tmp_path)
+
+    assert report["units"] == 30
+    assert report["flagged"] == []
+    assert report["summary"]["flagged_units"] == 0
+
+
+def test_runaway_duration_flags_the_long_unit(tmp_path):
+    specs = _normal_specs(40)
+    specs.append(
+        {
+            "text": "This sentence runs away from the model.",
+            "frames": 20000,
+            "samples": _tone(20000),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [entry for entry in report["flagged"] if entry["reason"] == "duration_z_high"]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 40
+    assert entries[0]["score"] > qa.THRESHOLDS.duration_z_high
+    assert entries[0]["chars"] == 39
+
+
+def test_truncated_duration_flags_the_short_unit(tmp_path):
+    specs = _normal_specs(40)
+    specs.append(
+        {
+            "text": "This sentence was cut off before it ended.",
+            "frames": 100,
+            "samples": _tone(100),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [entry for entry in report["flagged"] if entry["reason"] == "duration_z_low"]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 40
+    assert entries[0]["score"] < qa.THRESHOLDS.duration_z_low
+
+
+def test_leading_and_trailing_silence_are_separate_signals(tmp_path):
+    leading = [0] * 500 + _tone(500)
+    trailing = _tone(500) + [0] * 500
+    thresholds = qa.Thresholds(
+        duration_z_high=1e9,
+        duration_z_low=-1e9,
+        near_silent_peak_dbfs=-1e9,
+        near_silent_rms_dbfs=-1e9,
+        clipping_ratio=1e9,
+        repeat_ratio_high=1e9,
+        repeat_ratio_low=0.0,
+    )
+    specs = [
+        {"text": "A unit with leading silence.", "frames": 1000, "samples": leading},
+        {"text": "A unit with trailing silence.", "frames": 1000, "samples": trailing},
+    ]
+    _build(tmp_path, specs)
+    report = _report(tmp_path, thresholds=thresholds)
+
+    assert "leading_silence" in _reasons(report)
+    assert "trailing_silence" in _reasons(report)
+    assert report["summary"]["by_reason"]["leading_silence"] == 1
+    assert report["summary"]["by_reason"]["trailing_silence"] == 1
+
+
+def test_silence_ratio_exactly_at_threshold_flags(tmp_path):
+    samples = [0] * 50 + _tone(50)
+    thresholds = qa.Thresholds(
+        duration_z_high=1e9,
+        duration_z_low=-1e9,
+        near_silent_peak_dbfs=-1e9,
+        near_silent_rms_dbfs=-1e9,
+        clipping_ratio=1e9,
+    )
+    _build(tmp_path, [{"text": "Boundary case.", "frames": 100, "samples": samples}])
+    report = _report(tmp_path, thresholds=thresholds)
+
+    assert report["summary"]["by_reason"].get("leading_silence") == 1
+
+
+def test_near_silent_unit_is_flagged(tmp_path):
+    specs = _normal_specs(20)
+    specs.append(
+        {
+            "text": "This one is far too quiet to hear.",
+            "frames": 1000,
+            "samples": _tone(1000, amplitude=10),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [entry for entry in report["flagged"] if entry["reason"] == "near_silent"]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 20
+    assert entries[0]["peak_dbfs"] <= qa.THRESHOLDS.near_silent_peak_dbfs
+
+
+def test_clipping_is_flagged(tmp_path):
+    specs = _normal_specs(20)
+    specs.append(
+        {
+            "text": "This sentence is pinned at full scale.",
+            "frames": 1000,
+            "samples": _tone(1000, amplitude=32767),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [entry for entry in report["flagged"] if entry["reason"] == "clipping"]
+    assert len(entries) == 1
+    assert entries[0]["clipping_ratio"] == 1.0
+
+
+def test_repeated_text_duration_divergence_flags_both_sides(tmp_path):
+    text = "The same sentence appears twice."
+    specs = _normal_specs(20)
+    specs.append({"text": text, "frames": 1000, "samples": _tone(1000)})
+    specs.append({"text": text, "frames": 3000, "samples": _tone(3000)})
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    reasons = _reasons(report)
+    assert "repeat_duration_high" in reasons
+    assert "repeat_duration_low" in reasons
+    by_reason = report["summary"]["by_reason"]
+    assert by_reason["repeat_duration_high"] == 1
+    assert by_reason["repeat_duration_low"] == 1
+
+
+def test_short_repeated_text_is_not_compared(tmp_path):
+    """Pauses dominate a two-word line; comparing it would be noise."""
+    specs = _normal_specs(20)
+    specs.append({"text": "Si.", "frames": 500, "samples": _tone(500)})
+    specs.append({"text": "Si.", "frames": 2000, "samples": _tone(2000)})
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    assert "repeat_duration_high" not in _reasons(report)
+    assert "repeat_duration_low" not in _reasons(report)
+
+
+def test_token_cap_only_applies_to_qwen(tmp_path):
+    specs = _normal_specs(20)
+    cap_frames = 8184  # 81.84 s at 100 Hz, the reference render's cap duration
+    specs.append(
+        {
+            "text": "A unit that ran to the token ceiling.",
+            "frames": cap_frames,
+            "samples": _tone(cap_frames),
+        }
+    )
+    _build(tmp_path, specs, engine="qwen", rate=100)
+    report = _report(tmp_path)
+
+    assert "token_cap" in _reasons(report)
+    entry = next(entry for entry in report["flagged"] if entry["reason"] == "token_cap")
+    assert entry["duration"] == pytest.approx(81.84)
+
+
+def test_token_cap_is_not_reported_for_other_engines(tmp_path):
+    specs = _normal_specs(20)
+    cap_frames = 8184
+    specs.append(
+        {
+            "text": "A long unit from a non-Qwen engine.",
+            "frames": cap_frames,
+            "samples": _tone(cap_frames),
+        }
+    )
+    _build(tmp_path, specs, engine="piper", rate=100)
+    report = _report(tmp_path)
+
+    assert "token_cap" not in _reasons(report)
+
+
+def test_zero_frame_wav_not_in_alignment_is_skipped(tmp_path):
+    """generate.py numbers WAVs before dropping empty units, then renumbers."""
+    _build(
+        tmp_path,
+        [
+            {"text": "First aligned unit.", "frames": 1000, "samples": _tone(1000)},
+            {
+                "text": "Third original unit.",
+                "frames": 1200,
+                "samples": _tone(1200),
+                "file_index": 2,
+            },
+        ],
+    )
+    _write_wav(
+        tmp_path / "work" / "units" / "chapter_0000" / "unit_00001.wav",
+        [],
+    )
+
+    report = _report(tmp_path)
+    assert report["units"] == 2
+
+
+def test_short_and_empty_text_units_do_not_crash(tmp_path):
+    specs = [
+        {"text": "", "frames": 1000, "samples": _tone(1000)},
+        {"text": "?", "frames": 1000, "samples": _tone(1000)},
+        {"text": "OK.", "frames": 1000, "samples": _tone(1000)},
+    ]
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    assert report["units"] == 3
+    assert report["summary"]["duration_per_char"]["median"] > 0
+
+
+def test_median_and_sigma_are_robust():
+    median, sigma = qa._median_and_sigma([1.0, 2.0, 3.0, 4.0, 5.0])
+
+    assert median == 3.0
+    assert sigma == pytest.approx(1.4826)
+
+
+def test_degenerate_sigma_is_neutral():
+    median, sigma = qa._median_and_sigma([2.0, 2.0, 2.0])
+    assert median == 2.0
+    assert sigma > 0
+
+
+def test_dbfs_clamps_digital_silence():
+    assert qa._dbfs(0, 32768) == qa.MIN_DBFS
+    assert qa._dbfs(32768, 32768) == pytest.approx(0.0)
+
+
+def test_report_is_deterministic(tmp_path):
+    specs = _normal_specs(20)
+    specs.append(
+        {
+            "text": "A runaway unit for the stable ordering test.",
+            "frames": 20000,
+            "samples": _tone(20000),
+        }
+    )
+    _build(tmp_path, specs)
+
+    first = _report(tmp_path)
+    second = _report(tmp_path)
+    assert first == second
+
+
+def test_flags_are_sorted_by_severity_then_position(tmp_path):
+    specs = _normal_specs(20)
+    specs.append({"text": "Quiet.", "frames": 1000, "samples": _tone(1000, 10)})
+    specs.append({"text": "Clipped.", "frames": 1000, "samples": _tone(1000, 32767)})
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    keys = [(-entry["severity"], entry["index"], entry["reason"]) for entry in report["flagged"]]
+    assert keys == sorted(keys)
+
+
+def test_missing_wavs_raise_a_clear_error(tmp_path):
+    _build(
+        tmp_path,
+        [
+            {"text": "First unit.", "frames": 1000, "samples": _tone(1000)},
+            {"text": "Second unit.", "frames": 1000, "samples": _tone(1000)},
+        ],
+    )
+    (tmp_path / "work" / "units" / "chapter_0000" / "unit_00001.wav").unlink()
+
+    with pytest.raises(ValueError, match="incomplete"):
+        _report(tmp_path)
+
+
+def test_missing_alignment_raises(tmp_path):
+    (tmp_path / "work" / "units" / "chapter_0000").mkdir(parents=True)
+    _write_wav(tmp_path / "work" / "units" / "chapter_0000" / "unit_00000.wav", _tone(10))
+
+    with pytest.raises(ValueError, match="alignment not found"):
+        _report(tmp_path)
+
+
+def test_cli_writes_report_and_strict_exits_nonzero(tmp_path):
+    specs = _normal_specs(10)
+    specs.append(
+        {
+            "text": "Clipped for the strict gate.",
+            "frames": 1000,
+            "samples": _tone(1000, 32767),
+        }
+    )
+    _build(tmp_path, specs)
+    report_path = tmp_path / "custom-qa.json"
+
+    code = qa.main(
+        ["--out", str(tmp_path), "--report", str(report_path), "--strict", "--top", "3"]
+    )
+
+    assert code == 1
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["summary"]["flagged_units"] >= 1
+
+
+def test_cli_clean_render_exits_zero(tmp_path):
+    _build(tmp_path, _normal_specs(10))
+
+    code = qa.main(["--out", str(tmp_path), "--strict"])
+
+    assert code == 0
+    assert (tmp_path / "qa.json").is_file()
+
+
+def test_generate_qa_flags_are_opt_in():
+    """Default renders must not pay for a QA pass or change their exit code."""
+    import generate
+
+    base = ["--epub", "book.epub", "--out", "render"]
+    default = generate._parse_args(base)
+    assert default.qa is False
+    assert default.qa_strict is False
+
+    assert generate._parse_args(base + ["--qa"]).qa is True
+    strict = generate._parse_args(base + ["--qa-strict"])
+    assert strict.qa_strict is True
+    assert strict.qa is False  # main() treats it as implied, not as a default
