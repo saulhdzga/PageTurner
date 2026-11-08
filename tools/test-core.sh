@@ -16,10 +16,13 @@ IMAGE="${IMAGE:-pageturner-build}"
 CORE="core/src/main/java/dev/pageturner/core"
 SOURCES=(
     "$CORE/PageMatcher.java"
+    "$CORE/Protocol.java"
+    "$CORE/UdpAuth.java"
     "$CORE/Reanchor.java"
     "$CORE/Resume.java"
     "tools/core-check/ReanchorCheck.java"
     "tools/core-check/ResumeCheck.java"
+    "tools/core-check/UdpAuthCheck.java"
 )
 
 if command -v javac >/dev/null 2>&1; then
@@ -28,6 +31,7 @@ if command -v javac >/dev/null 2>&1; then
     javac -d "$OUT" "${SOURCES[@]}"
     java -cp "$OUT" dev.pageturner.core.ReanchorCheck
     java -cp "$OUT" dev.pageturner.core.ResumeCheck
+    java -cp "$OUT" dev.pageturner.core.UdpAuthCheck
     exit 0
 fi
 
@@ -37,6 +41,7 @@ tar -C "$PROJECT_DIR" -cf - "${SOURCES[@]}" \
     | ssh "$LAB" "tar -xf - -C '$REMOTE'"
 ssh "$LAB" "docker run --rm -v '$REMOTE':/src -w /src '$IMAGE' bash -lc '
     rm -rf /tmp/core-check-out && mkdir -p /tmp/core-check-out &&
-    javac -d /tmp/core-check-out $CORE/PageMatcher.java $CORE/Reanchor.java $CORE/Resume.java tools/core-check/ReanchorCheck.java tools/core-check/ResumeCheck.java &&
+    javac -d /tmp/core-check-out $CORE/PageMatcher.java $CORE/Protocol.java $CORE/UdpAuth.java $CORE/Reanchor.java $CORE/Resume.java tools/core-check/ReanchorCheck.java tools/core-check/ResumeCheck.java tools/core-check/UdpAuthCheck.java &&
     java -cp /tmp/core-check-out dev.pageturner.core.ReanchorCheck &&
-    java -cp /tmp/core-check-out dev.pageturner.core.ResumeCheck'"
+    java -cp /tmp/core-check-out dev.pageturner.core.ResumeCheck &&
+    java -cp /tmp/core-check-out dev.pageturner.core.UdpAuthCheck'"

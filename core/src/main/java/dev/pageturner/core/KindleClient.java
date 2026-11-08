@@ -59,7 +59,7 @@ public final class KindleClient {
         String reply = Protocol.request(host, Protocol.CMD_OPEN + " " + path.trim(),
                 OPEN_TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
         if (reply.startsWith("error")) {
-            throw new IOException(reply);
+            throw Protocol.failure(reply);
         }
         return reply;
     }
@@ -83,7 +83,7 @@ public final class KindleClient {
                 Protocol.CMD_FETCH + " " + url + "|" + filename.trim(),
                 FETCH_TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
         if (reply.startsWith("error")) {
-            throw new IOException(reply);
+            throw Protocol.failure(reply);
         }
         return reply;
     }
@@ -96,7 +96,7 @@ public final class KindleClient {
         String reply = Protocol.request(host, Protocol.CMD_RM + " " + path.trim(),
                 TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
         if (reply.startsWith("error")) {
-            throw new IOException(reply);
+            throw Protocol.failure(reply);
         }
         return reply;
     }
@@ -124,7 +124,7 @@ public final class KindleClient {
     private static String request(String host, String command) throws IOException {
         String reply = Protocol.request(host, command, TIMEOUT_MS, Protocol.MAX_REPLY_JSON);
         if (reply.startsWith("error")) {
-            throw new IOException(reply);
+            throw Protocol.failure(reply);
         }
         return reply;
     }

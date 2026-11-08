@@ -137,6 +137,25 @@ Two commands are test controls, not part of the device protocol:
 - `drop <command>|none` stops answering one command while the rest keep
   working, which is how a sleeping Kindle looks to a single request.
 
+Pair the mock with a key when exercising UDP auth:
+
+```sh
+python3 ops/app-dev/mock_kindle.py --demo-drift \
+    --key 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f --strict
+```
+
+The mock then verifies the same `pt1` envelope as the plugin, rejects a wrong
+MAC with `error: auth failed` and a reused counter with `error: auth replay`,
+and logs each rejection. `--send` sends one datagram and prints the reply, with
+`--counter` controlling the signed value:
+
+```sh
+KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key "$KEY"
+python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key "$KEY"   # replay
+python3 ops/app-dev/mock_kindle.py --send next --counter 2 --key ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  # forged
+```
+
 Three more drive the heartbeat:
 
 - `sleep` makes `status` report `"screen":"sleeping"` while still answering.
