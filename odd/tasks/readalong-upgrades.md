@@ -14,6 +14,7 @@ commit per task, merged to `master` only after its checks pass.
 | 7 | [render-manifest](render-manifest.md) | publish + app | 2 |
 | 8 | [render-orchestration](render-orchestration.md) | pipeline | chapters branch verified |
 | 9 | [udp-auth](udp-auth.md) | plugin + app | 3, 6 (same packet paths) |
+| 10 | [selection-start-here](selection-start-here.md) | plugin + app | resume-locate fix, 9 (signs the push) |
 
 ## Why this order
 
