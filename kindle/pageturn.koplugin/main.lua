@@ -27,6 +27,8 @@ local Udauth = dofile(module_dir .. "udauth.lua")
       next / prev         -> "ok", or "error: no document"
       ok                  -> "ok" (no-op, kept for compatibility)
       status              -> JSON: reading state, battery, screen, version
+      text                -> JSON: the words on screen, for read-along
+      listen <port>       -> "ok: listening"; records where selection jumps go
       list                -> JSON array of recent books (reading history)
       ls [path]           -> JSON array of installed documents
       open <path>         -> "ok:<api>" or "error: <reason>"
@@ -51,6 +53,11 @@ local Udauth = dofile(module_dir .. "udauth.lua")
     public for reads and token-gated for writes; see docs/protocol.md and
     ops/shots/README.md for the tradeoff.
 
+    Selection jumps are the one push the plugin sends. `listen <port>` records
+    the phone that opened a read-along session, and "Start audiobook here" in
+    the text-selection dialog pushes one `seek {...}` datagram to that address.
+    It is signed with the same envelope when a key is paired.
+
     Every handler is pcall-wrapped and the scheduled tick never raises: an
     error inside a UIManager task takes the whole application down.
 ]]
@@ -64,6 +71,12 @@ local DOCUMENTS_ROOT = "/mnt/us/documents"
 -- Out-of-order datagrams this far behind the high-water mark are still
 -- accepted, once. Older than that is indistinguishable from a replay.
 local COUNTER_WINDOW = 64
+-- A selection shorter than this cannot be told apart from the same letters
+-- elsewhere in the book, so it is widened to its sentence before the push.
+local SHORT_SELECTION = 20
+-- Dialog key: KOReader sorts these, and 13_ keeps the built-in Search entry
+-- last while placing this one before it.
+local SELECTION_DIALOG_KEY = "13_start_here"
 -- The high-water mark is written to settings this many counters apart. One
 -- write per datagram would put a settings-file write on the poll loop; a gap
 -- of 32 bounds both the flash wear and the replay window across a crash.
@@ -73,7 +86,7 @@ local COUNTER_PERSIST_DELTA = 32
 local DEFAULT_DATA_DIR = "/mnt/us/koreader"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-08-udauth1"
+local PLUGIN_VERSION = "2026-11-08-selection1"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -100,6 +113,15 @@ local shared = {
     counterBase = nil,
     counterPersisted = 0,
     counterStart = nil,
+    -- Where selection jumps are pushed. Registered by `listen <port>` from the
+    -- phone that opened a read-along session; process-wide for the same reason
+    -- the socket is, because `listen` may be handled by whichever instance owns
+    -- the socket while the selection dialog belongs to the reader instance.
+    peer = nil,
+    -- Outgoing selection pushes are signed with their own counter. It is
+    -- persisted on every push: a tap is rare, and reusing a counter after a
+    -- restart would look exactly like the replay the app must reject.
+    pushCounter = nil,
 }
 
 -- Scheduled on UIManager, so it must never raise. Assigned below.
@@ -124,6 +146,12 @@ local function try(fn, default)
     end
     logger.warn("PageTurn: probe failed:", result)
     return default
+end
+
+-- A failure the reader has to see: a tap that did nothing is the worst answer,
+-- so every dead end in the selection path says why on the device.
+local function notify(text)
+    UIManager:show(InfoMessage:new{ text = text })
 end
 
 -- ---------------------------------------------------------------- auth
@@ -241,9 +269,61 @@ function PageTurn:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+    -- Same guard as QR Clipboard uses: the loader only passes a document to the
+    -- reader instance, and the selection dialog only exists there.
+    if self.document then
+        self:addToHighlightDialog()
+    end
     if G_reader_settings:isTrue("pageturn_autostart") then
         self:start()
     end
+end
+
+-- Fallback for a build where the document is attached after init. Registering
+-- twice is harmless (the flag makes it a no-op) because the highlight dialog is
+-- keyed by name, but a second call would still replace the same entry.
+function PageTurn:onReaderReady()
+    self:addToHighlightDialog()
+end
+
+-- Adds "Start audiobook here" to the text-selection dialog.
+--
+-- The callback receives the ReaderHighlight instance, not the plugin, so the
+-- selection and the document are read from `this`. highlightFromHoldPos() is
+-- what fills selected_text; a plain tap on the entry before a selection exists
+-- cannot reach here because the dialog is only built for a selection.
+function PageTurn:addToHighlightDialog()
+    if self.selectionEntryAdded then
+        return
+    end
+    local highlight = self.ui and self.ui.highlight
+    if not (highlight and highlight.addToHighlightDialog) then
+        return
+    end
+    self.selectionEntryAdded = true
+    highlight:addToHighlightDialog(SELECTION_DIALOG_KEY, function(this)
+        return {
+            text = _("Start audiobook here"),
+            callback = function()
+                -- Same first step as QR Clipboard: fills selected_text from the
+                -- hold position when the menu was built before a selection
+                -- existed. A no-op otherwise.
+                if this.highlightFromHoldPos then
+                    pcall(this.highlightFromHoldPos, this)
+                end
+                -- Never let a tap take KOReader down: the handler runs inside
+                -- the highlight dialog, and an uncaught error there closes the
+                -- reader instead of showing an explanation.
+                local ok, err = pcall(function()
+                    self:startFromSelection(this)
+                end)
+                if not ok then
+                    logger.warn("PageTurn: selection failed", err)
+                    pcall(notify, _("PageTurn: could not read the selection."))
+                end
+            end,
+        }
+    end)
 end
 
 -- Pairing is the one message that cannot carry a MAC, because there is no
@@ -267,6 +347,25 @@ function PageTurn:pair(rest, host, port)
     resetAuthState()
     logger.info("PageTurn: paired with", host)
     self:reply("ok: paired", host, port)
+end
+
+-- Every other command has the phone as client. Selection jumps invert that, so
+-- `listen <port>` teaches the plugin where the phone's read-along session can
+-- be reached. The address comes from the datagram itself, so it cannot be
+-- spoofed by the payload; only the port is taken from the argument and it is
+-- range-checked. One peer, replaced by the next session: the listener only
+-- exists while Read along is open.
+function PageTurn:registerListener(rest, host)
+    local port = tonumber(tostring(rest or ""):match("^%s*(%d+)%s*$"))
+    if not port or port < 1 or port > 65535 then
+        return false, "listen needs a port"
+    end
+    if type(host) ~= "string" or host == "" then
+        return false, "listen needs a sender address"
+    end
+    shared.peer = { host = host, port = port }
+    logger.info("PageTurn: selection listener registered at", host, port)
+    return true, "listening"
 end
 
 -- Returns payload, error-reply, signed. Callers must not dispatch on the raw
@@ -543,6 +642,144 @@ function PageTurn:turn(delta, host, port)
         self:reply("ok", host, port)
     else
         self:reply("error: " .. tostring(err), host, port)
+    end
+end
+
+-- ------------------------------------------------------- selection jumps
+
+-- Selected text arrives with the device's line breaks and indentation; the app
+-- and the JSON both want one line.
+local function cleanSelection(text)
+    if type(text) ~= "string" then
+        return ""
+    end
+    return (text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Whitespace does not make a selection distinctive, so the short/long decision
+-- counts letters, not bytes.
+local function selectionLength(text)
+    return #(text:gsub("%s+", ""))
+end
+
+-- A short selection is not unique: "said he" appears on most pages. KOReader's
+-- crengine can widen the XPointers to the sentence, which is both what the
+-- reader meant and long enough to locate. PDFs have no sentence API, so the
+-- selection goes out as it is and the app's confidence floor decides.
+function PageTurn:expandSelection(this, pos0, pos1, text)
+    if selectionLength(text) >= SHORT_SELECTION then
+        return text, pos0, pos1
+    end
+    -- ReaderHighlight carries the document in current builds; the ui fallback
+    -- covers a build where it does not.
+    local document = this.document or (this.ui and this.ui.document)
+    if not (document and document.extendXPointersToSentenceSegment) then
+        return text, pos0, pos1
+    end
+    if not (this.ui and this.ui.rolling) then
+        return text, pos0, pos1
+    end
+    local ok, extended = pcall(document.extendXPointersToSentenceSegment,
+        document, pos0, pos1)
+    if ok and type(extended) == "table" then
+        local wide = cleanSelection(extended.text)
+        if wide ~= "" then
+            return wide, extended.pos0 or pos0, extended.pos1 or pos1
+        end
+    end
+    return text, pos0, pos1
+end
+
+-- The page the selection starts on. The XPointer is the precise answer; the
+-- visible page is the fallback for a non-crengine document.
+function PageTurn:selectionPage(this, pos0)
+    local document = this.document or (this.ui and this.ui.document)
+    if document and document.getPageFromXPointer and pos0 ~= "" then
+        local page = try(function() return document:getPageFromXPointer(pos0) end, nil)
+        if type(page) == "number" and page > 0 then
+            return page
+        end
+    end
+    local ui = this.ui
+    if ui and ui.getCurrentPage then
+        local page = try(function() return ui:getCurrentPage() end, nil)
+        if type(page) == "number" and page > 0 then
+            return page
+        end
+    end
+    return 0
+end
+
+-- Outgoing pushes are their own counter stream: the app's window verifies them
+-- exactly as the plugin verifies incoming commands.
+local function nextPushCounter()
+    if shared.pushCounter == nil then
+        shared.pushCounter = tonumber(
+            G_reader_settings:readSetting("pageturn_udp_push_counter")) or 0
+    end
+    shared.pushCounter = shared.pushCounter + 1
+    -- Persisted every time: a selection tap is rare enough that flash wear is
+    -- not a concern, and a reused counter after a restart would be dropped as a
+    -- replay by the phone.
+    G_reader_settings:saveSetting("pageturn_udp_push_counter", shared.pushCounter)
+    return shared.pushCounter
+end
+
+-- One datagram, no retry. A lost seek is one more tap away, and a retry would
+-- need an acknowledgement the app does not send.
+function PageTurn:pushSeek(payload)
+    local peer = shared.peer
+    if not (peer and shared.udp) then
+        logger.info("PageTurn: selection not sent; no phone registered")
+        notify(_("The phone has not registered for jumps yet. "
+            .. "Open Read along on the phone, then try again."))
+        return false
+    end
+    local key = authKey()
+    local wire = payload
+    if key then
+        wire = Udauth.format(key, nextPushCounter(), payload)
+    end
+    local ok, sent, err = pcall(shared.udp.sendto, shared.udp, wire, peer.host, peer.port)
+    if not ok or not sent then
+        logger.warn("PageTurn: selection push failed", err or sent)
+        notify(_("Could not reach the phone. Is Read along still open?"))
+        return false
+    end
+    logger.info("PageTurn: selection pushed to", peer.host, peer.port,
+        key and "signed" or "plain")
+    return true
+end
+
+function PageTurn:startFromSelection(this)
+    local reader = getReader()
+    if not (reader and reader.document) then
+        notify(_("Open a book first."))
+        return
+    end
+    local selection = this and this.selected_text
+    if not (selection and type(selection.text) == "string") then
+        notify(_("Select some text first."))
+        return
+    end
+    local text = cleanSelection(selection.text)
+    if text == "" then
+        notify(_("Select some text first."))
+        return
+    end
+    local pos0 = selection.pos0 or ""
+    local pos1 = selection.pos1 or ""
+    text, pos0, pos1 = self:expandSelection(this, pos0, pos1, text)
+    local page = self:selectionPage(this, pos0)
+    local payload = string.format(
+        'seek {"page":%d,"pos0":%s,"pos1":%s,"text":%s}',
+        page, jsonStr(pos0), jsonStr(pos1), jsonStr(text))
+    if self:pushSeek(payload) then
+        -- The selection has been used, so close the dialog rather than leaving
+        -- it over the page, exactly as QR Clipboard does.
+        if this.onClose then
+            pcall(this.onClose, this, true)
+        end
     end
 end
 
@@ -1364,6 +1601,9 @@ function PageTurn:handleCommand(raw, host, port)
         else
             self:reply("error: " .. tostring(err), host, port)
         end
+    elseif cmd == "listen" then
+        local ok, detail = self:registerListener(rest, host)
+        self:reply(ok and ("ok: " .. detail) or ("error: " .. detail), host, port)
     elseif cmd == "list" then
         self:reply(self:listJson(), host, port)
     elseif cmd == "ls" then
@@ -1417,7 +1657,7 @@ function PageTurn:handleCommand(raw, host, port)
             self:reply(success and ("ok: " .. detail) or ("error: " .. detail), host, port)
         end
     elseif cmd == "help" then
-        self:reply("ping next prev ok status text list ls [path] progress open <path> fetch <url>|file> rm <path> shots share <name|last> diag help", host, port)
+        self:reply("ping next prev ok status text listen <port> list ls [path] progress open <path> fetch <url>|<file> rm <path> shots share <name|last> diag help", host, port)
     else
         self:reply("error: unknown command", host, port)
     end

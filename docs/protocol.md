@@ -14,6 +14,7 @@ Default port **9099**.
 | `ok` | `ok` | no-op, connectivity check |
 | `status` | JSON | reading state, battery, frontlight, screen |
 | `text` | JSON | the text of the page on screen, for read-along |
+| `listen <port>` | `ok: listening` / `error: <reason>` | where selection jumps are pushed |
 | `list` | JSON | up to 20 recent books (reading history) |
 | `ls [path]` | JSON | installed documents under `/mnt/us` |
 | `open <path>` | `ok:<api>` / `error: <reason>` | open a book by absolute path |
@@ -102,6 +103,7 @@ Settings in `G_reader_settings`:
 | `pageturn_udp_key` | 64 hex characters, the pairing key |
 | `pageturn_udp_strict` | refuse unsigned datagrams when a key exists |
 | `pageturn_udp_counter` | persisted high-water mark |
+| `pageturn_udp_push_counter` | counter of the last selection jump pushed to the phone |
 
 Strict mode is **off by default**, including after pairing. With a key and
 strict off, a signed packet is verified and an unsigned one is logged as
@@ -182,6 +184,50 @@ details matter and both were measured on the device, not assumed:
   `getTextFromXPointers(..., true)` means *do* draw it.
 
 Control characters are replaced with spaces, so the reply is single-line JSON.
+
+## Selection jumps (`listen` and `seek`)
+
+Every other command has the phone as the client. A selection jump inverts that.
+While a Read along screen is open, the app binds a UDP listener (port **9190**)
+and sends:
+
+```
+listen 9190
+```
+
+The plugin records the sender's IP and that port. When the reader selects text
+on the Kindle and taps **Start audiobook here**, the plugin pushes one datagram
+to that address:
+
+```
+seek {"page":343,"pos0":"/body/DocFragment[18]/body/p[5]/text().0",
+      "pos1":"/body/DocFragment[18]/body/p[5]/text().1",
+      "text":"Llámame Barry"}
+```
+
+Rules, all of them deliberate:
+
+- The address comes from the datagram itself; only the port is taken from the
+  argument and range-checked. One peer, replaced by the next session.
+- A selection shorter than roughly 20 characters is widened to its sentence
+  with `extendXPointersToSentenceSegment` before it is sent: two words occur too
+  often to place, and the sentence is what the reader meant.
+- `pos0`/`pos1` are the selection's XPointers. The app uses the page they
+  identify as the tie-break when it already holds that page's unit range;
+  otherwise it prefers the occurrence nearest the unit being spoken.
+- One datagram, no retry and no acknowledgement: a lost seek is one tap away.
+- When a key is paired the push is signed with the same `pt1` envelope as a
+  command, using its own counter (`pageturn_udp_push_counter`, persisted on
+  every push). The phone verifies it and drops unsigned, mis-signed and
+  replayed pushes exactly as the plugin does. Unpaired, the push is plain text.
+- Every failure is visible: no registered phone, no book open or a send error
+  shows an `InfoMessage` on the Kindle and nothing else happens.
+- The app accepts a match only at or above the shared 0.70 confidence floor.
+  A miss changes no audio and is logged at `PageTurner/media`.
+
+`listen` is an ordinary command, so it is signed when the phone is paired. An
+old plugin answers `error: unknown command`; the app logs it and the device
+still shows its "not registered" message on a tap.
 
 ## Progress authority (decision D1)
 

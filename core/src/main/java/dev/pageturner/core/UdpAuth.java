@@ -4,7 +4,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -12,7 +16,7 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * The authenticated datagram envelope shared with the KOReader plugin.
  *
- * <p>Wire format, client to plugin only:
+ * <p>Wire format, in both directions:
  *
  * <pre>pt1 &lt;counter&gt; &lt;mac-hex&gt; &lt;payload&gt;</pre>
  *
@@ -20,6 +24,11 @@ import javax.crypto.spec.SecretKeySpec;
  * counter is inside the MAC input so it cannot be edited to slip past the
  * plugin's replay window, and the version is inside it so a later format
  * cannot be replayed as this one.
+ *
+ * <p>Commands are normally signed client to plugin. A selection jump is the one
+ * push the plugin sends to a phone listener, and it uses the same envelope and
+ * the same counter rule; see {@link #parseEnvelope} and
+ * {@link #ReplayWindow}.
  *
  * <p>Replies stay plain text. They carry no authority: a forged reply can
  * mislead the phone, but it cannot turn a page on the Kindle.
@@ -32,6 +41,8 @@ public final class UdpAuth {
     public static final int WINDOW = 64;
 
     private static final String PREFIX = "pt1";
+    /** Same bound as the plugin: counters past 2^53 cannot be represented exactly. */
+    private static final long MAX_COUNTER = 1L << 53;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private UdpAuth() {
@@ -125,5 +136,130 @@ public final class UdpAuth {
         return MessageDigest.isEqual(
                 left.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII),
                 right.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    // ------------------------------------------------------- inbound pushes
+
+    /**
+     * A parsed {@code pt1 <counter> <mac> <payload>} datagram.
+     *
+     * <p>The app is normally the sender. Selection jumps invert that: the
+     * plugin pushes {@code seek} to a listener the phone opened, and when a key
+     * is paired the same envelope authenticates that direction. This type is the
+     * receive side of the wire format documented above.
+     */
+    public static final class Envelope {
+        public final long counter;
+        public final String mac;
+        public final String payload;
+
+        Envelope(long counter, String mac, String payload) {
+            this.counter = counter;
+            this.mac = mac;
+            this.payload = payload;
+        }
+    }
+
+    /**
+     * Parses a datagram that claims to be an envelope.
+     *
+     * <p>Returns null for anything that is not a well-formed envelope, and the
+     * caller must treat a datagram that starts with {@code pt1} but does not
+     * parse as an authentication failure, never as a plain command. That is the
+     * plugin's rule, and both ends have to agree on it or a malformed packet
+     * becomes an unauthenticated command.
+     */
+    public static Envelope parseEnvelope(String text) {
+        if (text == null || !text.startsWith(PREFIX + " ")) {
+            return null;
+        }
+        int first = PREFIX.length() + 1;
+        int second = text.indexOf(' ', first);
+        if (second < 0) {
+            return null;
+        }
+        int third = text.indexOf(' ', second + 1);
+        if (third < 0) {
+            return null;
+        }
+        String counterText = text.substring(first, second);
+        String mac = text.substring(second + 1, third);
+        String payload = text.substring(third + 1);
+        if (mac.length() != KEY_BYTES * 2) {
+            return null;
+        }
+        for (int i = 0; i < mac.length(); i++) {
+            if (Character.digit(mac.charAt(i), 16) < 0) {
+                return null;
+            }
+        }
+        if (counterText.isEmpty() || counterText.length() > 15) {
+            return null;
+        }
+        long counter;
+        try {
+            counter = Long.parseLong(counterText);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (counter < 1 || counter >= MAX_COUNTER) {
+            return null;
+        }
+        return new Envelope(counter, mac.toLowerCase(Locale.ROOT), payload);
+    }
+
+    /** True when the envelope's MAC matches the key over its own payload. */
+    public static boolean verify(byte[] key, Envelope envelope) {
+        if (key == null || key.length != KEY_BYTES || envelope == null) {
+            return false;
+        }
+        return macEquals(macHex(key, envelope.counter, envelope.payload), envelope.mac);
+    }
+
+    /**
+     * The receive-side replay window, per source host.
+     *
+     * <p>Counters are monotonic per sender, exactly as on the plugin. A
+     * datagram that overtook a newer one is accepted once; anything already
+     * seen, or older than {@code size}, is a replay. Not thread-safe: one
+     * listener thread owns it.
+     */
+    public static final class ReplayWindow {
+
+        private static final class Host {
+            long highest;
+            final Set<Long> seen = new HashSet<>();
+        }
+
+        private final int size;
+        private final Map<String, Host> hosts = new HashMap<>();
+
+        public ReplayWindow() {
+            this(WINDOW);
+        }
+
+        public ReplayWindow(int size) {
+            this.size = Math.max(1, size);
+        }
+
+        /** @return true when this counter has not been accepted before */
+        public boolean accept(String host, long counter) {
+            Host state = hosts.get(host);
+            if (state == null) {
+                state = new Host();
+                hosts.put(host, state);
+            }
+            if (counter > state.highest) {
+                state.highest = counter;
+                state.seen.add(counter);
+                long cutoff = counter - size;
+                state.seen.removeIf(value -> value <= cutoff);
+                return true;
+            }
+            if (counter <= state.highest - size) {
+                return false;
+            }
+            return state.seen.add(counter);
+        }
     }
 }
