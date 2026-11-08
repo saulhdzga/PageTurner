@@ -37,6 +37,7 @@ import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -653,6 +654,26 @@ public class ReadAlongActivity extends Activity {
         statusLabel.setText(message);
     }
 
+    /**
+     * Stops on a local pair that does not match its manifest.
+     *
+     * <p>Play is disabled rather than falling back to the files on disk: two
+     * renders of the same book load without any error and simply narrate the
+     * wrong sentences. Delete is offered because re-downloading is the only
+     * repair, and without it the folder would be a dead end.
+     */
+    private void verificationFailed(String title, File dir, String detail) {
+        if (released) {
+            return;
+        }
+        bookDir = dir;
+        bookTitle = title == null ? "" : title;
+        bookLabel.setText(bookTitle);
+        fail(detail + "\nThe audiobook is not safe to play. "
+                + "Use Delete to remove it, then download it again.");
+        deleteButton.setVisibility(View.VISIBLE);
+    }
+
     private void halt() {
         stopPolling();
         clearNetworkError();
@@ -1062,10 +1083,23 @@ public class ReadAlongActivity extends Activity {
                 }
                 File dir = new File(getFilesDir(), "audiobooks" + File.separator + slug);
                 File alignmentFile = new File(dir, "alignment.json");
-                if (!alignmentFile.isFile()) {
+                File audioFile = new File(dir, "audio.m4b");
+                if (!alignmentFile.isFile() || !audioFile.isFile()) {
                     // Not a dead end any more: the lab may have published this
                     // book, and the phone can pull it from the catalogue.
                     ui.post(() -> showDownload(slug, state.title(), dir));
+                    return;
+                }
+
+                // Verify before parsing anything. A pair that does not match its
+                // manifest is not a book with odd timings, it is another
+                // render's audio, and nothing below can repair that. An older
+                // publication has no manifest, and verifyOnce returns null
+                // without error, which is exactly the old behaviour.
+                try {
+                    AudiobookManifest.verifyOnce(dir, new File(dir, AudiobookManifest.FILE));
+                } catch (IOException e) {
+                    ui.post(() -> verificationFailed(state.title(), dir, e.getMessage()));
                     return;
                 }
 
@@ -1322,8 +1356,12 @@ public class ReadAlongActivity extends Activity {
                 ? "Download (" + entry.megabytes() + " MB)"
                 : "Download");
         downloadButton.setEnabled(true);
+        String voices = entry.renders.size() > 1
+                ? " " + entry.renders.size() + " voices available."
+                : "";
         status("Not on this phone yet"
-                + (entry.bytes > 0 ? " (" + mbLabel(entry.bytes) + ")" : "") + ".");
+                + (entry.bytes > 0 ? " (" + mbLabel(entry.bytes) + ")" : "") + "."
+                + voices);
     }
 
     /**
@@ -1355,6 +1393,53 @@ public class ReadAlongActivity extends Activity {
         if (entry == null || downloading) {
             return;
         }
+        if (entry.renders.size() > 1) {
+            showRenderChooser(entry);
+            return;
+        }
+        downloadRender(entry.current());
+    }
+
+    /**
+     * Offers the retained renders of a book.
+     *
+     * <p>The current render is listed first and named as such, so the reader
+     * who just wants the book is one tap away and the extra choice is only
+     * visible when the lab actually kept more than one take.
+     */
+    private void showRenderChooser(AudiobookCatalog.Entry entry) {
+        final List<AudiobookCatalog.Render> renders = new ArrayList<>(entry.renders);
+        renders.sort((a, b) -> Boolean.compare(b.current, a.current));
+        String[] labels = new String[renders.size()];
+        for (int i = 0; i < renders.size(); i++) {
+            labels[i] = renders.get(i).label();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Choose a voice")
+                .setItems(labels, (dialog, which) -> downloadRender(renders.get(which)))
+                // The default is a real action, not just the first row: a
+                // reader who does not care about voices never has to work out
+                // which entry is the one the book is published as.
+                .setPositiveButton("Download current",
+                        (dialog, which) -> downloadRender(entry.current()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /**
+     * Starts the transfer for one render.
+     *
+     * <p>The current render is fetched from the slug root, the place older
+     * publications have always served. An alternate is fetched from its own
+     * directory, so choosing a voice cannot race a republish of the current
+     * one.
+     */
+    private void downloadRender(AudiobookCatalog.Render render) {
+        final AudiobookCatalog.Entry entry = pending;
+        if (entry == null || downloading) {
+            return;
+        }
+        final String renderId = render == null || render.current ? "" : render.id;
         final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
         final String cfId = prefs.getString(KEY_CF_ID, "");
         final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
@@ -1366,8 +1451,8 @@ public class ReadAlongActivity extends Activity {
         status("Downloading...");
         net.execute(() -> {
             try {
-                AudiobookCatalog.download(cwaUrl, cfId, cfSecret, entry.slug, bookDir,
-                        this::onDownloadProgress);
+                AudiobookCatalog.download(cwaUrl, cfId, cfSecret, entry.slug, renderId,
+                        bookDir, this::onDownloadProgress);
             } catch (IOException e) {
                 final String detail = e.getMessage();
                 ui.post(() -> downloadFailed(detail));
