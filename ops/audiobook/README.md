@@ -107,6 +107,7 @@ EPUB and output paths — nothing else changes.
 generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
             [--jobs N] [--resume] [--data-dir DIR]
             [--qwen-ref PATH] [--qwen-ref-gain DB] [--qwen-model PATH_OR_ID]
+            [--qwen-temperature T] [--qwen-subtalker-temperature T]
 ```
 
 | Option | Meaning |
@@ -120,6 +121,8 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen] [--voice NAME]
 | `--data-dir` | Directory holding `<voice>.onnx` and `<voice>.onnx.json`. Default `/voices`. |
 | `--qwen-ref` | Reference WAV to clone. Required by `--engine qwen`; its file stem becomes `voice.name` in `alignment.json`. |
 | `--qwen-ref-gain` | Gain in dB applied to the reference. Default measures the peak and lifts it to `-1 dBFS`; `0` keeps the level but still re-encodes to 24 kHz mono. |
+| `--qwen-temperature` | Text-side sampling temperature in `(0, 1]`. Default `0.7`. |
+| `--qwen-subtalker-temperature` | Acoustic sub-talker temperature in `(0, 1]`. Default `0.5`. |
 | `--qwen-model` | Qwen3-TTS Base checkpoint directory or Hugging Face id. Default `Qwen/Qwen3-TTS-12Hz-0.6B-Base`, or `$QWEN_MODEL`. |
 
 The voice is chosen from the EPUB metadata, not from a fixed default: a
@@ -144,7 +147,7 @@ DIR/
   work/
     units/chapter_0000/unit_000000.wav   one file per sentence
     chapters/chapter_0000.wav            per-chapter concatenation
-    source.json                          resume guard: source hash and voice
+    source.json                          resume guard: source hash, voice, sampler
     qwen_ref.wav                         qwen only: normalised reference (24 kHz mono)
     ffmetadata.txt, concat.txt           ffmpeg inputs, kept for debugging
 ```
@@ -162,14 +165,20 @@ measured on the source PCM and is not adjusted for that.
   "voice": {"name": "en_US-lessac-medium", "engine": "piper", "sample_rate": 22050},
   "audio": {"file": "audio.m4b", "duration": 1234.567},
   "chapters": [{"index": 0, "title": "Chapter 1", "start": 0.0, "end": 123.4}],
-  "units": [{"index": 0, "chapter": 0, "paragraph": 0, "sentence": 0,
-             "text": "It was a cold day.", "start": 0.0, "end": 3.21}]
+  "units": [{"index": 0, "source_index": 0, "chapter": 0, "paragraph": 0,
+             "sentence": 0, "text": "It was a cold day.",
+             "start": 0.0, "end": 3.21}]
 }
 ```
 
 - `units` is flat and in reading order. `index` equals the array position and
   `start` strictly increases: a sentence whose WAV contains no frames is
   dropped (with a warning) rather than given a zero-length span.
+- `source_index` is the unit's number **before** zero-frame units were dropped;
+  it names the file `work/units/chapter_NNNN/unit_<source_index>.wav`. On a
+  render with dropped units it differs from `index` (by 6 from chapter 38 of
+  the shipped Daemon render), so re-rendering a sentence reported by the app
+  uses `source_index`, not the array position. Playback is unaffected.
 - `chapter`, `paragraph` and `sentence` are positions inside the book, so a unit
   can be mapped back to its paragraph even after units were dropped.
 - `chapter` indexes the **readable** chapters only: spine items that carry text,
@@ -208,10 +217,48 @@ the model needs a CUDA device, and the lab image contains neither torch nor
 `qwen-tts`. It runs on the laptop over the `/home/saulhdz/tts` mount; the exact
 command is under [Commands](#qwen-cloned-voice-laptop-only).
 
-Why one WAV per sentence is enough: the sampler is capped at ~1000 speech
-tokens (about 40 s of audio), and a sentence is far below that. The existing
-per-sentence loop is the chunker, so no extra splitting layer exists to get out
-of step with the timeline.
+**Sampler defaults: `0.7 / 0.5`, measured, not guessed.** A matrix over one
+mid-book chapter (154 sentences, xvec mode, seed 1234) compared wall time,
+degenerate (non-speech) units and pitch variability:
+
+| temperature / subtalker | s/sentence | degenerate units | F0 sd |
+|---|---:|---:|---:|
+| 0.9 / 0.9 (old) | 5.403 | 1 | 36.2 Hz |
+| 0.7 / 0.7 | 5.864 | 6 | 18.2 Hz |
+| 0.5 / 0.5 | 9.294 | 10 | 32.7 Hz |
+| **0.7 / 0.5** | **5.356** | **0** | **18.1 Hz** |
+| 0.9 / 0.5 | 6.216 | 2 | 14.9 Hz |
+
+`0.7 / 0.5` is the only cell that costs the same wall time as the old pair,
+produced no degenerate units and halved the pitch variance. The sub-talker is
+the coarse acoustic decoder, so it benefits from the low temperature; the
+text-side sampler can stay at `0.7` without the instability seen at `0.5`.
+Trimmed reference clips were tried separately and made the output worse, so
+the reference handling did not change. Both values are recorded in
+`work/source.json`; `--resume` refuses a work directory rendered with a
+different pair, because only some sentences would be re-rendered and the book
+would change narrator mid-chapter.
+
+**Each sentence gets a length-aware token cap.** The codec runs at 12 tokens
+per second, so a flat `max_new_tokens = 1024` allowed ~85 s for every sentence,
+including a two-word line. At production settings `—Al daemon.` used 81.84 s of
+it and produced pure non-speech; a QA scan found six such units in one book.
+The budget is now:
+
+```
+expected_seconds = characters / 14        # ~15 chars/s narration, rounded long
+budget = ceil(expected_seconds * 12 * 1.8)
+budget = clamp(budget, 128, 1024)
+```
+
+The `1.8` is headroom for ordinary pauses and stretched words; the floor of 128
+tokens is 10.7 s, enough for any short dramatic line but not enough for a
+runaway; the ceiling is the model's documented limit. If a render still reaches
+its budget, that sentence is regenerated **once** with the budget doubled (never
+above 1024). If it reaches the cap again the render fails with the sentence's
+text and source index instead of writing a minute of invented audio into the
+book. The per-sentence loop remains the chunker, so no extra splitting layer
+can get out of step with the timeline.
 
 **x-vector mode, not ICL.** The model is called with
 `x_vector_only_mode=True`: Qwen embeds the speaker and ignores the reference
@@ -231,11 +278,12 @@ the level while still converting the format.
 The model is loaded once per process and the reference embedding is computed
 once, before the first sentence; only `--jobs 1` is accepted because each
 worker would need its own 2.4 GB copy. A failed sentence aborts the run with
-its text in the message and no WAV is left behind — silence is never emitted
-in place of speech. `alignment.json` records
+its text and source index in the message and no WAV is left behind — silence is
+never emitted in place of speech. `alignment.json` records
 `"voice": {"name": "<reference stem>", "engine": "qwen", "sample_rate": 24000}`,
-and `work/source.json` additionally stores the reference hash, so `--resume`
-will not splice two different clips into one book.
+and `work/source.json` additionally stores the reference hash and both sampler
+temperatures, so `--resume` will not splice two different clips or two samplers
+into one book.
 
 ## Publishing for the phone
 
@@ -281,8 +329,10 @@ so the two must stay in step.
 The generator stops with a non-zero exit and a message naming the file when the
 EPUB is malformed (no `META-INF/container.xml`, missing OPF or spine item, no
 readable chapters), when the voice is not present in `--data-dir`, or when
-`ffmpeg` fails. Qwen failures name the sentence and remove the partial WAV;
-nothing is silently skipped or replaced with silence. Argument combinations
+`ffmpeg` fails. Qwen failures name the sentence (text and source index) and
+remove the partial WAV; a sentence that reaches its token cap twice is a
+failure, not a very long unit. Nothing is silently skipped or replaced with
+silence. Argument combinations
 that cannot work (a named voice with `--engine qwen`, a missing or misplaced
 `--qwen-ref`, `--jobs` above 1) fail before any audio work starts.
 
@@ -297,3 +347,5 @@ that cannot work (a named voice with `--engine qwen`, a missing or misplaced
 | `tests/test_epub_text.py` | synthetic EPUB built in a temp dir: spine order, nav/NCX titles, skipped nav document, entities, inline tags |
 | `tests/test_voice.py` | language-to-voice defaults, cross-engine name rejection, language mismatch warning |
 | `tests/test_qwen_args.py` | Qwen engine validation: named voice, missing `--qwen-ref`, `--jobs`, gain parsing, `volumedetect` peak parsing (no GPU, no network) |
+| `tests/test_qwen_sampler.py` | sampler flags and range, `source.json` round-trip, resume refusal on either temperature, token-budget floor/scale/ceiling, cap detection and the single retry with a fake generator |
+| `tests/test_alignment.py` | `source_index` points at the pre-drop WAV name even when a zero-frame unit shifts the positional index |
