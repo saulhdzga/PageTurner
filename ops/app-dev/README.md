@@ -98,7 +98,7 @@ is `exported="false"` and the shell gets a `Permission Denial`.
 `mock_kindle.py` answers the UDP protocol from a script, so the read-along
 screen can be driven with no Kindle. It is stdlib-only and speaks the same
 packets as `pageturn.koplugin`: `ping`, `next`, `prev`, `status`, `text`,
-plus `diag` for the heartbeat work. `status` also carries the heartbeat fields
+`listen`, plus `diag` for the heartbeat work. `status` also carries the heartbeat fields
 `title`, `charging`, `screen` and `version`.
 
 Run it on the machine the emulator can reach. Inside `android-container`,
@@ -154,6 +154,29 @@ KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key "$KEY"
 python3 ops/app-dev/mock_kindle.py --send next --counter 1 --key "$KEY"   # replay
 python3 ops/app-dev/mock_kindle.py --send next --counter 2 --key ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  # forged
+```
+
+Selection jumps are the one push the app receives. The mock accepts
+`listen <port>`, and `--push-seek-after-ms MS` sends one `seek` to that listener
+after it registers (signed when `--key` is given). The default text is a
+sentence from page 7 of the demo fixture, so the jump is visible in logcat and
+on the sentence card:
+
+```sh
+python3 ops/app-dev/mock_kindle.py --demo-drift --push-seek-after-ms 4000
+```
+
+`pushseek [text]` does the same on demand:
+
+```sh
+printf 'pushseek\n' | nc -u -w1 127.0.0.1 9099
+```
+
+Inside the emulator the app binds port 9190, which is not reachable from the
+host container without forwarding. Add the UDP redirect once per emulator boot:
+
+```sh
+ssh lab "docker exec android-container adb emu redir add udp:9190:9190"
 ```
 
 Three more drive the heartbeat:

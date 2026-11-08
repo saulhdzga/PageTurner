@@ -28,9 +28,10 @@ re-anchor is tested, because the app's page poll sees no page turn at all.
 Commands
 --------
 
-``ping``, ``next``, ``prev``, ``ok``, ``status``, ``text``, ``diag``, ``help``.
-``next`` and ``prev`` move through the script; ``--auto-advance-ms`` also moves
-it on a timer, which simulates a reader turning pages on the device. The script
+``ping``, ``next``, ``prev``, ``ok``, ``status``, ``text``, ``listen <port>``,
+``diag``, ``help``. ``next`` and ``prev`` move through the script;
+``--auto-advance-ms`` also moves it on a timer, which simulates a reader turning
+pages on the device. The script
 does not wrap: at the end the last page stays up.
 
 ``status`` carries the heartbeat fields too: ``title``, ``charging``, ``screen``
@@ -282,6 +283,13 @@ class MockKindle:
         self.strict = strict
         # host -> {"highest": int, "seen": set()}
         self.counters = {}
+        # Selection jump direction: the app's listener and the counter this
+        # mock signs its pushes with.
+        self.seek_target = None
+        self.seek_text = None
+        self.push_counter = 0
+        self.push_sender = None
+        self.last_host = "client"
 
     def describe(self, request):
         envelope, _ = parse_envelope(request)
@@ -372,6 +380,7 @@ class MockKindle:
             }, ensure_ascii=False, separators=(",", ":"))
 
     def command(self, raw, host="client"):
+        self.last_host = host
         command = raw.strip()
         if not command:
             return "error: empty command"
@@ -424,6 +433,25 @@ class MockKindle:
             return self.status_json()
         if name == "text":
             return self.text_json()
+        if name == "listen":
+            # The app advertises its selection listener. The IP is the sender's,
+            # exactly as the plugin records it; only the port comes from here.
+            parts = command.split(None, 1)
+            if len(parts) < 2 or not parts[1].strip().isdigit():
+                return "error: listen needs a port"
+            port = int(parts[1].strip())
+            if not 1 <= port <= 65535:
+                return "error: listen needs a port"
+            self.seek_target = (self.last_host, port)
+            print(f"selection listener registered at {self.last_host}:{port}",
+                  flush=True)
+            return "ok: listening"
+        if name == "pushseek":
+            # Test control: the push the device sends when the reader taps
+            # "Start audiobook here". Also fired on a timer by --push-seek-after.
+            parts = command.split(None, 1)
+            text = parts[1].strip() if len(parts) > 1 else None
+            return self.push_seek(text)
         if name == "sleep":
             # Test control: report the screensaver state without going silent.
             # A real Kindle answers like this for the few seconds before it
@@ -490,8 +518,31 @@ class MockKindle:
                 "input_subscribers": 1,
             }, separators=(",", ":"))
         if name == "help":
-            return "ping next prev ok status text diag help"
+            return "ping next prev ok status text listen <port> diag help"
         return f"error: unknown command {name}"
+
+    def push_seek(self, text=None):
+        """One selection jump to the registered listener, signed when paired."""
+        target = self.seek_target
+        if not target:
+            return "error: no listener; send listen <port> first"
+        if self.push_sender is None:
+            return "error: no socket to push with"
+        page = json.loads(self.text_json())
+        payload = json.dumps({
+            "page": page["page"],
+            "pos0": page["pos0"],
+            "pos1": page["pos1"],
+            "text": text or self.seek_text or demo_sentence(7, 1),
+        }, ensure_ascii=False, separators=(",", ":"))
+        wire = f"seek {payload}"
+        if self.key is not None:
+            self.push_counter += 1
+            wire = auth_envelope(self.key, self.push_counter, wire)
+        self.push_sender(target[0], target[1], wire)
+        print(f"seek push -> {target[0]}:{target[1]} "
+              f"({'signed' if self.key else 'plain'}) {payload[:100]}", flush=True)
+        return f"ok: pushed to {target[0]}:{target[1]}"
 
     def append_transcript(self, request, reply):
         if not self.transcript:
@@ -499,6 +550,18 @@ class MockKindle:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
         with open(self.transcript, "a", encoding="utf-8") as handle:
             handle.write(f"{stamp}\t{request}\t{reply}\n")
+
+
+def push_after_registration(kindle, delay_ms):
+    """Waits for the app's listen, then pushes one selection jump."""
+    deadline = time.time() + 120
+    while kindle.seek_target is None and time.time() < deadline:
+        time.sleep(0.05)
+    if kindle.seek_target is None:
+        print("seek push: no listener registered; giving up", flush=True)
+        return
+    time.sleep(delay_ms / 1000.0)
+    kindle.push_seek()
 
 
 def auto_advance(kindle, interval_ms):
@@ -542,6 +605,15 @@ def serve(args):
     sock.bind((args.bind, args.port))
     print(f"mock kindle listening on {args.bind}:{args.port} "
           f"({len(steps)} scripted pages)", flush=True)
+
+    kindle.push_sender = lambda host, port, wire: sock.sendto(
+        wire.encode("utf-8"), (host, port))
+    kindle.seek_text = args.push_seek_text
+    if args.push_seek_after_ms > 0:
+        thread = threading.Thread(target=push_after_registration,
+                                  args=(kindle, args.push_seek_after_ms),
+                                  daemon=True)
+        thread.start()
 
     try:
         while True:
@@ -627,6 +699,11 @@ def main():
     parser.add_argument("--auto-advance-ms", type=int, default=0,
                         metavar="MS",
                         help="advance the script on a timer; simulates the reader turning pages")
+    parser.add_argument("--push-seek-after-ms", type=int, default=0,
+                        metavar="MS",
+                        help="after the app registers listen, push one selection jump")
+    parser.add_argument("--push-seek-text", metavar="TEXT",
+                        help="text of the pushed selection (default: a sentence from page 7)")
     parser.add_argument("--transcript", metavar="FILE",
                         help="append every request/reply to FILE")
     parser.add_argument("--quiet", action="store_true", help="do not print each request")

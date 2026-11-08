@@ -76,6 +76,10 @@ package.loaded["ltn12"] = {
 package.loaded["socket.http"] = { request = fake_request }
 package.loaded["ssl.https"] = { request = fake_request }
 
+-- Captures the InfoMessages the selection path shows; declared before the
+-- UIManager stub because that closure captures it.
+local shown = {}
+
 local UIManager = {
     event_hook = {
         execute = function(_, name)
@@ -86,6 +90,7 @@ local UIManager = {
     },
     scheduleIn = function() end,
     unschedule = function() end,
+    show = function(_, widget) shown[#shown + 1] = widget end,
 }
 
 local WidgetContainer = {}
@@ -100,7 +105,33 @@ local reader = {
 }
 
 package.loaded["ui/event"] = { new = function(_, name) return { name = name } end }
-package.loaded["ui/widget/infomessage"] = { new = function() return {} end }
+package.loaded["ui/widget/infomessage"] = {
+    new = function(_, options)
+        return { text = options and options.text }
+    end,
+}
+-- The selection path reports every dead end as an InfoMessage; capturing the
+-- text is how these checks see the message the reader would.
+-- Forward-declared: sendto refers to the table it is part of.
+local fake_udp
+fake_udp = {
+    sent = {},
+    fail_send = false,
+    setsockname = function() return 1 end,
+    settimeout = function() end,
+    close = function() end,
+    sendto = function(_, data, host, port)
+        if fake_udp.fail_send then
+            return nil, "test: send failed"
+        end
+        fake_udp.sent[#fake_udp.sent + 1] = {
+            data = data, host = host, port = port,
+        }
+        return #data
+    end,
+    receivefrom = function() return nil end,
+}
+package.loaded["socket"] = { udp4 = function() return fake_udp end }
 package.loaded["ui/uimanager"] = UIManager
 package.loaded["ui/widget/container/widgetcontainer"] = WidgetContainer
 package.loaded["logger"] = {
@@ -108,7 +139,6 @@ package.loaded["logger"] = {
     info = function() end,
     warn = warn,
 }
-package.loaded["socket"] = {}
 package.loaded["gettext"] = function(s) return s end
 package.loaded["apps/reader/readerui"] = { instance = reader }
 
@@ -243,7 +273,7 @@ check("status reports the battery", status:find('"battery":69', 1, true) ~= nil)
 check("status reports the cached title",
     status:find('"title":"A test book"', 1, true) ~= nil)
 check("status reports the plugin version",
-    status:find('"version":"2026-11-08-udauth1"', 1, true) ~= nil)
+    status:find('"version":"2026-11-08-selection1"', 1, true) ~= nil)
 check("status defaults to awake", status:find('"screen":"awake"', 1, true) ~= nil)
 check("status defaults to not charging",
     status:find('"charging":false', 1, true) ~= nil)
@@ -536,6 +566,168 @@ reset_settings()
 replied = nil
 plugin:handleCommand("pair pt1 abc", "10.0.0.12", 4000)
 check("pairing rejects a short key", replied == "error: pairing needs 64 hex characters")
+
+-- ------------------------------------------------------- selection jumps
+
+-- The selection dialog belongs to the reader instance and the push uses the
+-- process-wide socket, so this section drives both pieces the way KOReader
+-- would: register the entry, then invoke the callback it built.
+local selection_doc = {
+    file = "/mnt/us/documents/selection.epub",
+    getPageFromXPointer = function(_, xp)
+        return xp == "sel.0" and 12 or 0
+    end,
+    extendXPointersToSentenceSegment = function(_, pos0, pos1)
+        return {
+            text = "Hola, dijo ella, desde la ventana.\n ",
+            pos0 = pos0 .. "ext",
+            pos1 = pos1 .. "ext",
+        }
+    end,
+}
+local registrations = {}
+local selection_ui = {
+    rolling = true,
+    document = selection_doc,
+    getCurrentPage = function() return 12 end,
+    highlight = {
+        addToHighlightDialog = function(_, key, factory)
+            registrations[#registrations + 1] = { key = key, factory = factory }
+        end,
+    },
+}
+
+reset_settings()
+fake_udp.sent = {}
+plugin.ui = selection_ui
+plugin.document = selection_doc
+plugin.selectionEntryAdded = nil
+plugin:addToHighlightDialog()
+plugin:addToHighlightDialog()
+check("selection entry is registered once", #registrations == 1)
+check("selection entry uses the documented key",
+    registrations[1] and registrations[1].key == "13_start_here")
+
+local function selectionThis(text, pos0, pos1)
+    return {
+        ui = selection_ui,
+        document = selection_doc,
+        selected_text = { text = text, pos0 = pos0 or "sel.0", pos1 = pos1 or "sel.1" },
+        highlightFromHoldPos = function() end,
+        closed = 0,
+        onClose = function(self) self.closed = self.closed + 1 end,
+    }
+end
+
+local function pressSelection(this)
+    local entry = registrations[1].factory(this)
+    check("selection entry is labelled for the reader",
+        entry ~= nil and entry.text == "Start audiobook here")
+    entry.callback()
+end
+
+-- No phone has opened Read along yet: the reader sees why and nothing is sent.
+shown = {}
+local this = selectionThis("Una frase larga que se puede buscar en el audiolibro")
+pressSelection(this)
+check("missing listener shows a message", #shown == 1
+    and tostring(shown[1].text):find("has not registered", 1, true) ~= nil)
+check("missing listener sends nothing", #fake_udp.sent == 0)
+check("missing listener leaves the dialog open", this.closed == 0)
+
+-- The app's listen command records the address and port, and the reply names
+-- both halves of the rule: the IP comes from the datagram, the port from here.
+plugin.port = 9099
+plugin:start()
+replied = nil
+plugin:handleCommand("listen 41234", "10.0.0.9", 4000)
+check("listen is accepted with a port", replied == "ok: listening")
+replied = nil
+plugin:handleCommand("listen 0", "10.0.0.9", 4000)
+check("listen rejects a port out of range", replied == "error: listen needs a port")
+replied = nil
+plugin:handleCommand("listen", "10.0.0.9", 4000)
+check("listen rejects a missing port", replied == "error: listen needs a port")
+
+-- Unpaired: the same plain protocol as every other command.
+reset_settings()
+shown = {}
+fake_udp.sent = {}
+this = selectionThis("Una frase larga que se puede buscar en el audiolibro")
+pressSelection(this)
+check("unpaired push sends one datagram", #fake_udp.sent == 1)
+local first_push = fake_udp.sent[1]
+check("push goes to the registered address",
+    first_push and first_push.host == "10.0.0.9" and first_push.port == 41234)
+check("push is unsigned without a key",
+    first_push and first_push.data:match("^seek ") ~= nil)
+check("push carries the selection page", first_push
+    and first_push.data:find('"page":12', 1, true) ~= nil)
+check("push carries both xpointers", first_push
+    and first_push.data:find('"pos0":"sel%.0"') ~= nil
+    and first_push.data:find('"pos1":"sel%.1"') ~= nil)
+check("a completed push closes the selection dialog", this.closed == 1)
+
+-- A short selection is widened to its sentence: two words match too many
+-- places for the app to choose between.
+fake_udp.sent = {}
+this = selectionThis("Hola.", "sel.0", "sel.1")
+pressSelection(this)
+check("short selection is expanded to the sentence", fake_udp.sent[1]
+    and fake_udp.sent[1].data:find("Hola, dijo ella, desde la ventana.", 1, true) ~= nil)
+check("expansion uses the extended xpointers", fake_udp.sent[1]
+    and fake_udp.sent[1].data:find('"pos0":"sel%.0ext"') ~= nil
+    and fake_udp.sent[1].data:find('"pos1":"sel%.1ext"') ~= nil)
+
+-- A long selection is already distinctive; changing it would make the
+-- confirmation name words the reader did not select.
+fake_udp.sent = {}
+this = selectionThis("Una frase larga que se puede buscar en el audiolibro")
+pressSelection(this)
+check("long selection is not rewritten", fake_udp.sent[1]
+    and fake_udp.sent[1].data:find("Una frase larga que se puede buscar", 1, true) ~= nil)
+
+-- Paired: the push uses the same envelope the app sends, with its own counter.
+reset_settings()
+replied = nil
+plugin:handleCommand("pair pt1 " .. auth_key_hex, "10.0.0.13", 4000)
+check("selection test pairs the plugin", replied == "ok: paired")
+fake_udp.sent = {}
+this = selectionThis("Palabras que identifican la posicion elegida")
+pressSelection(this)
+local signed_push = fake_udp.sent[1] and fake_udp.sent[1].data
+local envelope = signed_push and Udauth.parse_envelope(signed_push)
+check("paired push is an envelope", envelope ~= nil)
+check("paired push uses counter 1", envelope ~= nil and envelope.counter == 1)
+check("paired push signs the seek payload", envelope ~= nil
+    and Udauth.mac_hex(auth_key, envelope.counter, envelope.payload) == envelope.mac
+    and envelope.payload:match("^seek ") ~= nil)
+fake_udp.sent = {}
+pressSelection(selectionThis("Palabras que identifican la posicion elegida"))
+local second = fake_udp.sent[1] and Udauth.parse_envelope(fake_udp.sent[1].data)
+check("each push advances the counter", second ~= nil and second.counter == 2)
+
+-- A send the socket refuses is reported, never raised.
+fake_udp.fail_send = true
+shown = {}
+this = selectionThis("Palabras que identifican la posicion elegida")
+pressSelection(this)
+check("a failed push shows a message", #shown == 1
+    and tostring(shown[1].text):find("Could not reach the phone", 1, true) ~= nil)
+check("a failed push leaves the dialog open", this.closed == 0)
+fake_udp.fail_send = false
+
+-- Not in a book: the plugin says so instead of pushing from nowhere.
+reader.document = nil
+shown = {}
+fake_udp.sent = {}
+pressSelection(selectionThis("Palabras que identifican la posicion elegida"))
+check("selection outside a book shows a message", #shown == 1
+    and tostring(shown[1].text):find("Open a book first", 1, true) ~= nil)
+check("selection outside a book sends nothing", #fake_udp.sent == 0)
+reader.document = { file = "/mnt/us/documents/test.epub" }
+
+plugin:stop()
 
 if failed > 0 then
     print(string.format("%d check(s) failed", failed))

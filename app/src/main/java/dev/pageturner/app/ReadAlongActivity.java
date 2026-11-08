@@ -47,6 +47,7 @@ import dev.pageturner.core.KindleClient;
 import dev.pageturner.core.KindleStatus;
 import dev.pageturner.core.PageMatcher;
 import dev.pageturner.core.PageText;
+import dev.pageturner.core.PassageLocator;
 import dev.pageturner.core.ProgressEntry;
 import dev.pageturner.core.Protocol;
 import dev.pageturner.core.Reanchor;
@@ -224,7 +225,15 @@ public class ReadAlongActivity extends Activity {
     private View downloadCard;
     /** Page part of {@link #metaLabel}; empty while no page is known. */
     private String pageText = "";
+    /** Page count from the last placement, so a pushed selection can name its page. */
+    private int pageCount;
     private boolean padVertical;
+
+    /**
+     * Receives "Start audiobook here" pushes for the life of this screen. Null
+     * when the port is taken or the activity was never attached to a Kindle.
+     */
+    private SeekListener seekListener;
 
     /** Current book's slug under {@code audiobooks/}, also its download URL. */
     private String slug = "";
@@ -255,6 +264,7 @@ public class ReadAlongActivity extends Activity {
             fail("No Kindle selected. Scan for one on the main screen first.");
             return;
         }
+        openSeekChannel();
         load();
     }
 
@@ -278,6 +288,10 @@ public class ReadAlongActivity extends Activity {
         super.onDestroy();
         stopPolling();
         releaseMediaSession();
+        if (seekListener != null) {
+            seekListener.close();
+            seekListener = null;
+        }
         if (player != null) {
             try {
                 player.release();
@@ -1214,6 +1228,9 @@ public class ReadAlongActivity extends Activity {
         bookTitle = loaded.title;
         editionMismatch = editionWarning != null;
         renderTurnArea();
+        // A session is really starting now; re-register in case the plugin was
+        // restarted after this screen opened.
+        announceSeekChannel();
         bookDir = audio.getParentFile();
         bookLabel.setText(loaded.title);
         setPage(page.page, page.pages);
@@ -1824,6 +1841,147 @@ public class ReadAlongActivity extends Activity {
         AudiobookAlignment.Unit unit = alignment.units.get(range.firstUnit);
         double seconds = unit.start + range.firstFraction * (unit.end - unit.start);
         return Math.round(seconds * 1000.0);
+    }
+
+    // ------------------------------------------------------ selection jumps
+
+    /**
+     * Opens the listener the plugin pushes selection jumps to.
+     *
+     * <p>The port is fixed: the plugin learns it from {@code listen}, so it
+     * could be ephemeral, and a known port is what lets the emulator forward
+     * traffic back into the guest. The outbound client opens a fresh ephemeral
+     * socket per request, so the two never collide.
+     */
+    private void openSeekChannel() {
+        UdpSession session = PageTurnApp.session();
+        byte[] key = session == null ? null : session.key();
+        SeekListener listener = new SeekListener(key,
+                push -> ui.post(() -> handleSeek(push)));
+        if (!listener.start()) {
+            return;
+        }
+        seekListener = listener;
+        announceSeekChannel();
+    }
+
+    /**
+     * Tells the plugin where to push.
+     *
+     * <p>Repeated when a session actually starts because the plugin keeps the
+     * peer in memory: a KOReader restart between opening this screen and
+     * loading the audiobook would otherwise leave the device with nowhere to
+     * send.
+     */
+    private void announceSeekChannel() {
+        final SeekListener listener = seekListener;
+        if (listener == null || !listener.running() || released) {
+            return;
+        }
+        final int port = listener.port();
+        net.execute(() -> {
+            try {
+                String reply = Protocol.send(host, "listen " + port, 3000);
+                Log.i(TAG, "read-along: selection channel registered on " + port
+                        + " (" + reply + ")");
+            } catch (IOException e) {
+                // An old plugin answers "error: unknown command" and the device
+                // then shows its own "not registered" message on a tap, so this
+                // is logged rather than surfaced here.
+                Log.w(TAG, "read-along: selection channel not registered: "
+                        + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Handles a selection push on the UI thread.
+     *
+     * <p>This is a deliberate change of position, so it is not subject to the
+     * ±10 unit drift window the automatic re-anchor uses; that window exists to
+     * stop repeated phrases from dragging audio across the book. A push still
+     * has to clear the shared confidence floor. A push that cannot be placed
+     * changes nothing and is logged: a wrong jump is worse than none, and the
+     * reader can select again.
+     */
+    private void handleSeek(SeekListener.Seek push) {
+        if (released) {
+            return;
+        }
+        if (turning) {
+            // The in-flight turn will place its own page when it lands and would
+            // overwrite this jump; dropping is honest and one tap away.
+            Log.i(TAG, "read-along: seek ignored while a page change is in flight");
+            return;
+        }
+        final PageMatcher active = matcher;
+        final AudiobookAlignment current = alignment;
+        if (active == null || current == null || player == null) {
+            Log.i(TAG, "read-along: seek ignored; no audiobook loaded");
+            return;
+        }
+        int at = position();
+        int audioUnit = at < 0 ? -1 : current.unitAt(at);
+        // The XPointers identify the selection's page. When this screen holds
+        // that page's unit range, it is the strongest tie-break; otherwise the
+        // spoken unit is the nearest honest anchor.
+        final int anchor = PassageLocator.anchor(push.page, lastPage, startUnit, audioUnit);
+        Log.i(TAG, "read-along: seek received page=" + push.page
+                + " anchor=" + anchor + " chars=" + push.text.length());
+        net.execute(() -> {
+            PageMatcher.Range match = PassageLocator.locate(active, push.text, anchor);
+            ui.post(() -> onSeekLocated(push, match, current, anchor));
+        });
+    }
+
+    private void onSeekLocated(SeekListener.Seek push, PageMatcher.Range match,
+                               AudiobookAlignment current, int anchor) {
+        if (released || alignment != current || player == null) {
+            return;
+        }
+        if (match == null) {
+            Log.i(TAG, "read-along: seek no match page=" + push.page
+                    + " anchor=" + anchor + " text=" + preview(push.text));
+            return;
+        }
+        hideMiss();
+        skipActive = false;
+        startUnit = match.firstUnit;
+        endUnit = Math.max(match.firstUnit, match.lastUnit);
+        if (push.page > 0) {
+            lastPage = push.page;
+            if (pageCount > 0) {
+                setPage(push.page, pageCount);
+            }
+        }
+        long targetMs = seekTargetMs(match);
+        heardStart = false;
+        seekAt = SystemClock.elapsedRealtime();
+        try {
+            player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0, targetMs)));
+            if (!playing()) {
+                player.start();
+            }
+            applySpeed();
+        } catch (IllegalStateException e) {
+            fail("Playback failed: " + e.getMessage());
+            return;
+        }
+        playButton.setText("Pause");
+        playButton.setEnabled(true);
+        setKeepScreenOn(true);
+        updateSentence(targetMs);
+        updatePlaybackState();
+        // Naming the matched sentence is the point: a wrong jump the reader can
+        // see beats a jump that happens mysteriously.
+        status("Jumped to \u201c"
+                + preview(current.units.get(match.firstUnit).text) + "\u201d.");
+        notePlacement();
+        startPolling();
+        Log.i(TAG, "read-along: seek unit=" + match.firstUnit + "-" + match.lastUnit
+                + " page=" + push.page + " confidence=" + confidence(match)
+                + " anchor=" + anchor
+                + (match.approximate ? " approximate=true" : ""));
     }
 
     private void startPolling() {
@@ -2892,6 +3050,7 @@ public class ReadAlongActivity extends Activity {
     }
 
     private void setPage(int page, int pages) {
+        pageCount = pages;
         pageText = "p. " + page + "/" + pages;
         updateMeta();
     }

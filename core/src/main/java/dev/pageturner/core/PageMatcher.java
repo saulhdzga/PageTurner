@@ -289,6 +289,64 @@ public final class PageMatcher {
     }
 
     /**
+     * Finds the exact occurrence closest to {@code anchorUnit}.
+     *
+     * <p>A selected phrase is often not unique: two people named the same, a
+     * repeated line of dialogue, a chapter title quoted in the text. The page
+     * the reader selected on is the only reliable disambiguator, so every exact
+     * occurrence is scored by its distance from the anchor and the nearest one
+     * wins. With no anchor ({@code anchorUnit < 0}) this is the first
+     * occurrence, which is the plain whole-book search.
+     *
+     * <p>Only exact prefixes are considered here. {@link #locateRange(String)}
+     * remains the approximate fallback, and its confidence is what the caller
+     * checks; an approximate match cannot be trusted to choose between
+     * occurrences.
+     *
+     * @param pageText   selected words, already as they appear on the device
+     * @param anchorUnit unit the occurrence should be near, or a negative value
+     * @return the nearest exact range, or {@code null} when none exists
+     */
+    public Range locateRangeNear(String pageText, int anchorUnit) {
+        String page = compact(pageText);
+        if (page.isEmpty() || stream.isEmpty() || starts.length == 0) {
+            return null;
+        }
+        for (int size : PROBE_LENGTHS) {
+            int length = Math.min(size, page.length());
+            if (length <= 0) {
+                return null;
+            }
+            String needle = page.substring(0, length);
+            int at = stream.indexOf(needle);
+            if (at < 0) {
+                // The full selection may carry an edition difference the
+                // shorter probes tolerate; try the next length like the plain
+                // search does.
+                continue;
+            }
+            if (anchorUnit < 0) {
+                return rangeAt(at, page, false, 1.0);
+            }
+            int bestAt = at;
+            long bestDistance = Long.MAX_VALUE;
+            for (int from = at; from >= 0; from = stream.indexOf(needle, from + 1)) {
+                int unit = unitAt(from);
+                if (unit < 0) {
+                    continue;
+                }
+                long distance = Math.abs((long) unit - anchorUnit);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestAt = from;
+                }
+            }
+            return rangeAt(bestAt, page, false, 1.0);
+        }
+        return null;
+    }
+
+    /**
      * {@link String#indexOf(String)} bounded to the compacted window.
      *
      * <p>Unbounded {@code indexOf} would scan the rest of the book before
