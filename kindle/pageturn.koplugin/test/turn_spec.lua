@@ -100,6 +100,25 @@ package.loaded["socket"] = {}
 package.loaded["gettext"] = function(s) return s end
 package.loaded["apps/reader/readerui"] = { instance = reader }
 
+-- The status command reads the power device and the screensaver flag. Both are
+-- plain fields/methods on KOReader's generic device, so the stub mirrors them.
+local power = {
+    capacity = 69,
+    charging = false,
+    charged = false,
+}
+function power:getCapacity() return self.capacity end
+function power:isCharging() return self.charging end
+function power:isCharged() return self.charged end
+function power:getIntensity() return 0 end
+local device = {
+    screen_saver_mode = false,
+    getPowerDevice = function() return power end,
+    hasFrontlight = function() return false end,
+    canSuspend = function() return true end,
+}
+package.loaded["device"] = device
+
 G_reader_settings = {
     readSetting = function(_, key) return settings[key] end,
     saveSetting = function(_, key, value) settings[key] = value end,
@@ -198,6 +217,44 @@ reader.document = nil
 local missing, missing_err = plugin:pageTextJson()
 check("no document replies an error", missing == nil and missing_err == "no document")
 reader.document = saved
+
+-- ---------------------------------------------------------------- status
+
+-- The heartbeat needs one cheap, complete line. Battery is cached by
+-- KOReader's power device; the title comes from the props ReaderUI caches at
+-- open time, not from a metadata re-read.
+reader.doc_props = { display_title = "A test book" }
+local status = plugin:statusJson()
+check("status reports the page", status:find('"page":7', 1, true) ~= nil)
+check("status reports the page count", status:find('"pages":99', 1, true) ~= nil)
+check("status reports the battery", status:find('"battery":69', 1, true) ~= nil)
+check("status reports the cached title",
+    status:find('"title":"A test book"', 1, true) ~= nil)
+check("status reports the plugin version",
+    status:find('"version":"2026-11-08-heartbeat1"', 1, true) ~= nil)
+check("status defaults to awake", status:find('"screen":"awake"', 1, true) ~= nil)
+check("status defaults to not charging",
+    status:find('"charging":false', 1, true) ~= nil)
+
+device.screen_saver_mode = true
+power.charged = true
+status = plugin:statusJson()
+check("status reports the screensaver",
+    status:find('"screen":"sleeping"', 1, true) ~= nil)
+check("status treats a full battery on power as charging",
+    status:find('"charging":true', 1, true) ~= nil)
+
+replied = nil
+plugin:handleCommand("status")
+check("status is dispatched", replied ~= nil
+    and replied:find('"screen":"sleeping"', 1, true) ~= nil)
+
+device.screen_saver_mode = false
+power.charged = false
+reader.doc_props = nil
+status = plugin:statusJson()
+check("status falls back to the file name as title",
+    status:find('"title":"test.epub"', 1, true) ~= nil)
 
 -- --------------------------------------------------------------- shots path
 

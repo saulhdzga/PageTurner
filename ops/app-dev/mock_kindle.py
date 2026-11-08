@@ -33,12 +33,20 @@ Commands
 it on a timer, which simulates a reader turning pages on the device. The script
 does not wrap: at the end the last page stays up.
 
-``goto <step>`` and ``drop <command>|none`` are test controls, not part of the
-device protocol. ``goto`` jumps to a script step, which lets a host inject a
-text drift while the reported page number stays the same; that is how the
-periodic re-anchor is exercised without waiting for a page turn. ``drop``
-stops answering one command while the others keep working, which is how a
-sleeping Kindle looks to a single request.
+``status`` carries the heartbeat fields too: ``title``, ``charging``, ``screen``
+and ``version``. ``screen`` is ``"awake"`` or ``"sleeping"``. This mock keeps
+answering while it reports sleeping, because it models the window between the
+screensaver appearing and the Kindle actually suspending; a truly suspended
+Kindle is silent and is modelled with ``drop status`` instead.
+
+``goto <step>``, ``drop <command>|none``, ``sleep``, ``wake`` and
+``battery <n>`` are test controls, not part of the device protocol. ``goto``
+jumps to a script step, which lets a host inject a text drift while the reported
+page number stays the same; that is how the periodic re-anchor is exercised
+without waiting for a page turn. ``drop`` stops answering one command while the
+others keep working, which is how a sleeping Kindle looks to a single request.
+``sleep``/``wake`` flip the reported screen state, and ``battery <n>`` changes
+the reported percentage, so the heartbeat can be driven without hardware.
 
 Examples
 --------
@@ -200,11 +208,16 @@ def write_fixtures(directory):
 
 
 class MockKindle:
-    def __init__(self, steps, book, battery, light, transcript=None):
+    def __init__(self, steps, book, battery, light, title, version,
+                 charging=False, screen="awake", transcript=None):
         self.steps = steps
         self.book = book
         self.battery = battery
         self.light = light
+        self.title = title
+        self.version = version
+        self.charging = charging
+        self.screen = screen
         self.index = 0
         self.lock = threading.Lock()
         self.transcript = transcript
@@ -229,11 +242,15 @@ class MockKindle:
             return json.dumps({
                 "in_book": True,
                 "book": self.book,
+                "title": self.title,
                 "page": step.page,
                 "pages": step.pages,
                 "percent": percent,
                 "battery": self.battery,
+                "charging": self.charging,
                 "light": self.light,
+                "screen": self.screen,
+                "version": self.version,
             }, separators=(",", ":"))
 
     def text_json(self):
@@ -276,6 +293,33 @@ class MockKindle:
             return self.status_json()
         if name == "text":
             return self.text_json()
+        if name == "sleep":
+            # Test control: report the screensaver state without going silent.
+            # A real Kindle answers like this for the few seconds before it
+            # suspends; after that the listener is suspended too.
+            with self.lock:
+                self.screen = "sleeping"
+            return "ok: sleeping"
+        if name == "wake":
+            # Test control: the screensaver is gone, so page turns can resume.
+            with self.lock:
+                self.screen = "awake"
+            return "ok: awake"
+        if name == "battery":
+            # Test control: set the reported percentage, e.g. for a low-battery
+            # scenario. It does not affect playback in this responder.
+            parts = command.split(None, 1)
+            if len(parts) < 2:
+                return "error: battery needs a percentage"
+            try:
+                level = int(parts[1])
+            except ValueError:
+                return "error: battery needs a number"
+            if not 0 <= level <= 100:
+                return "error: battery must be 0..100"
+            with self.lock:
+                self.battery = level
+            return f"ok: battery {level}"
         if name == "goto":
             # Test control, not part of the device protocol: jump to a script
             # step so a host can inject a drift while the page number stays
@@ -351,7 +395,9 @@ def serve(args):
         steps = parse_script(args.script)
 
     kindle = MockKindle(steps, book=args.book, battery=args.battery,
-                        light=args.light, transcript=args.transcript)
+                        light=args.light, title=args.title,
+                        version=args.version, charging=args.charging,
+                        screen=args.screen, transcript=args.transcript)
 
     if args.auto_advance_ms > 0:
         thread = threading.Thread(target=auto_advance,
@@ -404,6 +450,14 @@ def main():
                         help="battery percentage reported by status")
     parser.add_argument("--light", type=int, default=0,
                         help="frontlight level reported by status")
+    parser.add_argument("--title", default="Read-along drift test",
+                        help="document title reported by status")
+    parser.add_argument("--version", default="mock-2026-11-08-heartbeat1",
+                        help="plugin version reported by status")
+    parser.add_argument("--charging", action="store_true",
+                        help="report the device as charging")
+    parser.add_argument("--screen", choices=("awake", "sleeping"), default="awake",
+                        help="initial screen state reported by status")
     parser.add_argument("--auto-advance-ms", type=int, default=0,
                         metavar="MS",
                         help="advance the script on a timer; simulates the reader turning pages")

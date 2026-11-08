@@ -104,6 +104,14 @@ public class ReadAlongActivity extends Activity {
      */
     private static final long REANCHOR_MS = 12_000;
     /**
+     * The Kindle's own state changes slowly, so the heartbeat is deliberately
+     * slower than any page poll. Twenty seconds is also the scale of the window
+     * between a Kindle entering its screensaver and actually suspending (15 s
+     * on the reference device), which is the only time {@code screen} can be
+     * reported as sleeping.
+     */
+    private static final long HEARTBEAT_MS = 20_000;
+    /**
      * Also verify the page after this many placements. A page turn already
      * fetched its text, but three turns without a periodic check is enough for
      * a one-page drift to become three pages of narration.
@@ -175,9 +183,19 @@ public class ReadAlongActivity extends Activity {
     private long lastBackSeekAt = Long.MIN_VALUE;
     private int lastBackSeekTarget = -1;
     private boolean polling;
+    /** The Kindle reported its screensaver; page turns wait for the wake. */
+    private boolean asleep;
+    /** The heartbeat is armed. It outlives the page poll while asleep. */
+    private boolean heartbeatActive;
+    /** One status request at a time; a heartbeat never overlaps another. */
+    private boolean heartbeatInFlight;
+    /** The plugin answered "unknown command": an old build, so stop asking. */
+    private boolean heartbeatUnsupported;
     private boolean released;
 
     private TextView bookLabel;
+    /** Host plus the last reported battery, when the plugin reports one. */
+    private TextView devicePill;
     /** Page, rate and current words per minute, collapsed into one quiet line. */
     private TextView metaLabel;
     /** Visible rate control: cycling speed is a per-session action, not a hidden one. */
@@ -378,7 +396,8 @@ public class ReadAlongActivity extends Activity {
         header.setPadding(pad, headerTop, pad, 0);
         header.addView(Ui.display(this, "Read along"), new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(Ui.pill(this, host == null ? "no device" : host));
+        devicePill = Ui.pill(this, host == null ? "no device" : host);
+        header.addView(devicePill);
 
         root.addView(header);
 
@@ -1581,6 +1600,13 @@ public class ReadAlongActivity extends Activity {
         if (player == null || released) {
             return;
         }
+        if (asleep) {
+            // The page cannot turn while the Kindle is in its screensaver;
+            // starting the audio anyway would run narration ahead of the page.
+            status("Kindle asleep \u2014 page turns paused");
+            updatePlaybackState();
+            return;
+        }
         if (!playButton.isEnabled()) {
             // The screen stopped on purpose (failure cap, end of audiobook) and
             // disabled its Play button. A transport play must not resurrect
@@ -1701,13 +1727,22 @@ public class ReadAlongActivity extends Activity {
         ui.postDelayed(poll, POLL_MS);
         ui.postDelayed(pageCheck, PAGE_CHECK_MS);
         ui.postDelayed(reanchorCheck, REANCHOR_MS);
+        // The heartbeat is its own slow loop: page checks and text
+        // re-anchoring can stop and start without moving it.
+        heartbeatActive = !heartbeatUnsupported;
+        ui.removeCallbacks(heartbeat);
+        if (heartbeatActive) {
+            ui.postDelayed(heartbeat, HEARTBEAT_MS);
+        }
     }
 
     private void stopPolling() {
         polling = false;
+        heartbeatActive = false;
         ui.removeCallbacks(poll);
         ui.removeCallbacks(pageCheck);
         ui.removeCallbacks(reanchorCheck);
+        ui.removeCallbacks(heartbeat);
     }
 
     // ------------------------------------------------------ network blocked
@@ -1887,6 +1922,32 @@ public class ReadAlongActivity extends Activity {
     };
 
     /**
+     * The Kindle's own state, asked slowly and independently of page turns.
+     *
+     * <p>Nothing here counts as a page failure. An old plugin answers
+     * {@code error: unknown command}, which turns the loop off for the session;
+     * a timeout is logged and dropped, because a sleeping Kindle, a lost
+     * datagram and a blocked radio are indistinguishable and none of them is a
+     * reason to break the screen.
+     */
+    private final Runnable heartbeat = new Runnable() {
+        @Override
+        public void run() {
+            if (released || !heartbeatActive) {
+                return;
+            }
+            // A page turn or a text read owns the worker for a few seconds;
+            // asking on top of it would only queue behind and report stale
+            // state. The next tick is soon enough.
+            if (!heartbeatInFlight && !turning && !netBlocked && matcher != null) {
+                heartbeatInFlight = true;
+                net.execute(ReadAlongActivity.this::checkHeartbeatOnWorker);
+            }
+            ui.postDelayed(this, HEARTBEAT_MS);
+        }
+    };
+
+    /**
      * Turns the page once the page's last sentence has finished.
      *
      * <p>{@link #heardStart} keeps a seek from firing immediately: right after
@@ -1944,6 +2005,10 @@ public class ReadAlongActivity extends Activity {
      * playback.
      */
     private void turnPage(boolean forward) {
+        if (asleep) {
+            status("Kindle asleep \u2014 page turns paused");
+            return;
+        }
         if (turning) {
             return;
         }
@@ -2219,6 +2284,189 @@ public class ReadAlongActivity extends Activity {
             return;
         }
         Log.d(TAG, "read-along: reanchor skipped (" + e.getMessage() + ")");
+    }
+
+    // ------------------------------------------------------------- heartbeat
+
+    /**
+     * Reads the Kindle's own state on the network worker.
+     *
+     * <p>The reply is the same small {@code status} datagram the page check
+     * already uses; the heartbeat exists to read it when no page work is
+     * happening, so sleep can be noticed before a page turn fails.
+     */
+    private void checkHeartbeatOnWorker() {
+        KindleStatus state;
+        try {
+            state = KindleClient.status(host);
+        } catch (IOException e) {
+            ui.post(() -> onHeartbeatFailed(e));
+            return;
+        }
+        ui.post(() -> onHeartbeat(state));
+    }
+
+    private void onHeartbeat(KindleStatus state) {
+        heartbeatInFlight = false;
+        if (released) {
+            return;
+        }
+        updateDevicePill(state);
+        Log.i(TAG, "read-along: heartbeat page=" + state.page + "/" + state.pages
+                + " battery=" + (state.battery < 0 ? "unknown" : state.battery + "%")
+                + " charging=" + state.charging
+                + " screen=" + (state.screen.isEmpty() ? "unknown" : state.screen)
+                + " version=" + (state.version.isEmpty() ? "unknown" : state.version));
+        if (state.isSleeping()) {
+            if (!asleep && playing()) {
+                enterSleep();
+            }
+        } else if (state.isAwake() && asleep) {
+            wakeFromSleep();
+        }
+    }
+
+    /**
+     * A heartbeat that got no usable reply.
+     *
+     * <p>The two cases are handled differently on purpose. {@code error:} is a
+     * plugin that has no {@code status} command: the loop is pointless, so it
+     * stops and nothing is shown. A timeout could be sleep, a lost datagram or
+     * a blocked radio; it is not a state, so it is logged and the next tick
+     * asks again, leaving today's behaviour untouched.
+     */
+    private void onHeartbeatFailed(IOException e) {
+        heartbeatInFlight = false;
+        if (released) {
+            return;
+        }
+        String detail = e.getMessage() == null ? "no reply" : e.getMessage();
+        if (detail.startsWith("error:")) {
+            heartbeatUnsupported = true;
+            heartbeatActive = false;
+            ui.removeCallbacks(heartbeat);
+            Log.i(TAG, "read-along: heartbeat off (" + detail + ")");
+            return;
+        }
+        Log.d(TAG, "read-along: heartbeat skipped (" + detail + ")");
+    }
+
+    /** Shows the reported battery beside the device address; nothing else. */
+    private void updateDevicePill(KindleStatus state) {
+        if (devicePill == null) {
+            return;
+        }
+        String text = host == null ? "no device" : host;
+        if (state.battery >= 0) {
+            text = text + " \u00b7 " + state.battery + "%";
+            // A low battery is the one value worth colouring: it is the state
+            // that ends a long listen.
+            devicePill.setTextColor(state.battery <= 15 ? Ui.ERROR : Ui.MUTED);
+        }
+        devicePill.setText(text);
+    }
+
+    /**
+     * The Kindle went to sleep: pause playback and stop the page loops.
+     *
+     * <p>The heartbeat deliberately keeps running. It is the only way to
+     * notice the wake, and it is the one poll that must outlive a paused
+     * transport. Play is disabled meanwhile so audio cannot run ahead of a
+     * page that cannot turn.
+     */
+    private void enterSleep() {
+        if (asleep || released) {
+            return;
+        }
+        asleep = true;
+        polling = false;
+        ui.removeCallbacks(poll);
+        ui.removeCallbacks(pageCheck);
+        ui.removeCallbacks(reanchorCheck);
+        if (player != null && playing()) {
+            try {
+                player.pause();
+            } catch (IllegalStateException ignored) {
+                // already stopped
+            }
+        }
+        playButton.setText("Play");
+        playButton.setEnabled(false);
+        setKeepScreenOn(false);
+        updatePlaybackState();
+        status("Kindle asleep \u2014 page turns paused");
+        Log.i(TAG, "read-along: heartbeat screen=sleeping; playback paused");
+    }
+
+    /**
+     * The Kindle is awake again: re-anchor the audio to the page it shows
+     * before anything starts. Feature 3 makes this safe to do automatically;
+     * resuming first would narrate whatever page the audio was left on.
+     */
+    private void wakeFromSleep() {
+        if (!asleep || released) {
+            return;
+        }
+        asleep = false;
+        playButton.setEnabled(false);
+        status("Kindle awake. Re-syncing...");
+        Log.i(TAG, "read-along: heartbeat screen=awake; re-anchoring before resume");
+        final int from = windowFrom();
+        final int to = windowTo();
+        turning = true;
+        net.execute(() -> {
+            PageText page;
+            try {
+                page = KindleClient.pageText(host);
+            } catch (IOException e) {
+                ui.post(() -> onWakeFailed(e));
+                return;
+            }
+            PageMatcher.Range range = locatePage(page, from, to);
+            ui.post(() -> onWoken(page, range));
+        });
+    }
+
+    private void onWoken(PageText page, PageMatcher.Range range) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        if (range == null) {
+            // The normal miss UI already pauses and offers Skip / Re-sync,
+            // which is the manual escape from a page the audio cannot place.
+            enterMiss(page, false);
+            return;
+        }
+        hideMiss();
+        skipActive = false;
+        logCorrection("wake", page, range);
+        applyRange(page, range, true);
+        notePlacement();
+        playButton.setEnabled(true);
+        status(pageStatus(page, range) + " \u2014 resumed after sleep.");
+        Log.i(TAG, "read-along: wake re-anchored page=" + page.page + "/"
+                + page.pages + "; playback resumed");
+        play();
+    }
+
+    /**
+     * A wake that could not be re-anchored. Playback stays paused and the
+     * reader gets Play back as the explicit override; a failed sync is not
+     * worth a failure count or a dead screen.
+     */
+    private void onWakeFailed(IOException e) {
+        turning = false;
+        if (released) {
+            return;
+        }
+        stopPolling();
+        playButton.setEnabled(true);
+        playButton.setText("Play");
+        errorStatus("Kindle awake, but re-sync failed: " + e.getMessage()
+                + ". Playback is paused.");
+        Log.w(TAG, "read-along: wake re-anchor failed (" + e.getMessage()
+                + "); playback stays paused");
     }
 
     /** One placement closer to the early re-anchor cadence. */
