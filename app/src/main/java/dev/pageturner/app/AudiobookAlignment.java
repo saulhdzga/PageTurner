@@ -192,6 +192,33 @@ final class AudiobookAlignment {
     }
 
     /**
+     * Ordinal of a unit inside its paragraph, or -1 when the file has no
+     * paragraph coordinates.
+     *
+     * <p>The alignment numbers units globally but never numbers sentences
+     * within a paragraph. The two coordinates the renderer does write are
+     * enough to derive it: paragraph members are contiguous, so scanning back
+     * while the pair matches counts the sentences the listener already heard
+     * in this paragraph. Indices stay 0-based, matching {@code chapter} and
+     * {@code paragraph} in the file.
+     */
+    int sentenceOrdinal(int index) {
+        if (!hasParagraphs || index < 0 || index >= units.size()) {
+            return -1;
+        }
+        Unit target = units.get(index);
+        int first = index;
+        while (first > 0) {
+            Unit previous = units.get(first - 1);
+            if (previous.chapter != target.chapter || previous.paragraph != target.paragraph) {
+                break;
+            }
+            first--;
+        }
+        return index - first;
+    }
+
+    /**
      * Words per minute of the narration itself, ignoring any playback rate.
      *
      * <p>Only used to tell the listener how fast the book is being read, so a

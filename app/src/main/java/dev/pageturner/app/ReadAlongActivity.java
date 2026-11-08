@@ -2,6 +2,9 @@ package dev.pageturner.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -9,6 +12,7 @@ import android.media.MediaPlayer;
 import android.media.PlaybackParams;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,6 +32,8 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.IOException;
@@ -190,6 +196,10 @@ public class ReadAlongActivity extends Activity {
     private LinearLayout turnArea;
     private TextView axisButton;
     private TextView deleteButton;
+    /** Files the sentence being spoken under this book's reports. */
+    private TextView reportButton;
+    /** Shares {@code reports.json} through the app's FileProvider. */
+    private TextView shareButton;
     private LinearLayout downloadArea;
     private Button downloadButton;
     private ProgressBar downloadBar;
@@ -389,6 +399,28 @@ public class ReadAlongActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeParams.leftMargin = Ui.dp(this, 4);
         bookRow.addView(axisButton, modeParams);
+
+        // Reporting is a book-level note, so it sits with Delete rather than in
+        // the transport: it must be reachable while paused, including on a page
+        // that failed to match. Enabled once an alignment is loaded, because
+        // before that there is no unit index to record.
+        reportButton = Ui.textButton(this, "Report");
+        reportButton.setEnabled(false);
+        reportButton.setOnClickListener(v -> reportSentence());
+        LinearLayout.LayoutParams reportParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        reportParams.leftMargin = Ui.dp(this, 4);
+        bookRow.addView(reportButton, reportParams);
+
+        shareButton = Ui.textButton(this, "Share");
+        // Always present, never hidden: showing it after the first report
+        // would shift Report sideways under the finger of the reader who just
+        // used it. With no file yet it only says so on the status line.
+        shareButton.setOnClickListener(v -> shareReports());
+        LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shareParams.leftMargin = Ui.dp(this, 4);
+        bookRow.addView(shareButton, shareParams);
 
         deleteButton = Ui.textButton(this, "Delete");
         // Destructive, so it carries the error colour even at micro size.
@@ -899,6 +931,96 @@ public class ReadAlongActivity extends Activity {
         }
     }
 
+    // -------------------------------------------------------------- reports
+
+    /**
+     * Files the sentence being spoken, without touching the transport.
+     *
+     * <p>The player is read here, on the main thread, exactly like every other
+     * transport read, and only a snapshot leaves the thread. Writing a few
+     * hundred bytes is a local operation on the same single worker the Kindle
+     * calls use, so playback never waits for it and two reports can never
+     * interleave in the file.
+     */
+    private void reportSentence() {
+        if (alignment == null || alignment.units.isEmpty() || bookDir == null) {
+            return;
+        }
+        int at = position();
+        if (at < 0) {
+            // No player yet (or it was released): there is no spoken sentence.
+            status("Nothing is cued to report yet.");
+            return;
+        }
+        int index = alignment.unitAt(at);
+        AudiobookAlignment.Unit unit = alignment.units.get(index);
+        final SentenceReport.Mark mark = new SentenceReport.Mark(index,
+                unit.chapter, unit.paragraph, alignment.sentenceOrdinal(index), unit.text);
+        final File dir = bookDir;
+        final String title = bookTitle;
+        // The tap's time, not the worker's: a queued Kindle request must not
+        // make the report look minutes older than it is.
+        final long now = System.currentTimeMillis();
+        net.execute(() -> {
+            try {
+                int count = SentenceReport.record(dir, title, mark, now);
+                ui.post(() -> onSentenceReported(count));
+            } catch (IOException e) {
+                Log.w(TAG, "reports: " + e.getMessage());
+                ui.post(() -> status("Could not save the report: " + e.getMessage()));
+            }
+        });
+    }
+
+    /** Confirms the save on the status line; playback keeps running. */
+    private void onSentenceReported(int count) {
+        if (released) {
+            return;
+        }
+        status(count <= 1
+                ? "Report saved."
+                : "Report saved (" + count + " reports for this sentence).");
+    }
+
+    /**
+     * Offers the reports file to another app.
+     *
+     * <p>Sharing is the export: the file itself is the artifact, and the render
+     * host pulls it from wherever it lands. There is no upload to fail, so this
+     * works offline and cannot block playback.
+     */
+    private void shareReports() {
+        if (bookDir == null) {
+            return;
+        }
+        File file = SentenceReport.fileFor(bookDir);
+        if (!file.isFile()) {
+            status("No reports saved for this book yet.");
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
+            Intent send = new Intent(Intent.ACTION_SEND)
+                    .setType("application/json")
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .putExtra(Intent.EXTRA_SUBJECT, "PageTurner reports: " + bookTitle);
+            // The clip data carries the same URI for receivers that look there
+            // instead of at EXTRA_STREAM; the grant makes it readable without
+            // exporting the provider.
+            send.setClipData(ClipData.newRawUri("reports", uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(send, "Share reports");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (ActivityNotFoundException e) {
+            status("No app can take the reports file.");
+        } catch (IllegalArgumentException e) {
+            // The provider rejects a path outside its declared roots. That is a
+            // bug in this app, and saying so beats a crash.
+            status("Cannot share the reports file: " + e.getMessage());
+        }
+    }
+
     // ------------------------------------------------------------- loading
 
     private void load() {
@@ -1006,6 +1128,7 @@ public class ReadAlongActivity extends Activity {
         playButton.setEnabled(true);
         // A local copy exists now, so it can be deleted to free space.
         deleteButton.setVisibility(View.VISIBLE);
+        reportButton.setEnabled(true);
         downloadArea.setVisibility(View.GONE);
 
         // The player is built even when the page cannot be placed: Skip and
@@ -1104,6 +1227,7 @@ public class ReadAlongActivity extends Activity {
         renderTurnArea();
         bookDir = dir;
         deleteButton.setVisibility(View.GONE);
+        reportButton.setEnabled(false);
         downloadArea.setVisibility(View.VISIBLE);
         showBar(false);
         bookLabel.setText(title);
@@ -1396,6 +1520,13 @@ public class ReadAlongActivity extends Activity {
         placements = 0;
         lastBackSeekAt = Long.MIN_VALUE;
         lastBackSeekTarget = -1;
+        // No alignment means no unit index, so Report is meaningless until
+        // begin() loads one again. Share stays where it is: moving a control
+        // the reader has just used is worse than one that reports "nothing
+        // yet".
+        if (reportButton != null) {
+            reportButton.setEnabled(false);
+        }
         if (missArea != null) {
             missArea.setVisibility(View.GONE);
         }

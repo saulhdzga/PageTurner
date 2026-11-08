@@ -1,5 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the screenshot cache is exposed, and only through a granted URI. -->
+<!--
+  Nothing here is exported by the provider itself: each entry only allows a
+  content:// URI to be minted for a file under that root, and the receiving app
+  gets read access through an explicit grant.
+
+  - shots: screenshots downloaded for the settings viewer.
+  - audiobooks: the read-along reports (reports.json) are shared straight from
+    the folder they live in, so what the render host receives is the same file
+    that is deleted along with the audiobook.
+-->
 <paths>
     <cache-path name="shots" path="shots/" />
+    <files-path name="audiobooks" path="audiobooks/" />
 </paths>
