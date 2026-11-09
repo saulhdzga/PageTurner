@@ -158,8 +158,11 @@ def test_truncated_duration_flags_the_short_unit(tmp_path):
 
 
 def test_leading_and_trailing_silence_are_separate_signals(tmp_path):
-    leading = [0] * 500 + _tone(500)
-    trailing = _tone(500) + [0] * 500
+    # 2.5 s of silence at the edge is above the absolute floor that separates
+    # padding from a dead head/tail; 0.5 s no longer is (see the padding tests
+    # below), so the fixture has to be long enough to be a real defect.
+    leading = [0] * 2500 + _tone(500)
+    trailing = _tone(500) + [0] * 2500
     thresholds = qa.Thresholds(
         duration_z_high=1e9,
         duration_z_low=-1e9,
@@ -170,8 +173,8 @@ def test_leading_and_trailing_silence_are_separate_signals(tmp_path):
         repeat_ratio_low=0.0,
     )
     specs = [
-        {"text": "A unit with leading silence.", "frames": 1000, "samples": leading},
-        {"text": "A unit with trailing silence.", "frames": 1000, "samples": trailing},
+        {"text": "A unit with leading silence.", "frames": 3000, "samples": leading},
+        {"text": "A unit with trailing silence.", "frames": 3000, "samples": trailing},
     ]
     _build(tmp_path, specs)
     report = _report(tmp_path, thresholds=thresholds)
@@ -183,7 +186,9 @@ def test_leading_and_trailing_silence_are_separate_signals(tmp_path):
 
 
 def test_silence_ratio_exactly_at_threshold_flags(tmp_path):
-    samples = [0] * 50 + _tone(50)
+    # Half the unit silent, and 2.5 s of absolute silence, which clears both
+    # arms of the rule.
+    samples = [0] * 2500 + _tone(2500)
     thresholds = qa.Thresholds(
         duration_z_high=1e9,
         duration_z_low=-1e9,
@@ -191,10 +196,116 @@ def test_silence_ratio_exactly_at_threshold_flags(tmp_path):
         near_silent_rms_dbfs=-1e9,
         clipping_ratio=1e9,
     )
-    _build(tmp_path, [{"text": "Boundary case.", "frames": 100, "samples": samples}])
+    _build(tmp_path, [{"text": "Boundary case.", "frames": 5000, "samples": samples}])
     report = _report(tmp_path, thresholds=thresholds)
 
     assert report["summary"]["by_reason"].get("leading_silence") == 1
+
+
+def test_padding_sized_trailing_silence_is_not_flagged(tmp_path):
+    """Edge pads short lines with up to ~1.5 s of tail; that is not a defect.
+
+    Every one of the 456 trailing-silence flags on the real Edge render was a
+    one-word line padded to the engine's 1.872 s floor, so the ratio alone was
+    measuring padding (1.536 s / 1.872 s = 0.82) and not the performance.
+    """
+    samples = _tone(500) + [0] * 1500
+    _build(
+        tmp_path,
+        [{"text": "—¿Qué?", "frames": 2000, "samples": samples}],
+    )
+    report = _report(tmp_path)
+
+    assert report["flagged"] == []
+    assert report["summary"]["by_reason"] == {}
+
+
+def test_padding_sized_leading_silence_is_not_flagged(tmp_path):
+    """Qwen pads short lines with up to ~0.7 s of head; that is not a defect."""
+    samples = [0] * 700 + _tone(500)
+    _build(
+        tmp_path,
+        [{"text": "—¿No?", "frames": 1200, "samples": samples}],
+    )
+    report = _report(tmp_path)
+
+    assert "leading_silence" not in _reasons(report)
+
+
+def test_long_silent_tail_is_flagged_by_absolute_runaway(tmp_path):
+    """A long dead tail is caught even when the ratio stays under 0.5."""
+    samples = _tone(9000) + [0] * 4000
+    _build(
+        tmp_path,
+        [
+            {
+                "text": "Este silencio final es un defecto de la síntesis.",
+                "frames": 13000,
+                "samples": samples,
+            }
+        ],
+    )
+    report = _report(tmp_path)
+
+    entries = [
+        entry for entry in report["flagged"] if entry["reason"] == "trailing_silence"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["silence_seconds"] == pytest.approx(4.0, abs=0.01)
+    assert entries[0]["silence_ratio"] < qa.THRESHOLDS.trailing_silence_ratio
+
+
+def test_short_text_skips_the_per_character_z_score(tmp_path):
+    """A two-character line at 2 s must not score z=50 on seconds/character."""
+    specs = _normal_specs(20)
+    specs.append({"text": "O…", "frames": 2000, "samples": _tone(2000)})
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    assert report["flagged"] == []
+
+
+def test_short_text_runaway_is_caught_by_the_absolute_bound(tmp_path):
+    specs = _normal_specs(20)
+    specs.append(
+        {
+            "text": "—Dios…",
+            "frames": 12000,  # 12 s: past short_text_max_seconds
+            "samples": _tone(12000),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [
+        entry
+        for entry in report["flagged"]
+        if entry["reason"] == "duration_short_high"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 20
+    assert entries[0]["duration"] == pytest.approx(12.0)
+
+
+def test_short_text_truncation_is_caught_by_the_absolute_bound(tmp_path):
+    specs = _normal_specs(20)
+    specs.append(
+        {
+            "text": "—Ah.",
+            "frames": 100,  # 0.1 s: below short_text_min_seconds
+            "samples": _tone(100),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [
+        entry
+        for entry in report["flagged"]
+        if entry["reason"] == "duration_short_low"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 20
 
 
 def test_near_silent_unit_is_flagged(tmp_path):

@@ -87,14 +87,52 @@ class Thresholds:
     # while still catching a sentence that was cut to a fraction of its length.
     duration_z_low: float = -4.0
 
+    # Seconds-per-character is only meaningful once speech, rather than the
+    # engine's fixed edge padding, dominates the duration. Both reference
+    # renders pad every sentence by roughly the same absolute amount (Edge:
+    # ~0.2 s head and up to ~1.5 s tail; Qwen: up to ~1.7 s head and ~0.8 s
+    # tail on legitimate units), so below this many characters the fixed part
+    # swamps the variable part. The Edge render proved it: every flagged
+    # duration_z_high unit had 2-5 characters and the worst was a two-character
+    # "O…" at z=53. Twelve is also where the Qwen render's per-character rate
+    # stops being dominated by padding (the token-cap runaways are 6-11 chars
+    # and are caught by token_cap and the absolute bound below instead).
+    min_duration_z_chars: int = 12
+    # Short texts are judged on absolute duration instead of a rate z-score.
+    # Ten seconds is more than twice the longest legitimate short line measured
+    # in either reference render (Qwen: 4.2 s at 10 chars; Edge: 3.0 s at
+    # 12 chars), while still catching a runaway or a token-cap-length unit on a
+    # six-character line.
+    short_text_max_seconds: float = 10.0
+    # A short unit that is nearly empty has lost its audio. The shortest
+    # legitimate short line measured was 0.8 s (Qwen); 0.25 s is below any real
+    # word and above a click, so it only fires on a broken unit.
+    short_text_min_seconds: float = 0.25
+
     # Samples at or below this level count as silence. TTS silence is digital
     # or near-digital, and -40 dBFS is below the quietest speech phoneme in
     # the reference render.
     silence_dbfs: float = -40.0
-    # Half a unit spent silent at an edge is a splice/padding defect, not a
-    # dramatic pause. In the reference render the 99th percentile is 32%
-    # leading and 23% trailing, so this stays above ordinary short-line pauses
-    # while still catching the worst 14 units.
+    # A silent edge is a defect only when it is both a large fraction of the
+    # unit and long in absolute terms. Padding is a fixed cost, so a ratio
+    # alone flags every short line: on the Edge render all 456 trailing
+    # silence flags were one-word lines padded to the engine's 1.872 s floor,
+    # with at most 1.54 s of real tail. Qwen's short lines carried up to 0.96 s
+    # of trailing and 1.66 s of leading silence, and its long units showed
+    # 5.5 s tails that the runaway arm below still flags. A 2.0 s floor is
+    # above every observed padding case and below silence a listener notices.
+    # This is deliberately length-aware rather than engine-aware: padding is a
+    # fixed duration for any engine, and the gate is designed to stay
+    # independent of which engine produced the audio.
+    silence_min_seconds: float = 2.0
+    # A tail or head this long is a defect regardless of ratio. It catches a
+    # long dead pause on a long sentence, where the ratio stays below 0.5
+    # because the sentence itself is long (the Qwen render has 5.5 s tails on
+    # 14-16 s units that a ratio-only rule misses).
+    silence_runaway_seconds: float = 3.0
+    # The ratio thresholds remain the "proportionate" arm of the rule above.
+    # In the reference render the 99th percentile is 32% leading and 23%
+    # trailing, so 0.5 stays above ordinary pauses.
     leading_silence_ratio: float = 0.5
     trailing_silence_ratio: float = 0.5
 
@@ -456,7 +494,7 @@ def analyse(
         duration = durations[position]
         chars = chars_list[position]
 
-        if chars > 0 and sigma_rate > 0:
+        if chars >= thresholds.min_duration_z_chars and sigma_rate > 0:
             rate = duration / chars
             z = (rate - median_rate) / sigma_rate
             if z >= thresholds.duration_z_high:
@@ -485,31 +523,65 @@ def analyse(
                         z=z,
                     )
                 )
+        elif 0 < chars < thresholds.min_duration_z_chars:
+            # Too short for a per-character rate: judge the whole unit against
+            # absolute bounds so a runaway or a clipped word is still caught.
+            if duration >= thresholds.short_text_max_seconds:
+                flags.append(
+                    _flag(
+                        unit,
+                        "duration_short_high",
+                        duration,
+                        duration / thresholds.short_text_max_seconds,
+                        duration,
+                        chars,
+                        max_seconds=thresholds.short_text_max_seconds,
+                    )
+                )
+            elif duration <= thresholds.short_text_min_seconds:
+                flags.append(
+                    _flag(
+                        unit,
+                        "duration_short_low",
+                        duration,
+                        thresholds.short_text_min_seconds / max(duration, 1e-3),
+                        duration,
+                        chars,
+                        min_seconds=thresholds.short_text_min_seconds,
+                    )
+                )
 
-        if value.leading_silence_ratio >= thresholds.leading_silence_ratio:
-            flags.append(
-                _flag(
-                    unit,
-                    "leading_silence",
-                    value.leading_silence_ratio,
-                    value.leading_silence_ratio / thresholds.leading_silence_ratio,
-                    duration,
-                    chars,
-                    silence_ratio=value.leading_silence_ratio,
+        for reason, ratio, limit in (
+            (
+                "leading_silence",
+                value.leading_silence_ratio,
+                thresholds.leading_silence_ratio,
+            ),
+            (
+                "trailing_silence",
+                value.trailing_silence_ratio,
+                thresholds.trailing_silence_ratio,
+            ),
+        ):
+            seconds = ratio * duration
+            proportionate = ratio >= limit and seconds >= thresholds.silence_min_seconds
+            runaway = seconds >= thresholds.silence_runaway_seconds
+            if proportionate or runaway:
+                flags.append(
+                    _flag(
+                        unit,
+                        reason,
+                        max(ratio, seconds / thresholds.silence_runaway_seconds),
+                        max(
+                            ratio / limit,
+                            seconds / thresholds.silence_runaway_seconds,
+                        ),
+                        duration,
+                        chars,
+                        silence_ratio=ratio,
+                        silence_seconds=seconds,
+                    )
                 )
-            )
-        if value.trailing_silence_ratio >= thresholds.trailing_silence_ratio:
-            flags.append(
-                _flag(
-                    unit,
-                    "trailing_silence",
-                    value.trailing_silence_ratio,
-                    value.trailing_silence_ratio / thresholds.trailing_silence_ratio,
-                    duration,
-                    chars,
-                    silence_ratio=value.trailing_silence_ratio,
-                )
-            )
 
         if (
             value.rms_dbfs <= thresholds.near_silent_rms_dbfs
@@ -627,6 +699,7 @@ def analyse(
                 "sigma": round(sigma_rate, 4),
                 "p01": round(_percentile(duration_per_char, 0.01), 4),
                 "p99": round(_percentile(duration_per_char, 0.99), 4),
+                "min_chars": thresholds.min_duration_z_chars,
                 "z_high": thresholds.duration_z_high,
                 "z_low": thresholds.duration_z_low,
             },
