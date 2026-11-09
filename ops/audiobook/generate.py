@@ -94,6 +94,16 @@ EDGE_SAMPLE_RATE = 24000
 # of a real book. Back off far enough to ride out a throttling window.
 EDGE_RETRIES = 6
 EDGE_BACKOFF_MAX = 20.0
+# Edge can go quiet without ever failing: the socket stays open, no bytes
+# arrive, and the coroutine waits forever at 0.00% CPU (observed at 9,919 of
+# 9,922 sentences on a real render). edge-tts's receive_timeout only bounds a
+# single socket read, not DNS resolution, TLS setup, a blocked write or the
+# close handshake, so the whole request is bounded here. A sentence is a few
+# seconds of audio and Edge returns it far faster than real time; the slowest
+# unit in the reference render was 28 s of audio, so 60 s is an order of
+# magnitude of headroom. A timeout is a transient failure and goes through the
+# same retry path as a network error.
+EDGE_SENTENCE_TIMEOUT = 60.0
 
 # Qwen3-TTS Base: Apache 2.0, 0.6B parameters, 12 Hz speech tokens at 24 kHz.
 # The sampler stops at roughly 1000 speech tokens (~40 s of audio), which is
@@ -1410,7 +1420,22 @@ async def _edge_unit(text: str, wav_path: str, voice: str, semaphore) -> None:
         last: BaseException | None = None
         for attempt in range(EDGE_RETRIES):
             try:
-                await edge_tts.Communicate(text, voice).save(str(mp3))
+                # asyncio.wait_for, not edge-tts's receive_timeout: the latter
+                # is aiohttp's sock_read and only bounds a read that is already
+                # in progress. A request that stalls in DNS, TLS, a write or
+                # the websocket close has no deadline there and can sit at
+                # 0.00% CPU forever. Bounding the whole sentence turns that
+                # silence into a TimeoutError, which the except below retries.
+                try:
+                    await asyncio.wait_for(
+                        edge_tts.Communicate(text, voice).save(str(mp3)),
+                        timeout=EDGE_SENTENCE_TIMEOUT,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"edge request timed out after "
+                        f"{EDGE_SENTENCE_TIMEOUT:g} s"
+                    ) from exc
                 process = await asyncio.create_subprocess_exec(
                     "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3),
                     "-ar", str(EDGE_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le",
