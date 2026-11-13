@@ -216,6 +216,33 @@ The live database at the same moment held 141 books, 141 covers, 47 authors and
 are post-snapshot edits, not divergence: the snapshot is a faithful
 point-in-time copy, and anything changed after 02:00 is by definition absent.
 
+### Full-tree drill
+
+Same day, full restore of the same snapshot into `/tmp/cwa-restore-drill` on the
+lab, then compared against the live tree. The live CWA containers were never
+stopped or touched.
+
+| Check | Result |
+| --- | --- |
+| restore | 1558 files, 1.722 GiB in 19 s |
+| `library/` files | 427 live, 427 restored, **427 byte-identical** |
+| `library/` differences | 0 only-live, 0 only-snapshot (`metadata.db` excluded: live is newer) |
+| `docker-compose.yml`, `Caddyfile`, `shots.py`, `ingest-api.py` | identical to live |
+| restored `config/app.db` | `integrity_check` ok, 3 users, 8 KOSync rows |
+| `audiobooks/` | 15 files each side; m4b and manifest content identical, but directory names were renamed after the snapshot (`daniel-su-rez-freedom` → `freedom-r-daniel-suarez`), so paths differ by design |
+
+Two things this drill made concrete:
+
+- **Restored files come back owned by `0:0`.** restic runs as root inside the
+  container, so the `chown -R 1000:1000` step is mandatory — CWA as uid 1000
+  cannot write into a root-owned library. Deleting the drill tree afterwards
+  also needed a root container, because `sudo` on the lab prompts for a
+  password.
+- **`config` restores at 47 MiB against 577 MiB live.** The gap is
+  `config/processed_books` (530 MiB), which the backup excludes. CWA rebuilds it
+  as it processes ingest, so with `ingest/` empty nothing is re-imported. If you
+  ever restore with a full ingest folder, expect duplicate imports.
+
 This is the only evidence that the backup is usable. Repeat the drill after any
 change to `cwa-backup.sh`, to the bucket, or to restic's version, and always
 restore `library` and `config` from the same snapshot.
