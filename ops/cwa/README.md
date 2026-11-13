@@ -3,6 +3,8 @@
 Scripts that run against the lab's CWA instance. They are here so the library
 maintenance is reproducible rather than a series of one-off shell commands.
 
+Backup and disaster recovery live in `docs/cwa-restore-runbook.md`.
+
 | File | Runs where | Purpose |
 |---|---|---|
 | `ingest-api.py` | container `cwa-ingest-api` | Write-only drop point: cleans the marker from names and EPUB titles, writes into `/cwa-book-ingest`, and serves `/ingest/meta` (series + position) from a read-only mount of the Calibre DB. |
