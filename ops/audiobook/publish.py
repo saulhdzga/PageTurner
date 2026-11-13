@@ -27,15 +27,19 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 SCHEMA = 1
 ARTEFACTS = ("audio.m4b", "alignment.json")
 MANIFEST = "manifest.json"
 RENDERS = "renders"
+KINDLE_PORT = 9099
+KINDLE_FOLDER = "/mnt/us/documents/Calibre"
 # A render id becomes a directory name under renders/, so it must not be able
 # to escape the slug directory.
 SAFE_RENDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -59,6 +63,167 @@ SAMPLER_KEYS = (
 
 def _fail(message: str) -> None:
     raise SystemExit(f"error: {message}")
+
+
+def slug_for(name: str) -> str:
+    """The slug the app derives from a filename, byte for byte.
+
+    This is a port of ``PageMatcher.slugFor`` in core/, which is the authority:
+    the phone computes the directory name from the path the Kindle plugin
+    reports for the open book. If this copy drifts, the phone asks for a
+    directory that does not exist and the book fails to play with no error.
+    Change both together.
+
+    Basename, strip one trailing ``.epub`` (case-insensitive), lowercase, fold
+    every run outside ``[a-z0-9]`` to a single ``-``, trim the ends.
+    """
+    if not name:
+        return ""
+    basename = re.split(r"[/\\]", str(name))[-1]
+    if basename.lower().endswith(".epub"):
+        basename = basename[: -len(".epub")]
+    return re.sub(r"[^a-z0-9]+", "-", basename.lower()).strip("-")
+
+
+def _fold_tokens(text: str) -> list[str]:
+    """Lowercase alphanumeric tokens, with accents folded for comparison.
+
+    The slug rule deliberately keeps ``á`` out of the slug, but a title in
+    alignment.json may or may not carry the accent the filename has. Folding
+    both sides to ASCII before matching lets ``Suarez`` find ``Suárez``.
+    """
+    if not isinstance(text, str):
+        return []
+    decomposed = unicodedata.normalize("NFKD", text)
+    folded = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return [token for token in re.split(r"[^a-z0-9]+", folded.lower()) if token]
+
+
+def title_matches_filename(title: str, filename: str) -> bool:
+    """True when the title is a contiguous run of tokens in the filename.
+
+    Token containment, not string containment: ``Dune`` must not match
+    ``Dunedin``, and punctuation or the author suffix must not hide a match.
+    A filename can hold more than the title (``Daniel Suárez - Daemon.epub``
+    for the book ``Daemon``), so equality is too strict.
+    """
+    wanted = _fold_tokens(title)
+    if not wanted:
+        return False
+    basename = re.split(r"[/\\]", str(filename))[-1]
+    available = _fold_tokens(basename)
+    width = len(wanted)
+    return any(
+        available[start:start + width] == wanted
+        for start in range(len(available) - width + 1)
+    )
+
+
+def list_kindle_documents(host: str, port: int = KINDLE_PORT,
+                          timeout: float = 5.0) -> list[str]:
+    """Ask the Kindle plugin for installed documents and return their paths.
+
+    The plugin answers ``ls <folder>`` with a JSON array of
+    ``{"name": <basename>, "file": <path>}``. The reply can be a large
+    fragmented datagram on a full library, so a timeout is reported as a
+    failure rather than treated as an empty device.
+    """
+    command = f"ls {KINDLE_FOLDER}"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(command.encode("utf-8"), (host, port))
+            payload, _ = sock.recvfrom(65535)
+        except OSError as error:
+            _fail(f"cannot query the Kindle at {host}:{port}: {error}")
+    text = payload.decode("utf-8", "replace").strip()
+    if text.startswith("error:"):
+        _fail(f"the Kindle at {host}:{port} refused {command!r}: {text}")
+    try:
+        entries = json.loads(text)
+    except json.JSONDecodeError:
+        _fail(f"the Kindle at {host}:{port} did not return JSON for {command!r}")
+    if not isinstance(entries, list):
+        _fail(f"the Kindle at {host}:{port} did not return a list for {command!r}")
+    documents = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("file") or entry.get("name")
+        if isinstance(path, str) and path:
+            documents.append(path)
+    return documents
+
+
+def resolve_device_name(alignment: dict, host: str,
+                        port: int = KINDLE_PORT) -> str:
+    """Pick the one device file whose name contains the alignment's title.
+
+    Zero or several matches are fatal and list the candidates: publishing under
+    a guessed slug is exactly the silent mismatch this exists to prevent.
+    """
+    title = ((alignment.get("book") or {}).get("title") or "").strip()
+    if not title:
+        _fail("alignment.json has no book.title; pass --device-name instead of --kindle")
+    documents = list_kindle_documents(host, port)
+    matches = [path for path in documents if title_matches_filename(title, path)]
+    names = [re.split(r"[/\\]", path)[-1] for path in documents]
+    if len(matches) == 1:
+        return matches[0]
+    candidates = ", ".join(names) if names else "(none)"
+    if not matches:
+        _fail(f"no file on the Kindle matches title {title!r}; "
+              f"candidates: {candidates}")
+    matched = ", ".join(re.split(r"[/\\]", path)[-1] for path in matches)
+    _fail(f"several files on the Kindle match title {title!r}: {matched}; "
+          f"pass --device-name with the intended one")
+
+
+def resolve_slug(args: argparse.Namespace, alignment: dict | None) -> tuple[str, dict]:
+    """Reconcile every slug source and return one slug plus its provenance.
+
+    Explicit ``--slug`` is still allowed, but it must agree with anything
+    derived from the device. Two disagreeing names are a failure, never a
+    preference: preferring one silently is how a published book becomes
+    unplayable while looking fine in the index.
+    """
+    derivations = []
+    source = {}
+    if args.device_name is not None:
+        source["device_name"] = args.device_name
+        derivations.append(("--device-name", args.device_name,
+                            slug_for(args.device_name)))
+    if args.kindle:
+        if alignment is None:
+            _fail("--kindle needs --out with alignment.json to read the book title")
+        device_file = resolve_device_name(alignment, args.kindle, args.kindle_port)
+        print(f"kindle: {args.kindle} -> {device_file}")
+        source["kindle"] = args.kindle
+        source["kindle_file"] = re.split(r"[/\\]", device_file)[-1]
+        derivations.append(("--kindle", device_file, slug_for(device_file)))
+
+    for label, name, derived in derivations:
+        if not derived:
+            _fail(f"{label} {name!r} produces an empty slug")
+
+    if len({derived for _, _, derived in derivations}) > 1:
+        detail = "; ".join(
+            f"{label} {name!r} -> {derived!r}"
+            for label, name, derived in derivations
+        )
+        _fail(f"device names disagree: {detail}; refusing to publish")
+
+    derived_slug = derivations[0][2] if derivations else None
+    if args.slug and derived_slug is not None and args.slug != derived_slug:
+        label, name, _ = derivations[0]
+        _fail(f"--slug {args.slug!r} disagrees with {label} {name!r}, "
+              f"which derives {derived_slug!r}; refusing to publish")
+
+    slug = args.slug if args.slug is not None else derived_slug
+    if not slug:
+        _fail("one of --slug, --device-name or --kindle is required")
+    print(f"slug: {slug}")
+    return slug, source
 
 
 def _read_index(path: Path) -> dict:
@@ -139,11 +304,14 @@ def _voice(alignment: dict) -> dict:
 
 
 def build_manifest(slug: str, render: str, published: str, audio: Path,
-                   alignment_path: Path, alignment: dict) -> dict:
+                   alignment_path: Path, alignment: dict,
+                   extra_source: dict | None = None) -> dict:
     """The verification record for one render.
 
     Kept as a pure function of its inputs so a test can prove the same files
     always produce the same manifest, and so the caller can hash once.
+    ``extra_source`` records how the slug was derived (a device filename or a
+    Kindle lookup), so a published identity can be audited after the fact.
     """
     manifest = {
         "schema": SCHEMA,
@@ -164,9 +332,14 @@ def build_manifest(slug: str, render: str, published: str, audio: Path,
         "duration": alignment.get("audio", {}).get("duration", 0),
         "units": len(alignment.get("units", [])),
     }
+    source = {}
     source_sha = (alignment.get("book") or {}).get("source_sha256")
     if source_sha:
-        manifest["source"] = {"epub_sha256": source_sha}
+        source["epub_sha256"] = source_sha
+    if extra_source:
+        source.update({key: value for key, value in extra_source.items() if value})
+    if source:
+        manifest["source"] = source
     return manifest
 
 
@@ -258,9 +431,37 @@ def add_to_calibre(book_id: int, audio: Path, container: str, library: str) -> N
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Publish an audiobook for the phone.")
-    parser.add_argument("--out", required=True, help="generator output directory")
-    parser.add_argument("--dest", required=True, help="served directory (audiobooks root)")
-    parser.add_argument("--slug", required=True, help="directory name the app will ask for")
+    parser.add_argument("--out", help="generator output directory")
+    parser.add_argument("--dest", help="served directory (audiobooks root)")
+    parser.add_argument(
+        "--slug",
+        default=None,
+        help="explicit directory name; must agree with any derived slug",
+    )
+    parser.add_argument(
+        "--device-name",
+        default=None,
+        metavar="NAME",
+        help="EPUB filename or path as it sits on the Kindle; derives the slug",
+    )
+    parser.add_argument(
+        "--kindle",
+        default=None,
+        metavar="IP",
+        help="ask this Kindle for its filenames and derive the slug from the title",
+    )
+    parser.add_argument(
+        "--kindle-port",
+        type=int,
+        default=KINDLE_PORT,
+        help=f"UDP port for --kindle (default {KINDLE_PORT})",
+    )
+    parser.add_argument(
+        "--print-slug",
+        default=None,
+        metavar="NAME",
+        help="print the slug derived from this filename and exit",
+    )
     parser.add_argument(
         "--render",
         default=None,
@@ -289,28 +490,48 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    source = Path(args.out)
+    if args.print_slug is not None:
+        slug = slug_for(args.print_slug)
+        if not slug:
+            _fail(f"--print-slug {args.print_slug!r} produces an empty slug")
+        print(slug)
+        return 0
+
+    if not args.dest:
+        _fail("--dest is required")
     dest = Path(args.dest)
-    target = dest / args.slug
+    source = Path(args.out) if args.out else None
+
+    # The alignment is needed to publish and to resolve --kindle's title. Read
+    # it before resolving so a missing title fails before any lookup; removal
+    # does not need it unless a slug is being derived.
+    alignment_path = source / "alignment.json" if source else None
+    alignment = None
+    if alignment_path is not None and alignment_path.is_file():
+        alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
+
+    slug, provenance = resolve_slug(args, alignment)
+
+    target = dest / slug
     index_path = dest / "index.json"
     index = _read_index(index_path)
     previous = next(
-        (book for book in index["books"] if book.get("slug") == args.slug), None
+        (book for book in index["books"] if book.get("slug") == slug), None
     )
-    books = [book for book in index["books"] if book.get("slug") != args.slug]
+    books = [book for book in index["books"] if book.get("slug") != slug]
 
     if args.remove:
         if target.is_dir():
             shutil.rmtree(target)
         index["books"] = books
         _write_json(index_path, index)
-        print(f"removed {args.slug}")
+        print(f"removed {slug}")
         return 0
 
-    alignment_path = source / "alignment.json"
-    if not alignment_path.is_file():
+    if source is None:
+        _fail("--out is required")
+    if alignment is None:
         _fail(f"{alignment_path} not found; run the generator first")
-    alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
     for name in ARTEFACTS:
         if not (source / name).is_file():
             _fail(f"{source / name} missing")
@@ -322,7 +543,8 @@ def main() -> int:
 
     published = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     manifest = build_manifest(
-        args.slug, render, published, source / "audio.m4b", alignment_path, alignment
+        slug, render, published, source / "audio.m4b", alignment_path, alignment,
+        extra_source=provenance,
     )
 
     render_dir = target / RENDERS / render
@@ -350,8 +572,8 @@ def main() -> int:
     voice = manifest.get("voice", {})
     books.append(
         {
-            "slug": args.slug,
-            "title": alignment.get("book", {}).get("title", args.slug),
+            "slug": slug,
+            "title": alignment.get("book", {}).get("title", slug),
             "author": alignment.get("book", {}).get("author", ""),
             "language": alignment.get("book", {}).get("language", ""),
             "voice": voice.get("name", ""),
@@ -368,7 +590,7 @@ def main() -> int:
     index["books"] = books
     _write_json(index_path, index)
 
-    print(f"published {args.slug} render {render}: {manifest['units']} units, "
+    print(f"published {slug} render {render}: {manifest['units']} units, "
           f"{manifest['audio']['bytes'] / 1e6:.1f} MB, "
           f"sha256 {manifest['audio']['sha256'][:12]}...")
 
