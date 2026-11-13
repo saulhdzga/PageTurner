@@ -216,6 +216,10 @@ POCKET_LANGUAGES = {
 # header instead of assumed, but a punctuation-only unit never reaches the
 # server, so its zero-frame WAV has to be declared at the engine's rate.
 POCKET_SAMPLE_RATE = 24000
+# Pocket publishes larger, higher-quality variants of the same language models
+# (for example spanish_24l). They share the language name as a prefix, so a
+# variant is accepted wherever a language name is.
+
 POCKET_DEFAULT_BIN = "pocket-tts"
 # Exporting a voice from a longer clip OOM-killed a 12 GB WSL container, so the
 # README insists on ~20 s of reference audio and this only guards the format.
@@ -335,6 +339,17 @@ def pocket_language(subtag: str) -> str:
     return name
 
 
+def _is_pocket_variant(value: str) -> bool:
+    """True for a variant of a known model, such as 'spanish_24l'.
+
+    Pocket names the larger versions with the language name plus a suffix, so
+    the prefix is what has to match. The suffix is left to the binary, which is
+    the only thing that knows which variants exist.
+    """
+    base = value.split("_", 1)[0]
+    return base in POCKET_LANGUAGES.values() and "_" in value
+
+
 def parse_pocket_language(text: str) -> str:
     """argparse type for --pocket-language.
 
@@ -347,6 +362,8 @@ def parse_pocket_language(text: str) -> str:
     if mapped is not None:
         return mapped
     if value in POCKET_LANGUAGES.values():
+        return value
+    if _is_pocket_variant(value):
         return value
     known = ", ".join(
         f"{subtag}={name}" for subtag, name in sorted(POCKET_LANGUAGES.items())
@@ -567,7 +584,10 @@ def check_engine_args(
         if pocket_language is not None:
             # parse_pocket_language already normalised the CLI value; this keeps
             # the function honest for direct callers (tests, future call sites).
-            if pocket_language not in POCKET_LANGUAGES.values():
+            if (
+                pocket_language not in POCKET_LANGUAGES.values()
+                and not _is_pocket_variant(pocket_language)
+            ):
                 known = ", ".join(sorted(POCKET_LANGUAGES.values()))
                 _fail(
                     f"invalid --pocket-language {pocket_language!r}; expected "
