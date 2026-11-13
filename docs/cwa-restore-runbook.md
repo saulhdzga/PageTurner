@@ -9,7 +9,12 @@ Owner: whoever holds the lab credentials. This document contains no secrets.
 
 `lab:~/bin/cwa-backup.sh` runs daily at 03:00 via cron and pushes
 `~/docker/calibre-web-automated` to Cloudflare R2 with **restic**. A weekly prune
-(Sundays 03:30) keeps 7 daily, 4 weekly and 6 monthly snapshots.
+(Sundays 03:30) keeps 7 daily, 4 weekly and 6 monthly snapshots. A weekly
+`check --read-data` runs Sundays at 04:00.
+
+The script takes `backup`, `prune` or `check` as its only argument and logs to
+`~/.local/share/cwa-backup.log`. Backups pass `--host cwa-lab`, so restic finds
+the previous snapshot and only uploads what changed.
 
 The bucket is a **restic repository, not a file store**. Objects in it are
 content-addressed, encrypted pack files under `data/`, `index/`, `snapshots/`
@@ -33,17 +38,37 @@ Consequences:
 | Repository URL | `REPO=` line in `lab:~/bin/cwa-backup.sh` |
 | Docker + compose | the machine that will host CWA |
 
-Both secret files exist in two places, and **must stay that way**:
+Both secret files exist in three places, and **must stay that way**:
 
 - `lab:~/.config/restic/`
 - the operator workstation: `~/.config/restic/`
+- offsite, synced: `C:\Users\saulo\OneDrive\DocumentosSaul\cwa-backup-keys\`
 
 They are deliberately outside the backup source, so they are not inside the
-repository. Losing both copies makes the offsite data permanently unreadable —
-restic cannot recover a forgotten password. Keep a third copy in a password
-manager.
+repository. Losing every copy makes the offsite data permanently unreadable —
+restic cannot recover a forgotten password. The OneDrive folder is the copy that
+survives losing the house; a password manager entry would be stronger still,
+because the OneDrive account itself becomes the security boundary.
 
 Never copy these files into a git repository.
+
+## Monitoring
+
+A backup nobody watches fails silently: a week of errors looks identical to a
+week of successes. The script pings an external dead-man's switch after every
+successful run and hits its `/fail` endpoint on any error. The switch is inert
+until a ping URL exists.
+
+```bash
+# healthchecks.io (or any URL that expects a periodic GET)
+printf 'HC_URL="https://hc-ping.com/<uuid>"\n' > ~/.config/restic/healthcheck.env
+chmod 600 ~/.config/restic/healthcheck.env
+```
+
+Configure the check for a 1-day period with a 6-hour grace. A missed ping then
+means the backup did not run — the signal the log cannot give you. Because the
+URL is a bearer secret of sorts, it lives beside the other credentials, not in
+this repository.
 
 ## Snapshot paths
 
@@ -254,10 +279,12 @@ restore `library` and `config` from the same snapshot.
 - **No UPS.** A power cut cannot delete the bind-mounted library, and journaled
   ext4 plus SQLite WAL survive unclean shutdowns, but repeated hard stops risk
   `app.db` corruption mid-write.
-- **Snapshots have random hostnames.** The backup runs in a throwaway container
-  without `--host`, so every run logs `no parent snapshot found` and re-reads
-  the whole tree. Content dedup still holds, so this costs time and history
-  noise, not space. Adding `--host cwa-lab` to the `backup` invocation fixes it
-  and must be done together with the existing snapshots left as-is.
+- **The health check is installed but unarmed.** Until `healthcheck.env` holds a
+  ping URL, nothing reports a failed or skipped night.
+- **The database is copied while CWA is running.** restic reads `metadata.db`
+  without a SQLite lock, so a snapshot taken mid-write could in principle
+  capture a torn file. The drill restored a valid database, and the nightly run
+  is at 03:00 when the library is idle; a `sqlite3 .backup` before restic would
+  make it airtight.
 - **Retention is not disaster-proof for long outages.** Six monthly snapshots
   means a corruption older than six months may already be pruned.
