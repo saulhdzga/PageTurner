@@ -162,6 +162,64 @@ database.
 6. `docker compose up -d`
 7. Re-point the Cloudflare tunnel at the new host if its identity changed.
 
+## Running restic from the Windows workstation (ARM)
+
+Docker Desktop on the Windows side runs the arm64 `restic/restic` image natively
+at the same version as the lab (0.19.1), and reaches the repository directly. No
+WSL integration is needed: PowerShell can read the secret files through
+`\\wsl.localhost\Ubuntu\home\<user>\.config\restic` and pass them to the
+container as environment variables, so nothing sensitive ever appears in the
+container's argument list.
+
+```powershell
+$src = '\\wsl.localhost\Ubuntu\home\saul\.config\restic'
+$env:RESTIC_PASSWORD = (Get-Content -Raw "$src\password").Trim()
+Get-Content "$src\r2.env" | Where-Object { $_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$' } | ForEach-Object {
+  Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim().Trim('"')
+}
+$env:AWS_DEFAULT_REGION  = 'auto'
+$env:RESTIC_REPOSITORY   = 's3:https://<account>.r2.cloudflarestorage.com/cwa-backups'
+
+docker run --rm -e RESTIC_REPOSITORY -e RESTIC_PASSWORD `
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION `
+  restic/restic snapshots --compact --no-lock
+```
+
+To pull a single file out, redirect through `cmd.exe`. PowerShell's own `>`
+writes UTF-16 and corrupts binary output:
+
+```powershell
+$out = Join-Path $env:TEMP 'metadata.db'
+cmd.exe /c "docker run --rm -e RESTIC_REPOSITORY -e RESTIC_PASSWORD -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION restic/restic dump latest /data/library/metadata.db > `"$out`""
+```
+
+Then copy the file into WSL and inspect it with `python3`'s `sqlite3` module
+(the workstation has no `sqlite3` CLI).
+
+## Restore drill
+
+Exercised on 2026-11-13 from the Windows workstation, against snapshot
+`24bba2d7` (the newest at the time):
+
+| Check | Result |
+| --- | --- |
+| `restic snapshots` | 15 snapshots listed |
+| `restic check --no-lock` | no errors found |
+| `restic dump .../library/metadata.db` | 720 896 bytes recovered |
+| `PRAGMA integrity_check` | `ok` |
+| books / covers | 141 / 141 |
+| authors | 47 |
+| series rows | 33, none orphaned |
+
+The live database at the same moment held 141 books, 141 covers, 47 authors and
+31 series. The two extra series rows and one extra series link in the snapshot
+are post-snapshot edits, not divergence: the snapshot is a faithful
+point-in-time copy, and anything changed after 02:00 is by definition absent.
+
+This is the only evidence that the backup is usable. Repeat the drill after any
+change to `cwa-backup.sh`, to the bucket, or to restic's version, and always
+restore `library` and `config` from the same snapshot.
+
 ## Known gaps
 
 - **One physical disk.** `nvme0n1` carries both the OS and the library; there is
