@@ -432,8 +432,44 @@ under `work/pocket/` for debugging.
 
 ```bash
 python3 publish.py --out /tmp/ab-daemon-edge --dest ~/docker/calibre-web-automated/audiobooks \
-    --slug daniel-su-rez-daemon --render jorge-t07 --calibre-id 2
+    --device-name "Daniel Suárez - Daemon.epub" --render jorge-t07 --calibre-id 2
 ```
+
+### The slug must match the Kindle's filename
+
+The app identifies an audiobook by a slug derived from the EPUB **as the Kindle
+reports it** in the open-book path (`PageMatcher.slugFor` in `core/`). The rule
+is: basename, one trailing `.epub` removed (case-insensitive), lowercased,
+every run of characters outside `[a-z0-9]` replaced by one `-`, then leading and
+trailing `-` trimmed. Real examples:
+
+```
+Daniel Suárez - Daemon.epub        -> daniel-su-rez-daemon
+Freedom(r) - Daniel Suarez.epub    -> freedom-r-daniel-suarez
+Hijos de Dune - Frank Herbert.epub -> hijos-de-dune-frank-herbert
+```
+
+Publishing under a hand-typed approximation breaks that identity. The book
+still appears in `index.json` and downloads, but the phone asks for a directory
+and neither `audio.m4b` nor `alignment.json` is there, so it cannot play
+anything. The failure is silent, which is why two books shipped unplayable
+until they were republished with the right name.
+
+`publish.py` now derives the slug instead of trusting a human to retype it:
+
+| Option | Meaning |
+|---|---|
+| `--device-name NAME` | Filename or path as it sits on the Kindle; derive the slug from it and print it. |
+| `--kindle IP` | Ask the Kindle (`ls /mnt/us/documents/Calibre`) which files exist, match `book.title` from `alignment.json`, and derive the slug from the one match. `--kindle-port` defaults to `9099`. |
+| `--print-slug NAME` | Print the derived slug and exit; needs no `--out` or `--dest`, so scripts can use it. |
+| `--slug SLUG` | Explicit override. It is still accepted, but if a derived slug is also present and differs, the publish fails naming both values. |
+
+`--kindle` never guesses: if no file or several files match the title, it exits
+with the candidate filenames. A title match is token-based, so the title
+`Daemon` finds `Daniel Suárez - Daemon.epub` without matching a different book,
+and accents are folded (`Suarez` finds `Suárez`). The source used is recorded in
+`manifest.json` under `source` (`device_name`, or `kindle` plus `kindle_file`),
+so the published identity can be audited later.
 
 Every publish also writes `manifest.json` beside the pair with the SHA-256 and
 size of both files, the render id, voice, duration and unit count. The phone
@@ -482,7 +518,8 @@ basename without `.epub`, lowercased, every run of non-alphanumeric characters
 collapsed to one `-`, ends trimmed. `Daniel Suárez - Daemon.epub` becomes
 `daniel-su-rez-daemon` (the `á` is not `[a-z0-9]`, hence the two hyphens). The
 app computes the same slug from the path the plugin reports for the open book,
-so the two must stay in step.
+so the two must stay in step. Use `--device-name` or `--kindle` when publishing
+instead of retyping it; `--print-slug` shows the value without publishing.
 
 ## Failure behaviour
 

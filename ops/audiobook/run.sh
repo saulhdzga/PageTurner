@@ -38,6 +38,14 @@ tar -C "$HERE" -czf - \
     --exclude=./.pytest_cache \
     . | ssh "$LAB" "tar -xzf - -C '$REMOTE_DIR'"
 
+# The publish tests talk to the repository's fake Kindle. It lives outside this
+# build context (ops/app-dev), so stage it into the image only for tests; the
+# generator image itself does not need a test helper.
+if [ "$MODE" = "test" ]; then
+    tar -C "$HERE/../app-dev" -czf - mock_kindle.py \
+        | ssh "$LAB" "mkdir -p '$REMOTE_DIR/app-dev' && tar -xzf - -C '$REMOTE_DIR/app-dev'"
+fi
+
 echo "==> building $IMAGE"
 ssh "$LAB" "docker build -t '$IMAGE' '$REMOTE_DIR'"
 

@@ -28,8 +28,10 @@ re-anchor is tested, because the app's page poll sees no page turn at all.
 Commands
 --------
 
-``ping``, ``next``, ``prev``, ``ok``, ``status``, ``text``, ``listen <port>``,
-``diag``, ``help``. ``next`` and ``prev`` move through the script;
+``ping``, ``next``, ``prev``, ``ok``, ``status``, ``text``, ``ls [path]``,
+``listen <port>``, ``diag``, ``help``. ``ls`` answers with the files given by
+``--document`` (repeatable) as the plugin's ``{name,file}`` array. ``next`` and
+``prev`` move through the script;
 ``--auto-advance-ms`` also moves it on a timer, which simulates a reader turning
 pages on the device. The script
 does not wrap: at the end the last page stays up.
@@ -101,6 +103,7 @@ import wave
 
 DEFAULT_PORT = 9099
 DEFAULT_BOOK = "/mnt/us/documents/Calibre/readalong-drift.epub"
+DEFAULT_DOCUMENTS = "/mnt/us/documents/Calibre"
 DEMO_SENTENCES_PER_PAGE = 3
 DEMO_PAGES = 10
 DEMO_UNIT_SECONDS = 2.0
@@ -265,9 +268,10 @@ def write_fixtures(directory):
 class MockKindle:
     def __init__(self, steps, book, battery, light, title, version,
                  charging=False, screen="awake", transcript=None,
-                 key=None, strict=False):
+                 key=None, strict=False, documents=None):
         self.steps = steps
         self.book = book
+        self.documents = list(documents or [])
         self.battery = battery
         self.light = light
         self.title = title
@@ -378,6 +382,21 @@ class MockKindle:
                 "pos1": "/body/DocFragment[1]/body/p[1]/text().1",
                 "text": text,
             }, ensure_ascii=False, separators=(",", ":"))
+
+    def documents_json(self, root):
+        """The plugin's `ls` reply: JSON, basename plus full path.
+
+        Entries are filtered to the requested root so a test can distinguish
+        files in Calibre/ from anything else. The real plugin walks the
+        filesystem and caps the list; a short list here is enough.
+        """
+        prefix = root.rstrip("/") + "/"
+        books = [
+            {"name": path.rsplit("/", 1)[-1], "file": path}
+            for path in self.documents
+            if path == root or path.startswith(prefix)
+        ]
+        return json.dumps(books, ensure_ascii=False, separators=(",", ":"))
 
     def command(self, raw, host="client"):
         self.last_host = host
@@ -505,6 +524,12 @@ class MockKindle:
                 else:
                     self.dropped.add(target)
                 return "ok: dropping " + (",".join(sorted(self.dropped)) or "none")
+        if name == "ls":
+            parts = command.split(None, 1)
+            root = parts[1].strip() if len(parts) > 1 and parts[1].strip() else DEFAULT_DOCUMENTS
+            if root != "/mnt/us" and not root.startswith("/mnt/us/"):
+                return "error: path outside /mnt/us"
+            return self.documents_json(root)
         if name == "diag":
             # The heartbeat feature will ask for this shape; returning the
             # same keys now means one mock serves both features.
@@ -518,7 +543,7 @@ class MockKindle:
                 "input_subscribers": 1,
             }, separators=(",", ":"))
         if name == "help":
-            return "ping next prev ok status text listen <port> diag help"
+            return "ping next prev ok status text ls [path] listen <port> diag help"
         return f"error: unknown command {name}"
 
     def push_seek(self, text=None):
@@ -592,7 +617,12 @@ def serve(args):
                         light=args.light, title=args.title,
                         version=args.version, charging=args.charging,
                         screen=args.screen, transcript=args.transcript,
-                        key=args.key, strict=args.strict)
+                        key=args.key, strict=args.strict,
+                        documents=[
+                            value if value.startswith("/")
+                            else f"{DEFAULT_DOCUMENTS}/{value}"
+                            for value in (args.document or [])
+                        ])
 
     if args.auto_advance_ms > 0:
         thread = threading.Thread(target=auto_advance,
@@ -684,6 +714,10 @@ def main():
                         help="reply timeout for --send in seconds")
     parser.add_argument("--book", default=DEFAULT_BOOK,
                         help="book path reported by status and text")
+    parser.add_argument("--document", action="append", default=None,
+                        metavar="PATH",
+                        help="a file reported by ls; repeatable. A bare name is "
+                             "placed in /mnt/us/documents/Calibre")
     parser.add_argument("--battery", type=int, default=100,
                         help="battery percentage reported by status")
     parser.add_argument("--light", type=int, default=0,
