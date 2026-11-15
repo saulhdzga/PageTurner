@@ -124,8 +124,34 @@ mount assertion, and a library-integrity spot check.
   folder is indexed with `role=cover`, so cover coverage is 100% even though
   Calibre keeps covers in `metadata.db`; and the `.azw` gap is moot because
   every book in this library is EPUB.
+- 2026-11-16: B5 verified. OPDS enabled (`/api/v1/opds` 401 unauthenticated,
+  200 with the account). Root feed exposes 8 sections, all `rel=subsection`:
+  All Books, Recent, Random, Libraries, Collections, SmartScopes, Authors,
+  Series; plus `opensearch` search. Book feeds paginate with `rel=next` and
+  `rel=last` at `size=50`.
+
+  Entry shape: `title`, `id` (`urn:bookorbit:book:<n>`), `updated`, `author`
+  (name as a child element), `content` description, `dc:language`,
+  `opds:image` + `opds:image/thumbnail`, and one `opds:acquisition` link with
+  `type=application/epub+zip`, `title="EPUB (text only)"`, and
+  `variant=audioless_epub`.
+
+  Series is not a `dc:` field: it rides on a link
+  `rel="http://opds-spec.org/sort/series"` whose `title` attribute is
+  `"Odisea espacial #1"`, with `href=?seriesId=11` for the series listing.
+
+  Filename contract survives. `Content-Disposition` returns
+  `2001_ Una odisea espacial - Arthur C. Clarke.epub`, byte-identical to the
+  on-disk Calibre filename, because both derive from title + first author with
+  the same `:` -> `_` sanitisation. Sampled on a single-author book; multi-author
+  titles are the case to re-check before trusting it library-wide.
+
+  Gaps for the app (B7): no `shelfindex`/`magicshelfindex` (Collections and
+  SmartScopes replace them), series index reachable only through the link
+  `title`, no `dc:issued`/publisher/categories per entry, and `CwaClient`'s
+  `MAX_PAGES=20` caps at 1000 entries at `size=50`.
 
 ## Next step
 
-B4: complete first-run setup (needs the admin account, user-only), create the
-library at `/books`, run the scan.
+B6: add a second KOReader catalog entry, install the BookOrbit plugin, retire
+the CWA kosync config. Device-side, user-assisted.
