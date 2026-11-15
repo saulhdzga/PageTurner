@@ -235,6 +235,52 @@ POCKET_REQUEST_TIMEOUT = 600.0
 # separate server processes, one per worker, each with its own model copy.
 POCKET_DEFAULT_JOBS = 1
 
+# Pocket sometimes ends a sentence early instead of reading it. Ten requests for
+# one 116-character sentence returned 7.56, 6.36, 6.76, 7.08, 6.52, 6.60, 6.52,
+# 6.20, 6.04 and 6.84 s, and ASR on the 6.36 s take heard "de los perpiciosos y
+# los corruptos" for "de los supersticiosos y los corruptos": words disappear
+# rather than being spoken faster. Nothing in the request makes one draw safe —
+# the 3.3.0 server ignores temperature (see POCKET_TEMPERATURE) and seeds its
+# sampler once per process, so every request is a fresh draw — which leaves
+# duration as the only observable a client can judge a take by.
+# The shipped Spanish book measures a median of 14.0 characters per second (p50
+# over its 12,463 units). 14.3 is the nominal figure the ratio below was
+# calibrated with, and being 2% higher it is the slightly lenient end: a take
+# has to be a touch shorter to trip the guard than at the measured median.
+POCKET_CHARS_PER_SECOND = 14.3
+# Very short units ("—Al daemon.") are a word or two, where a tenth of a second
+# of clipped tail moves the ratio by tens of percent. The floor keeps them from
+# being re-rendered for no reason: 0.5 s already exceeds a complete reading of 7
+# characters at the median rate.
+POCKET_MIN_EXPECTED_SECONDS = 0.5
+# A take under 0.8 of the expected duration is re-requested. The complete take
+# of the sentence above was 0.93 of its 8.11 s estimate, and the take ASR caught
+# dropping words was 0.78, so 0.8 separates the verified bad take from ordinary
+# prosodic variation. Lower would miss it; higher would re-render on no evidence
+# ("0.8" is 17.9 chars/s, which is 8.8% of the book's units already). A retry
+# costs ~0.4 s of CPU for ~7 s of audio and only the longest take is kept, so
+# the guard is cheap on both sides.
+POCKET_RETRY_RATIO = 0.8
+# Three attempts: one re-request already replaces the worst of the ten takes
+# above, and each one is an independent draw, so the chance of three
+# consecutive degenerate takes is small. The cap also bounds the cost of a
+# sentence that is legitimately terse and simply keeps tripping the ratio. A
+# unit that is still short after three takes does not clean up: those are the
+# ones the model truncates on every draw (measured: ten draws of one unit under
+# test stayed at 0.47-0.67 of expected), and the undistilled spanish_24l
+# checkpoint reads the same sentences in full. That is a model change, not
+# something a retry can reach.
+POCKET_MAX_ATTEMPTS = 3
+# Sent on every request for the record, not because the field works: 3.3.0's
+# serve handler parses only `text`, `voice_url` and `voice_wav`, and
+# temperature=100.0 — or a non-numeric value, which a parsed float would reject
+# — reproduces the same ten durations in the same order. So the server runs the
+# model config's own 0.3, the same value the `generate` CLI uses, and the
+# sampler is what it is. The field stays because it is the obvious place for a
+# server to honour it, and it documents the intent next to the duration guard
+# that is what actually removes the bad takes.
+POCKET_TEMPERATURE = 0.3
+
 
 @dataclass(frozen=True)
 class QwenSampler:
@@ -1092,17 +1138,24 @@ def _write_pcm_wav(
 
 
 def _pocket_multipart(text: str, boundary: str) -> bytes:
-    """Encode one `text` field the way the server's own web page does.
+    """Encode the `text` and `temperature` fields the way the web page does.
 
     The conditioning voice is started as --default-voice, so the request never
     uploads 12 MB of reference audio per sentence; only the text changes.
+    `temperature` is carried along even though 3.3.0 ignores it (see
+    POCKET_TEMPERATURE): the server tolerates unknown fields, and the value is
+    the one that produced every accepted take in this book.
     """
-    head = (
-        f"--{boundary}\r\n"
-        'Content-Disposition: form-data; name="text"\r\n'
-        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
-    ).encode("ascii")
-    return head + text.encode("utf-8") + f"\r\n--{boundary}--\r\n".encode("ascii")
+    fields = (("text", text), ("temperature", f"{POCKET_TEMPERATURE:g}"))
+    body = b""
+    for name, value in fields:
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n'
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        ).encode("ascii")
+        body += value.encode("utf-8") + b"\r\n"
+    return body + f"--{boundary}--\r\n".encode("ascii")
 
 
 class _PocketWorker:
@@ -1234,6 +1287,74 @@ class _PocketWorker:
             self._log_handle = None
 
 
+def pocket_expected_seconds(text: str) -> float:
+    """How long a complete reading of `text` should take at the book's median.
+
+    The floor keeps the ratio usable for a two-word line, where a single frame
+    of trailing silence moves it by tens of percent.
+    """
+    return max(
+        POCKET_MIN_EXPECTED_SECONDS,
+        len(text.strip()) / POCKET_CHARS_PER_SECOND,
+    )
+
+
+def pocket_audio_seconds(
+    pcm: bytes, channels: int, sample_width: int, rate: int
+) -> float:
+    """Seconds of audio in a PCM buffer, using the format the server declared."""
+    if channels < 1 or sample_width < 1 or rate < 1:
+        raise ValueError(
+            f"invalid PCM format: {channels} ch, {sample_width} bytes, {rate} Hz"
+        )
+    return len(pcm) // (channels * sample_width) / rate
+
+
+def _pocket_take(
+    text: str,
+    render: Callable[[str], bytes],
+    index: int,
+) -> tuple[bytes, int, int, int]:
+    """Render one sentence, keeping the longest take until one looks complete.
+
+    Pocket's sampler can end a sentence early and drop words (the measurement
+    behind POCKET_CHARS_PER_SECOND), and every request is an independent draw,
+    so the only defence a client has is to ask again and keep the longest
+    result. Duration is compared against the text at the book's median rate;
+    the punctuation-only units never get here, so a zero-frame response is a
+    real failure rather than a separator.
+    """
+    expected = pocket_expected_seconds(text)
+    characters = len(text.strip())
+    best: tuple[bytes, int, int, int] | None = None
+    best_seconds = 0.0
+    for attempt in range(1, POCKET_MAX_ATTEMPTS + 1):
+        pcm, channels, sample_width, rate = _pocket_pcm(render(text))
+        if not pcm:
+            raise RuntimeError("model returned no audio")
+        seconds = pocket_audio_seconds(pcm, channels, sample_width, rate)
+        if best is None or seconds > best_seconds:
+            best = (pcm, channels, sample_width, rate)
+            best_seconds = seconds
+        if best_seconds / expected >= POCKET_RETRY_RATIO:
+            return best
+        if attempt < POCKET_MAX_ATTEMPTS:
+            _log(
+                f"warning: pocket unit {index}: take {attempt} is "
+                f"{seconds:.2f} s for {characters} chars "
+                f"({seconds / expected:.2f} of {expected:.2f} s expected, "
+                f"{characters / seconds:.1f} chars/s); retrying"
+            )
+    assert best is not None, "the take loop always runs at least once"
+    _log(
+        f"warning: pocket unit {index}: longest of {POCKET_MAX_ATTEMPTS} takes "
+        f"is {best_seconds:.2f} s for {characters} chars "
+        f"({best_seconds / expected:.2f} of {expected:.2f} s expected, "
+        f"{characters / best_seconds:.1f} chars/s); keeping it"
+    )
+    return best
+
+
 def _pocket_unit(
     text: str,
     wav_path: str,
@@ -1253,9 +1374,7 @@ def _pocket_unit(
         return
 
     try:
-        pcm, channels, sample_width, rate = _pocket_pcm(render(text))
-        if not pcm:
-            raise RuntimeError("model returned no audio")
+        pcm, channels, sample_width, rate = _pocket_take(text, render, index)
         _write_pcm_wav(target, pcm, channels, sample_width, rate)
     except _PocketBackendError:
         raise

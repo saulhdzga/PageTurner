@@ -419,6 +419,27 @@ zero-frame WAV without a request, exactly as the other engines do. A sentence
 that comes back with zero PCM frames, or whose request fails twice, aborts the
 run with its text and source index; there is no silent unit.
 
+**A take that lost words is re-requested.** Pocket's sampler now and then ends a
+sentence early and drops words instead of reading them faster: ten requests for
+one 116-character line of the Spanish book returned 7.56 s down to 6.04 s, and
+ASR on the 6.36 s take heard "de los perpiciosos" where the text says "de los
+supersticiosos". Nothing in the request prevents it — the 3.3.0 server ignores a
+`temperature` form field and seeds its sampler once per process, so every request
+is a fresh draw — so the backend judges a take by its duration against the text
+at the book's median rate of about 14 characters per second. A take under 0.8 of
+that is treated as truncated, re-requested up to three times, and the longest
+take is kept; every retry is logged with the unit index, the take's duration and
+its ratio. On the twelve worst units of `hijos-de-dune` (those over 22.1
+chars/s) the mean moved from 24.4 to 20.7 chars/s with 11 of 12 re-rendered. The
+outliers that survive
+are sentences the model truncates on *every* draw (measured: ten draws of one of
+them stayed between 0.47 and 0.67 of the expected duration), which no number of
+retries repairs, and QA does not catch them either — `duration_z_low` is -4,
+which on this book is 78 chars/s, and the shipped report flags none. The
+undistilled `spanish_24l` checkpoint read both survivors measured here in full
+(0.90-1.19 of the expected duration), so a render that needs those sentences
+back should start there.
+
 `work/source.json` records `engine: "pocket"`, the voice stem, the conditioning
 file's SHA-256 and the model language. `--resume` refuses a work directory where
 any of those differ — two `.safetensors` files can share a stem, and the same
@@ -549,5 +570,5 @@ before any audio work starts.
 | `tests/test_qwen_args.py` | Qwen engine validation: named voice, missing `--qwen-ref`, `--jobs`, gain parsing, `volumedetect` peak parsing (no GPU, no network) |
 | `tests/test_qwen_sampler.py` | sampler flags and range, `source.json` round-trip, resume refusal on either temperature, token-budget floor/scale/ceiling, cap detection and the single retry with a fake generator |
 | `tests/test_pocket_args.py` | Pocket engine validation: required `.safetensors`/WAV voice, `--jobs` versus `--pocket-jobs`, language mapping, flag rejection on the other engines |
-| `tests/test_pocket_backend.py` | streaming WAV with placeholder sizes, per-sentence `.part` write, zero-frame separators, loud failure on silence, restart-and-retry recovery, round-robin pool, pocket identity in `source.json` and resume refusal |
+| `tests/test_pocket_backend.py` | streaming WAV with placeholder sizes, per-sentence `.part` write, zero-frame separators, loud failure on silence, restart-and-retry recovery, truncated-take retry and longest-take policy, round-robin pool, pocket identity in `source.json` and resume refusal |
 | `tests/test_alignment.py` | `source_index` points at the pre-drop WAV name even when a zero-frame unit shifts the positional index |
