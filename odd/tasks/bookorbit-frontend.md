@@ -111,6 +111,19 @@ mount assertion, and a library-integrity spot check.
   stage-then-finalize path cannot write into the Calibre library.
 - 2026-11-15: `TZ` set to `Europe/Madrid` (was `UTC`) before any library exists,
   so daily stats, heatmaps and streaks bucket on local time.
+- 2026-11-15: B4 verified. Library `biblioteca saul` (id 1) at `/books`.
+  Parity with CWA: 141 books / 141 EPUB, 122 with series (CWA: 122),
+  122/122 with a `series_index`, 141/141 with covers, 47 authors.
+  The 3 M4B files attached to their existing EPUB records (`Daemon`, `Freedom®`,
+  `Hijos de Dune`) instead of becoming separate books.
+  Indexed files: 141 `epub` + 141 `cover.jpg` + 141 `metadata.opf` + 3 `m4b`.
+  Zero duplicate groups, one completed scan job, zero books without an EPUB.
+  No file in the Calibre tree modified (0 files touched in the last 3h).
+
+  Two earlier concerns resolved by measurement: `cover.jpg` in each Calibre
+  folder is indexed with `role=cover`, so cover coverage is 100% even though
+  Calibre keeps covers in `metadata.db`; and the `.azw` gap is moot because
+  every book in this library is EPUB.
 
 ## Next step
 
