@@ -60,7 +60,7 @@ down.
 ```
 ssh lab 'bash ~/bin/kindle-mtp.sh get koreader/settings/opds.lua /tmp/opds.lua.orig'
 ssh lab 'python3 ~/bin/add-opds-catalog.py /tmp/opds.lua.orig bookorbit \
-           http://192.168.1.147:3000/api/v1/opds saul /tmp/opds.lua.new'
+           https://books.saulhdz.dev/api/v1/opds saul /tmp/opds.lua.new'
 ssh lab 'diff -u /tmp/opds.lua.orig /tmp/opds.lua.new'
 ```
 
@@ -91,7 +91,7 @@ directory.
 The plugin needs a KOReader sync account, separate from the OPDS account and the
 web login: BookOrbit → Settings > KOReader → create credentials (the user needs
 the `koreader_sync` permission). On the device: tap the bookshelf icon before
-the main menu, enter `http://192.168.1.147:3000` — no `/api/v1` suffix, the
+the main menu, enter `https://books.saulhdz.dev` — no `/api/v1` suffix, the
 plugin adds the path — then the KOReader username and password.
 
 ## 4. Retire the CWA sync
@@ -152,7 +152,13 @@ migration. BookOrbit keeps whatever it received; rolling back deletes nothing.
 
 ## Security note
 
-The Kindle talks to `http://192.168.1.147:3000`, so its OPDS and KOReader
-credentials cross the LAN in cleartext. Acceptable on a trusted home network,
-not a shared one. Moving to HTTPS means a caddy site block plus a tunnel ingress
-rule, which is a separate increment.
+The Kindle talks to `https://books.saulhdz.dev`, so credentials and downloads
+are TLS end to end at the Cloudflare edge. Only two prefixes are reachable on
+that host — `/api/v1/opds*` and `/api/v1/koreader*`; `/`, the web UI and
+`/api/v1/health` answer 404, so the admin surface and the login page stay on the
+LAN and tailnet.
+
+That host also serves CWA's `/opds`, `/kosync`, `/ingest` and `/shots`, so a
+single hostname now fronts both apps. BookOrbit's paths are all under
+`/api/v1/*`, CWA's are not, so nothing collides — but any future route added to
+either app has to be checked against the other.

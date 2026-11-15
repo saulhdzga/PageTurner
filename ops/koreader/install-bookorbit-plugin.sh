@@ -50,4 +50,4 @@ bash "$HERE/kindle-mtp.sh" put-dir "$SRC" "$DEST"
 
 echo "installed to $DEST"
 echo "next: restart KOReader, tap the bookshelf icon, and enter the server URL"
-echo "      http://192.168.1.147:3000 plus the KOReader sync login"
+echo "      https://books.saulhdz.dev plus the KOReader sync login"

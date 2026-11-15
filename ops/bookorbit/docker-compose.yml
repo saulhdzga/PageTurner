@@ -42,6 +42,12 @@ services:
       # Lets the library-creation dialog browse to the Calibre tree. It is a
       # read-only view; nothing is written there.
       LIBRARY_BROWSE_ROOT: /books
+    networks:
+      - default
+      # Shared with the CWA stack so caddy and cloudflared can reach us. The
+      # public edge only forwards /api/v1/opds* and /api/v1/koreader*; the web
+      # UI stays on the LAN and tailnet.
+      - cwa
     depends_on:
       postgres:
         condition: service_healthy
@@ -83,3 +89,9 @@ services:
       timeout: 5s
       retries: 10
       start_period: 20s
+
+networks:
+  # Created by the CWA stack; this project joins it rather than duplicating it.
+  cwa:
+    external: true
+    name: calibre-web-automated_default

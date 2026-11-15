@@ -68,12 +68,34 @@ Spot-check after the first scan that nothing was touched:
 ssh lab 'find ~/docker/calibre-web-automated/calibre-library -newermt "-2 hours" | head'
 ```
 
-## Not yet
+## Public edge
 
-Public exposure. The app binds to the Tailscale address only. Adding
-`orbit.saulhdz.dev` needs a tunnel ingress rule plus a caddy site block; do that
-after the stack is proven, and never on a shared path prefix — BookOrbit serves
-covers and downloads under absolute `/api/v1/opds` paths.
+BookOrbit is reachable on the existing hostname, `https://books.saulhdz.dev`,
+under two path prefixes only:
+
+```
+/api/v1/opds*      → bookorbit-app:3000
+/api/v1/koreader*  → bookorbit-app:3000
+```
+
+`/`, the web UI and `/api/v1/health` return 404. The admin surface stays on the
+LAN and tailnet, mirroring how CWA publishes only `/opds` and `/kosync`.
+
+This reuses the existing tunnel and certificate, so there is no new DNS record
+and no new ingress rule. The stack joins `calibre-web-automated_default` so
+caddy can resolve `bookorbit-app`; without that network it answers 502.
+
+Two consequences worth keeping in mind:
+
+- Caddy evaluates path routes on one site block. CWA's paths and BookOrbit's
+  `/api/v1/*` paths do not collide today; a future route has to be checked
+  against both apps.
+- `APP_URL` deliberately stays on the tailnet address. It drives email links and
+  Kobo endpoints, and the Kobo endpoints are not published, so pointing it at
+  the public host would advertise URLs that 404.
+
+The Kindle uses the public host for both OPDS and the KOReader plugin, which
+means it syncs from any network rather than only at home.
 
 ## Rollback
 

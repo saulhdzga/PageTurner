@@ -183,6 +183,23 @@ mount assertion, and a library-integrity spot check.
 - 2026-11-16: pinned fetch needs the full 40-character SHA. `git fetch --depth 1
   origin <abbrev>` fails with "couldn't find remote ref"; the pin is now
   `c77966cc529423e993fae8a298aa77048b43bba2`.
+- 2026-11-16: public edge added without new DNS or a second certificate.
+  `bookorbit-app` joined `calibre-web-automated_default` so caddy resolves it,
+  and the existing caddy site block gained two path routes on
+  `books.saulhdz.dev`: `/api/v1/opds*` and `/api/v1/koreader*`. Everything else
+  still hits the 404 fallback, so the web UI and `/api/v1/health` stay private.
+
+  Verified through the edge: OPDS feed 200 (92 KB), a signed acquisition
+  download 200 `application/epub+zip` (594 KB), `/api/v1/opds`,
+  `/api/v1/koreader/*` 401 unauthenticated, `/` and `/api/v1/health` 404, and
+  CWA's `/kosync` still 200 — the two apps coexist on one hostname.
+
+  `APP_URL` stays on the tailnet address on purpose: it feeds email links and
+  Kobo endpoints, and the Kobo endpoints are not published.
+
+- 2026-11-16: device URL flip to the public host is **pending**: the Kindle
+  dropped off the USB bus before the catalog entry could be rewritten, so
+  `koreader/settings/opds.lua` still points at the LAN address.
 
 ## Next step
 
