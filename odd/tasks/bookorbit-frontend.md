@@ -156,8 +156,17 @@ mount assertion, and a library-integrity spot check.
 - 2026-11-16: B6 prepared, device not yet attached:
   `ops/koreader/bookorbit-cutover.md` (runbook), `ops/koreader/add-opds-catalog.py`
   (adds the catalog, refuses duplicates), `ops/koreader/install-bookorbit-plugin.sh`
-  (pinned to `c77966cc5294`). Blocked on an MTP helper: `jmtpfs`,
-  `simple-mtpfs` and `go-mtpfs` are all absent from the lab.
+  (pinned to `c77966cc5294`).
+
+  Device access is the container workaround already used in this project, not a
+  host MTP package: the Kindle's USB node carries a uaccess ACL for gdm only, so
+  host `gio`/`jmtpfs` cannot see it as `saul` and `sudo` needs a password.
+  `ops/koreader/kindle-mtp.sh` runs `jmtpfs` inside a `--privileged` container
+  with `/dev` mounted; mount root is `Internal Storage`.
+
+  Two constraints that came out of doing it before and are now encoded in the
+  helpers: jmtpfs cannot overwrite in place (every write is remove-then-copy),
+  and KOReader must be closed or it rewrites `settings.reader.lua` on exit.
 
 ## Next step
 

@@ -4,29 +4,37 @@ Moves the device from CWA as its reading authority to BookOrbit, and adds the
 BookOrbit catalog without removing the CWA one. CWA keeps serving files; it
 stops owning progress.
 
-Everything below assumes the device is mounted and KOReader is **not** running.
-KOReader rewrites `settings.reader.lua` on exit, so editing it while it runs
-loses the edit.
+All device access goes through `kindle-mtp.sh`: the Kindle's USB node carries a
+uaccess ACL for gdm only, so `gio`/`jmtpfs` on the host cannot see it as `saul`,
+and `sudo` needs a password. Running `jmtpfs` inside a privileged container with
+`/dev` mounted sidesteps both, with no host package install. The mount root
+inside that container is `Internal Storage`.
 
-## 0. Preflight
+Two hard rules from doing this before:
 
-| Check | Command | Expect |
-|---|---|---|
-| Device mounted | `test -d "$KINDLE_ROOT/koreader/plugins"` | exit 0 |
-| No competing MTP claim | `pgrep -a -f 'mtp\|jmtpfs'` | no other session holding it |
-| Server reachable from LAN | `curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.147:3000/api/v1/opds` | `401` |
+- **jmtpfs cannot overwrite in place.** Every write is remove-then-copy.
+  `kindle-mtp.sh put` and `put-dir` do that; a raw `cp` fails or truncates.
+- **KOReader must not be running.** It rewrites `settings.reader.lua` on exit
+  and will clobber an edit made underneath it.
 
-The lab has no MTP helper installed (`jmtpfs`, `simple-mtpfs`, `go-mtpfs` are
-all missing), so the mount is a prerequisite, not part of this runbook. Once the
-device is visible, capture the mount root:
+## 0. Stage and prepare
+
+The device hangs off the lab, so the helpers live there. The repo does not.
 
 ```
-export KINDLE_ROOT=/mnt/kindle      # adjust to the real mount
+ssh lab 'mkdir -p ~/bin'
+scp ops/koreader/kindle-mtp.sh \
+    ops/koreader/install-bookorbit-plugin.sh \
+    ops/koreader/add-opds-catalog.py  lab:~/bin/
+ssh lab 'bash ~/bin/kindle-mtp.sh image'   # once, ~15s
+ssh lab 'bash ~/bin/kindle-mtp.sh ls'      # device awake, MTP mode
 ```
 
-`401` is the correct answer to the reachability probe: the catalog exists and
-wants credentials. `000` means the LAN binding is missing — the stack publishes
-on the Tailscale address by default and the Kindle has no Tailscale.
+`ls` printing the device root means the mount works. A `jmtpfs failed` message
+means the Kindle is asleep or not in MTP mode.
+
+Every command below runs on the lab, so paths like `/tmp/opds.lua.orig` mean
+the lab's `/tmp`, not this machine's.
 
 ## 1. Read the device before touching it
 
@@ -36,13 +44,9 @@ Two files in this repo describe the current KOSync setup and disagree:
 `["cwasync"]` table in `settings.reader.lua`. Trust neither. Read the device:
 
 ```
-ls -1 "$KINDLE_ROOT/koreader/plugins"
-grep -n "cwasync\|kosync\|custom_server\|auto_sync" \
-  "$KINDLE_ROOT/koreader/settings.reader.lua" \
-  "$KINDLE_ROOT/koreader/settings/kosync.lua" 2>/dev/null
-grep -n "sync_dir\|download_dir" \
-  "$KINDLE_ROOT/koreader/settings/opds.lua" \
-  "$KINDLE_ROOT/koreader/settings.reader.lua"
+ssh lab 'bash ~/bin/kindle-mtp.sh ls koreader/plugins'
+ssh lab 'bash ~/bin/kindle-mtp.sh cat koreader/settings.reader.lua | grep -n "cwasync\|kosync\|auto_sync"'
+ssh lab 'bash ~/bin/kindle-mtp.sh cat koreader/settings/opds.lua  | grep -n "sync_dir\|download_dir\|\"cwa\""'
 ```
 
 Record the output in the task file before changing anything. Exactly one sync
@@ -54,67 +58,60 @@ Keeps `cwa` in place as a fallback, so browsing still works if BookOrbit is
 down.
 
 ```
-cp "$KINDLE_ROOT/koreader/settings/opds.lua" /tmp/opds.lua.orig
-python3 ops/koreader/add-opds-catalog.py \
-  /tmp/opds.lua.orig bookorbit \
-  http://192.168.1.147:3000/api/v1/opds saul \
-  /tmp/opds.lua.new
+ssh lab 'bash ~/bin/kindle-mtp.sh get koreader/settings/opds.lua /tmp/opds.lua.orig'
+ssh lab 'python3 ~/bin/add-opds-catalog.py /tmp/opds.lua.orig bookorbit \
+           http://192.168.1.147:3000/api/v1/opds saul /tmp/opds.lua.new'
+ssh lab 'diff -u /tmp/opds.lua.orig /tmp/opds.lua.new'
 ```
 
 The script refuses a duplicate key, so a re-run cannot corrupt the table. There
-is no Lua interpreter on the lab, so validate by reading the result back — the
-shape should match the `cwa` entry, with `["raw_names"] = true`:
+is no Lua interpreter on the lab, so the diff is the validation: one added
+block, nothing else changed.
 
 ```
-diff -u /tmp/opds.lua.orig /tmp/opds.lua.new
-```
-
-Copy back only after that diff shows one added block and nothing else:
-
-```
-cp /tmp/opds.lua.new "$KINDLE_ROOT/koreader/settings/opds.lua"
+ssh lab 'bash ~/bin/kindle-mtp.sh put /tmp/opds.lua.new koreader/settings/opds.lua'
 ```
 
 `raw_names = true` matters: BookOrbit's `Content-Disposition` is byte-identical
-to Calibre's filename, so the `/documents/Calibre/<filename>` contract holds and
-KOReader and PageTurn keep naming the book the same way.
+to Calibre's filename, so `/documents/Calibre/<filename>` keeps agreeing with
+PageTurn.
 
 ## 3. Install the plugin
 
 ```
-bash ops/koreader/install-bookorbit-plugin.sh "$KINDLE_ROOT" --dry-run
-bash ops/koreader/install-bookorbit-plugin.sh "$KINDLE_ROOT"
+ssh lab 'bash ~/bin/install-bookorbit-plugin.sh --dry-run'
+ssh lab 'bash ~/bin/install-bookorbit-plugin.sh'
 ```
 
-Pinned to commit `c77966cc5294`, so re-running installs the same bytes. An
-existing `bookorbit.koplugin` is moved aside, never overwritten.
+Pinned to commit `c77966cc5294`, so a later run installs the same bytes.
+`put-dir` removes and replaces `koreader/plugins/bookorbit.koplugin` wholesale;
+that is safe because the plugin keeps its state in `settings/`, not in its own
+directory.
 
-The plugin needs a KOReader sync account, which is separate from the OPDS
-account and from the web login: BookOrbit → Settings > KOReader → create
-credentials (the user needs the `koreader_sync` permission). On the device:
-tap the bookshelf icon before the main menu, enter the server address
-`http://192.168.1.147:3000` — no `/api/v1` suffix, the plugin adds the path —
-then the KOReader username and password.
+The plugin needs a KOReader sync account, separate from the OPDS account and the
+web login: BookOrbit → Settings > KOReader → create credentials (the user needs
+the `koreader_sync` permission). On the device: tap the bookshelf icon before
+the main menu, enter `http://192.168.1.147:3000` — no `/api/v1` suffix, the
+plugin adds the path — then the KOReader username and password.
 
 ## 4. Retire the CWA sync
 
 Do this only after step 5 shows BookOrbit receiving progress, otherwise a failed
 cutover leaves the device with no authority at all.
 
-Whichever plugin step 1 found, disable it by moving it aside — do not delete:
+Disable by configuration, not by deleting the plugin: it stays installed and
+inert, and rollback is a one-line flip back.
 
 ```
-# cwasync
-mv "$KINDLE_ROOT/koreader/plugins/cwasync.koplugin" \
-   "$KINDLE_ROOT/koreader/plugins/cwasync.koplugin.disabled"
-
-# or the stock one
-mv "$KINDLE_ROOT/koreader/plugins/kosync.koplugin" \
-   "$KINDLE_ROOT/koreader/plugins/kosync.koplugin.disabled"
+ssh lab 'bash ~/bin/kindle-mtp.sh get koreader/settings.reader.lua /tmp/settings.reader.lua.orig'
+ssh lab 'sed "s/auto_sync *= *true/auto_sync = false/g" /tmp/settings.reader.lua.orig > /tmp/settings.reader.lua.new'
+ssh lab 'diff -u /tmp/settings.reader.lua.orig /tmp/settings.reader.lua.new'
+ssh lab 'bash ~/bin/kindle-mtp.sh put /tmp/settings.reader.lua.new koreader/settings.reader.lua'
 ```
 
-If the config lives in `settings.reader.lua`, also set `auto_sync = false` there
-rather than deleting the table, so the credentials survive a rollback.
+If the active plugin turns out to be the stock `kosync`, the equivalent switch
+lives in `settings/kosync.lua` (`custom_server` / `auto_sync`), and the same
+get-edit-put cycle applies.
 
 ## 5. Verify
 
@@ -136,19 +133,26 @@ the device was on.
 
 ## 6. Rollback
 
+Point the device back at CWA:
+
 ```
-mv "$KINDLE_ROOT/koreader/plugins/cwasync.koplugin.disabled" \
-   "$KINDLE_ROOT/koreader/plugins/cwasync.koplugin"
-cp /tmp/opds.lua.orig "$KINDLE_ROOT/koreader/settings/opds.lua"
+ssh lab 'bash ~/bin/kindle-mtp.sh get koreader/settings.reader.lua /tmp/cur.reader.lua'
+ssh lab 'sed "s/auto_sync *= *false/auto_sync = true/g" /tmp/cur.reader.lua > /tmp/back.reader.lua'
+ssh lab 'bash ~/bin/kindle-mtp.sh put /tmp/back.reader.lua koreader/settings.reader.lua'
 ```
 
-CWA still holds every progress row it ever wrote, so rollback is complete
-without a data migration. BookOrbit keeps whatever it received; nothing is
-deleted by rolling back.
+and restore the catalog file if needed:
+
+```
+ssh lab 'bash ~/bin/kindle-mtp.sh put /tmp/opds.lua.orig koreader/settings/opds.lua'
+```
+
+CWA still holds every progress row it ever wrote, so rollback needs no data
+migration. BookOrbit keeps whatever it received; rolling back deletes nothing.
 
 ## Security note
 
 The Kindle talks to `http://192.168.1.147:3000`, so its OPDS and KOReader
 credentials cross the LAN in cleartext. Acceptable on a trusted home network,
-not on a shared one. Moving this to HTTPS means a caddy site block plus a
-tunnel ingress rule, which is a separate increment.
+not a shared one. Moving to HTTPS means a caddy site block plus a tunnel ingress
+rule, which is a separate increment.
