@@ -3,8 +3,8 @@
 
 A 19-hour book cannot be checked by ear. This module reads the WAVs that the
 render already produced plus ``alignment.json`` and emits ``qa.json``: a
-deterministic, ranked list of units whose duration or level is statistically
-unusual for this book.
+deterministic, ranked list of units whose duration, rate or level is
+statistically unusual for this book.
 
 The signals are deliberately independent of the TTS engine. All of them can be
 measured from PCM plus the text, so the same gate works for Piper, Edge and
@@ -145,6 +145,31 @@ class Thresholds:
     # samples can be a legitimate transient; a sustained run cannot.
     clipping_ratio: float = 0.001
 
+    # The truncation signal. A take that ended early and dropped words is over
+    # far too fast: the words are missing, not spoken quickly. `duration_z_low`
+    # cannot see it. On the shipped Spanish Pocket render that threshold is
+    # -4 sigma, which is 78 chars/s, and it flags none of the 118 units that
+    # run above 22.1 chars/s.
+    #
+    # The absolute floor is the rate above which a reading cannot be complete.
+    # The book's median is 14.0 chars/s, so 22.0 is 1.57x it, and it is the
+    # measured band where every audited take had lost words: ASR on a 6.36 s
+    # take of a 116-character line heard "de los perpiciosos" for "de los
+    # supersticiosos", and the 24-layer checkpoint reads the same lines in
+    # 1.4-1.9x the duration. Speech that fast is not prosody.
+    speech_rate_floor: float = 22.0
+    # A faster book can legitimately clear 22 chars/s, so the rule is relative
+    # as well: 1.5x the book's median. The two arms are combined with max(),
+    # so a normal book uses the floor and a quick narrator still gets a
+    # threshold that is 50% above their own pace.
+    speech_rate_factor: float = 1.5
+    # Below this many characters, fixed edge padding (0.2-1.7 s of head and
+    # tail, engine-dependent) dominates the duration and a tiny clipped tail
+    # moves the rate by tens of percent. 40 characters is roughly three
+    # seconds at the median, and 9,165 of the reference book's 12,463 units
+    # clear it, so the signal still covers the book.
+    speech_rate_min_chars: int = 40
+
     # Identical text must not differ by more than 50% in duration. The
     # reference is the median of the *other* occurrences, so a two-occurrence
     # group still compares each performance against the other one.
@@ -165,6 +190,28 @@ class Thresholds:
 
 
 THRESHOLDS = Thresholds()
+
+
+def speech_rate(chars: int, duration: float) -> float:
+    """Characters per second for one unit, or 0 when nothing was measured."""
+    if chars <= 0 or duration <= 0:
+        return 0.0
+    return chars / duration
+
+
+def speech_rate_threshold(
+    median_chars_per_second: float, thresholds: Thresholds = THRESHOLDS
+) -> float:
+    """The chars/s above which a reading cannot be complete.
+
+    One function for the gate and for ``repair.py``: the units QA flags are
+    exactly the units the repair pass re-renders, and two copies of
+    ``max(floor, factor * median)`` would drift apart.
+    """
+    return max(
+        thresholds.speech_rate_floor,
+        median_chars_per_second * thresholds.speech_rate_factor,
+    )
 
 
 @dataclass(frozen=True)
@@ -471,6 +518,7 @@ def analyse(
     durations: list[float] = []
     chars_list: list[int] = []
     duration_per_char: list[float] = []
+    speech_rates: list[float] = []
     for unit, value in pairs:
         duration = float(unit["end"]) - float(unit["start"])
         duration = max(0.0, duration)
@@ -479,8 +527,16 @@ def analyse(
         chars_list.append(chars)
         if chars > 0:
             duration_per_char.append(duration / chars)
+            if duration > 0:
+                speech_rates.append(speech_rate(chars, duration))
 
     median_rate, sigma_rate = _median_and_sigma(duration_per_char)
+    # The median over every unit with text, including the short lines whose
+    # padding slows them down. That is the same population
+    # duration_per_char's median uses, so the two rates in the report describe
+    # one book, and it does not move when the long-unit subset changes.
+    median_speech_rate = statistics.median(speech_rates) if speech_rates else 0.0
+    rate_limit = speech_rate_threshold(median_speech_rate, thresholds)
 
     # Group identical text, ignoring very short lines where pauses dominate.
     groups: dict[str, list[int]] = {}
@@ -548,6 +604,25 @@ def analyse(
                         duration,
                         chars,
                         min_seconds=thresholds.short_text_min_seconds,
+                    )
+                )
+
+        # Independent of the z-score: a truncated take is not a standard
+        # deviation away from the book, it is beyond the rate at which Spanish
+        # can be spoken at all. See the speech_rate_* fields in Thresholds.
+        if chars >= thresholds.speech_rate_min_chars and duration > 0:
+            unit_rate = speech_rate(chars, duration)
+            if unit_rate > rate_limit:
+                flags.append(
+                    _flag(
+                        unit,
+                        "speech_rate_high",
+                        unit_rate,
+                        unit_rate / rate_limit,
+                        duration,
+                        chars,
+                        chars_per_second=unit_rate,
+                        threshold_chars_per_second=rate_limit,
                     )
                 )
 
@@ -702,6 +777,14 @@ def analyse(
                 "min_chars": thresholds.min_duration_z_chars,
                 "z_high": thresholds.duration_z_high,
                 "z_low": thresholds.duration_z_low,
+            },
+            "speech_rate": {
+                # The truncation rule is stated in chars/s, not seconds/char,
+                # so the report publishes the median it was measured against
+                # and the threshold that actually applied.
+                "median_chars_per_second": round(median_speech_rate, 4),
+                "threshold_chars_per_second": round(rate_limit, 4),
+                "min_chars": thresholds.speech_rate_min_chars,
             },
             "distributions": {
                 "peak_dbfs": _distribution(peak_levels),
