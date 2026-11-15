@@ -150,6 +150,14 @@ mount assertion, and a library-integrity spot check.
   SmartScopes replace them), series index reachable only through the link
   `title`, no `dc:issued`/publisher/categories per entry, and `CwaClient`'s
   `MAX_PAGES=20` caps at 1000 entries at `size=50`.
+- 2026-11-16: LAN binding added. The Kindle has no Tailscale, so the stack now
+  also publishes on `192.168.1.147:3000` (not forwarded at the router; the
+  public edge is untouched). Both addresses answer `401` unauthenticated.
+- 2026-11-16: B6 prepared, device not yet attached:
+  `ops/koreader/bookorbit-cutover.md` (runbook), `ops/koreader/add-opds-catalog.py`
+  (adds the catalog, refuses duplicates), `ops/koreader/install-bookorbit-plugin.sh`
+  (pinned to `c77966cc5294`). Blocked on an MTP helper: `jmtpfs`,
+  `simple-mtpfs` and `go-mtpfs` are all absent from the lab.
 
 ## Next step
 

@@ -19,6 +19,10 @@ services:
       # Bind to the Tailscale address, not 0.0.0.0. Public exposure is a
       # separate step with its own tunnel ingress and caddy site block.
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:${PORT:-3000}"
+      # The Kindle reaches OPDS over the LAN and has no Tailscale, so this
+      # stack needs one LAN binding. It is not forwarded at the router; the
+      # public edge stays untouched in this increment.
+      - "${LAN_BIND:-192.168.1.147}:${APP_PORT:-3000}:${PORT:-3000}"
     environment:
       NODE_ENV: production
       PORT: ${PORT:-3000}
