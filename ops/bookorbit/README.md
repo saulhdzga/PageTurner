@@ -94,7 +94,12 @@ Two consequences worth keeping in mind:
   Kobo endpoints, and the Kobo endpoints are not published, so pointing it at
   the public host would advertise URLs that 404.
 
-The Kindle uses the public host for both OPDS and the KOReader plugin, which
+**Access logging is enabled on the `:8080` site** (backup:
+`Caddyfile.bak-20261116-accesslog`). Without it caddy logs only lifecycle
+events, which makes "the device is not reaching the edge" unfalsifiable — an
+empty log and a log that never existed look identical. With it, `docker logs
+cwa-public-proxy` shows `host`, `Cf-Connecting-Ip` and the URI per request,
+which is the only way to tell LAN traffic from tunnel traffic.The Kindle uses the public host for both OPDS and the KOReader plugin, which
 means it syncs from any network rather than only at home.
 
 ## Rollback
