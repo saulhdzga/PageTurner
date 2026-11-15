@@ -109,6 +109,8 @@ mount assertion, and a library-integrity spot check.
   server not enabled yet).
 - Book Dock watches `/data/book-dock`, inside the writable `/data` mount, so the
   stage-then-finalize path cannot write into the Calibre library.
+- 2026-11-15: `TZ` set to `Europe/Madrid` (was `UTC`) before any library exists,
+  so daily stats, heatmaps and streaks bucket on local time.
 
 ## Next step
 
