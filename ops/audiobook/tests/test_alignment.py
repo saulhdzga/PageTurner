@@ -81,7 +81,14 @@ def test_alignment_records_the_pre_drop_source_index(tmp_path, monkeypatch):
     monkeypatch.setattr(generate, "_synthesize", fake_synthesize)
 
     generate.main(
-        ["--epub", str(epub), "--out", str(out), "--data-dir", str(voices)]
+        [
+            "--epub", str(epub),
+            "--out", str(out),
+            "--data-dir", str(voices),
+            # The point of the test is the WAV name the alignment records, so
+            # keep the sentence WAVs a finished render would otherwise prune.
+            "--keep-units",
+        ]
     )
 
     alignment = json.loads((out / "alignment.json").read_text(encoding="utf-8"))

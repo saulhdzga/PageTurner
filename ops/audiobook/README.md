@@ -161,7 +161,7 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen|pocket] [--voice NAM
             [--qwen-ref PATH] [--qwen-ref-gain DB] [--qwen-model PATH_OR_ID]
             [--qwen-temperature T] [--qwen-subtalker-temperature T]
             [--pocket-bin PATH] [--pocket-voice PATH] [--pocket-language NAME]
-            [--pocket-jobs N]
+            [--pocket-jobs N] [--keep-units]
 ```
 
 | Option | Meaning |
@@ -171,7 +171,7 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen|pocket] [--voice NAM
 | `--engine` | `piper` (default), `edge`, `qwen` or `pocket`. |
 | `--voice` | Voice name, e.g. `es_ES-davefx-medium`. Default comes from the EPUB `dc:language`; the image bakes in one voice per supported language. Not valid with `qwen` or `pocket`. |
 | `--jobs` | Worker processes. Each worker loads its own copy of the voice. Default `1`; `4` is a good fit for the 8-core lab. Must be `1` with `qwen` and `pocket`. |
-| `--resume` | Reuse finished chapters from an earlier run in the same `--out`. |
+| `--resume` | Reuse finished chapters from an earlier run in the same `--out`. Refused on a directory whose units were pruned (see [Disk usage after a render](#disk-usage-after-a-render)). |
 | `--chapters` | Render only these 1-based chapter ranges (`11-20`, `7`, `1-10,21-30`) and write `slice.json` instead of `audio.m4b`/`alignment.json`. |
 | `--merge` | Merge slice directories into one full audiobook in `--out`. Requires `--epub`; rejects gaps, overlaps and slices from another source/voice/reference. |
 | `--data-dir` | Directory holding `<voice>.onnx` and `<voice>.onnx.json`. Default `/voices`. |
@@ -184,6 +184,7 @@ generate.py --epub PATH --out DIR [--engine piper|edge|qwen|pocket] [--voice NAM
 | `--pocket-voice` | Conditioning file to clone: an exported `.safetensors` or a WAV. Its file stem becomes `voice.name` in `alignment.json`. |
 | `--pocket-language` | Pocket model language (`spanish`, `es`, ...). Default comes from the EPUB `dc:language`. |
 | `--pocket-jobs` | Pocket server processes. Default `1`. Measured: `2` is slightly faster than `1`; `4` is no faster and burns more CPU (see below). |
+| `--keep-units` | Keep `work/units/**/unit_*.wav` after a successful render. Without it they are deleted, because they are 3.0 GB of an 18-hour book and the alignment plus the EPUB can re-synthesize any one of them. |
 
 The voice is chosen from the EPUB metadata, not from a fixed default: a
 Spanish book narrated by an English phonemizer is not an accent problem, it is
@@ -229,9 +230,9 @@ DIR/
   alignment.json   sentence-level timings
   slice.json       only with --chapters: the merge contract for this range
   work/
-    units/chapter_0000/unit_000000.wav   one file per sentence
-    chapters/chapter_0000.wav            per-chapter concatenation
-    source.json                          resume guard: source hash, voice, sampler
+    units/chapter_0000/unit_000000.wav   one file per sentence (pruned on success)
+    chapters/chapter_0000.wav            per-chapter concatenation (always pruned on success)
+    source.json                          resume guard: source hash, voice, sampler, units_pruned
     qwen_ref.wav                         qwen only: normalised reference (24 kHz mono)
     pocket/pocket_server_1.log           pocket only: server stdout/stderr per worker
     ffmetadata.txt, concat.txt           ffmpeg inputs, kept for debugging
@@ -240,6 +241,56 @@ DIR/
 AAC pads its final frame and the muxer may keep the encoder priming samples, so
 `audio.m4b` can decode slightly longer than `audio.duration`. The alignment is
 measured on the source PCM and is not adjusted for that.
+
+### Disk usage after a render
+
+A finished render deletes the audio it derived on the way to the m4b; a failed
+or interrupted one keeps everything it produced. Measured on the 18-hour
+`hijos-de-dune-pocket` render:
+
+| Tree | Size | After a successful render |
+|---|---:|---|
+| `work/units` | 3.0 GB | gone (one 24 kHz 16-bit mono WAV per sentence) |
+| `work/chapters` | 3.0 GB | gone (the same audio concatenated per chapter) |
+| `audio.m4b` | 267 MB | kept |
+
+Both trees are derived data, so neither is an input to anything that happens
+after the mux:
+
+- `work/chapters/*.wav` exist only as the ffmpeg concat input. A resume (or a
+  merge) rebuilds them from the unit WAVs, so they are always deleted once
+  `audio.m4b`, `alignment.json` and the QA gate (`--qa`/`--qa-strict`) have all
+  succeeded. Nothing that survives reads them.
+- `work/units/**/unit_*.wav` are the synthesis output and the files the frame
+  counts are measured from, but `alignment.json` already records the result and
+  the EPUB can re-synthesize any single unit. They are deleted too unless
+  `--keep-units` is passed, which is what you want when inspecting or re-muxing
+  a render without paying for synthesis again.
+
+The pruning is recorded in `work/source.json` as `"units_pruned": true` (or
+`false` with `--keep-units`). That flag is a guard, not bookkeeping: after a
+pruned render the sentence WAVs — the resume unit — no longer exist, so
+`--resume` on that directory fails with
+
+```
+error: .../work: units were pruned; drop --resume to re-render from scratch.
+```
+
+instead of quietly re-synthesizing the whole book. Dropping `--resume` does
+re-render from scratch, which is the intended way forward. A `--keep-units`
+render stays resumable; a resume of it rebuilds the pruned chapter WAVs and
+re-muxes without re-synthesizing a single sentence.
+
+Slice mode (`--chapters`) never prunes: its unit WAVs are the input to
+`--merge`, and its per-chapter WAVs are part of the slice it hands over.
+`--merge` prunes the copies it made in its own `--out` under the same rules,
+recording the flag there, and never touches the slice directories it read.
+
+Verified on a full render of `drive.epub` (8 chapters, 688 sentences, 53 min of
+audio) with the pruned path: `du -sh` 149 MB with `--keep-units` (136 MB of
+units) and 13 MB after pruning, 0 WAVs left, `alignment.audio.duration`
+3179.229751 s against 3179.230023 s from `ffprobe` (the documented AAC padding,
+0.27 ms).
 
 ## alignment.json schema
 
@@ -534,7 +585,8 @@ failure aborts the book rather than leaving a gap. Nothing is silently skipped
 or replaced with silence. Argument combinations that cannot work (a named voice
 with `--engine qwen` or `--engine pocket`, a missing or misplaced reference, a
 `--jobs` above 1, a Pocket voice that is not a `.safetensors`/WAV file) fail
-before any audio work starts.
+before any audio work starts. A failed or interrupted render prunes nothing:
+the work tree keeps every WAV it produced, so `--resume` can continue.
 
 ## Tests
 
@@ -551,3 +603,4 @@ before any audio work starts.
 | `tests/test_pocket_args.py` | Pocket engine validation: required `.safetensors`/WAV voice, `--jobs` versus `--pocket-jobs`, language mapping, flag rejection on the other engines |
 | `tests/test_pocket_backend.py` | streaming WAV with placeholder sizes, per-sentence `.part` write, zero-frame separators, loud failure on silence, restart-and-retry recovery, round-robin pool, pocket identity in `source.json` and resume refusal |
 | `tests/test_alignment.py` | `source_index` points at the pre-drop WAV name even when a zero-frame unit shifts the positional index |
+| `tests/test_prune.py` | pruning after a finished render and after a merge, `--keep-units`, slice mode never pruning, resume refusal on a pruned `source.json`, byte-identical alignment with and without pruning, a failed mux and a rejected `--qa-strict` gate both keeping the work tree |

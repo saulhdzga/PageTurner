@@ -2071,6 +2071,59 @@ def _qa_gate(args: argparse.Namespace, out_dir: Path, work: Path) -> bool:
     return True
 
 
+def _set_units_pruned(work: Path, *, pruned: bool) -> None:
+    """Record the prune state of a finished render in work/source.json.
+
+    --resume reads it: a pruned directory has no sentence WAVs, so a resume
+    would re-synthesize the entire book and look like a hang instead of an
+    error. A render with --keep-units writes `false`, because that directory
+    can still be resumed.
+    """
+    path = work / "source.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        manifest = {}
+    manifest["units_pruned"] = pruned
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def _prune_work(work: Path, *, keep_units: bool) -> None:
+    """Delete the derived audio a finished render no longer needs.
+
+    Measured on a real render of an 18-hour book: work/units 3.0 GB,
+    work/chapters 3.0 GB, audio.m4b 267 MB. The chapter WAVs exist only as
+    ffmpeg's concat input and are rebuilt from the unit WAVs, so they always go.
+    The unit WAVs are the synthesis output, one file per sentence; the alignment
+    plus the EPUB is enough to re-synthesize any single one later, so they go
+    too unless --keep-units asks to inspect them.
+
+    Called only after audio.m4b, alignment.json and the QA gate exist: a failed
+    or interrupted render keeps everything it produced.
+    """
+    doomed = sorted((work / "chapters").glob("*.wav"))
+    unit_wavs: list[Path] = []
+    if not keep_units:
+        unit_wavs = sorted((work / "units").glob("chapter_*/unit_*.wav"))
+    freed = 0
+    for path in doomed + unit_wavs:
+        try:
+            freed += path.stat().st_size
+            path.unlink()
+        except FileNotFoundError:
+            continue
+    _set_units_pruned(work, pruned=not keep_units)
+    kept = (
+        "unit WAVs kept (--keep-units)"
+        if keep_units
+        else "audio.m4b, alignment.json and source.json stay"
+    )
+    _log(
+        f"==> pruned {len(doomed)} chapter WAV(s) and {len(unit_wavs)} unit "
+        f"WAV(s), freeing {freed / 1024**3:.2f} GiB; {kept}"
+    )
+
+
 def _merge(args: argparse.Namespace, epub_path: Path) -> int:
     """Rebuild full-book artefacts from disjoint chapter slices.
 
@@ -2281,7 +2334,7 @@ def _merge(args: argparse.Namespace, epub_path: Path) -> int:
         source_sha,
         voice,
         engine,
-        False,
+        args.resume,
         qwen_ref_sha,
         normalizer_version,
         sampler,
@@ -2347,6 +2400,7 @@ def _merge(args: argparse.Namespace, epub_path: Path) -> int:
     )
     if not _qa_gate(args, out_dir, work):
         return 1
+    _prune_work(work, keep_units=args.keep_units)
     return 0
 
 
@@ -2499,6 +2553,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--keep-units",
+        action="store_true",
+        help=(
+            "keep work/units/**/unit_*.wav after a successful render; they are "
+            "the synthesis output (3.0 GB for an 18 h book) and the alignment "
+            "plus the EPUB is enough to re-synthesize one"
+        ),
+    )
+    parser.add_argument(
         "--data-dir",
         default=DEFAULT_DATA_DIR,
         help=f"directory holding <voice>.onnx (default {DEFAULT_DATA_DIR})",
@@ -2539,14 +2602,27 @@ def _check_source(
     re-rendered, so the change would surface mid-chapter as a different
     narrator. A manifest without them predates the flags and is therefore the
     old 0.9 / 0.9 pair, which the current default must reject too.
+
+    A finished render also deletes its sentence WAVs (`units_pruned`), and that
+    is fatal to --resume: the resume unit is gone, so the run would look like a
+    hang while it re-synthesized the whole book. It fails here instead, before
+    any work starts.
     """
     sampler = sampler if sampler is not None else QwenSampler()
     manifest_path = work / "source.json"
+    recorded: dict = {}
     if manifest_path.is_file():
         try:
             recorded = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             recorded = {}
+        if resume and recorded.get("units_pruned"):
+            _fail(
+                f"{work}: units were pruned; drop --resume to re-render from "
+                "scratch. The sentence WAVs are the resume unit and this "
+                "render deleted them (pass --keep-units to keep them), so "
+                "--resume would silently re-synthesize the entire book."
+            )
         stale_normalizer = recorded.get("normalizer", 0) != normalizer_version
         recorded_temperature = recorded.get(
             "qwen_temperature", QWEN_LEGACY_TEMPERATURE
@@ -2619,6 +2695,12 @@ def _check_source(
         manifest["pocket_voice_sha256"] = pocket_voice_sha
     if pocket_language is not None:
         manifest["pocket_language"] = pocket_language
+    if recorded.get("units_pruned"):
+        # Re-rendering a pruned directory without --resume starts here, and the
+        # units do not exist yet. Keep the flag until this run either succeeds
+        # (then it is rewritten with the truth) or fails (then --resume must
+        # still refuse instead of pretending the missing units are cached).
+        manifest["units_pruned"] = True
     manifest_path.write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
@@ -2834,6 +2916,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not _qa_gate(args, out_dir, work):
         return 1
+    # Only a finished render prunes, and never in slice mode: a slice's units
+    # are the input to --merge, so the early return above keeps them.
+    _prune_work(work, keep_units=args.keep_units)
     return 0
 
 

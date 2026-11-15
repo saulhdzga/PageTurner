@@ -502,8 +502,10 @@ def test_merge_orders_units_and_sums_frames(tmp_path, epub, book, monkeypatch):
     assert [chapter["index"] for chapter in alignment["chapters"]] == [
         chapter["index"] for chapter in book["chapters"]
     ]
+    # A finished merge prunes the copies it made of the slices' unit WAVs; the
+    # alignment above is what the app reads and it is unchanged.
     for unit in units:
-        assert _unit_path(out, unit).is_file()
+        assert not _unit_path(out, unit).exists()
 
 
 def test_merge_is_idempotent(tmp_path, epub, book, monkeypatch):
