@@ -99,9 +99,18 @@ mount assertion, and a library-integrity spot check.
 
 ## Progress
 
-- 2026-11-15: B1, B2 drafted locally. Deployment blocked on remote access
-  authorization.
+- 2026-11-15: B1, B2 committed (`d860c54`).
+- 2026-11-15: B3 verified. On `saul-lenovo-lab`, project `~/docker/bookorbit`:
+  `bookorbit-app` healthy (v3.8.0), `bookorbit-db` healthy. App bound to
+  `100.116.207.4:3000` only. Library
+  `/home/saul/docker/calibre-web-automated/library` mounted at `/books` with
+  `ro=true`; `/data` remains writable for app state.
+  `/` returns 200, `/api/v1/health` 200, `/api/v1/opds` 401 (expected: OPDS
+  server not enabled yet).
+- Book Dock watches `/data/book-dock`, inside the writable `/data` mount, so the
+  stage-then-finalize path cannot write into the Calibre library.
 
 ## Next step
 
-Authorize remote access to `lab`, then B3.
+B4: complete first-run setup (needs the admin account, user-only), create the
+library at `/books`, run the scan.
