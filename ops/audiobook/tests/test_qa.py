@@ -539,6 +539,94 @@ def test_cli_clean_render_exits_zero(tmp_path):
     assert (tmp_path / "qa.json").is_file()
 
 
+def _rate_specs(rate: float, count: int = 6, chars: int = 100) -> list[dict]:
+    """Long units at one rate, with healthy levels and distinct text."""
+    frames = int(round(chars / rate * RATE))
+    return [
+        {
+            "text": f"Long sentence number {index}.".ljust(chars, "x"),
+            "frames": frames,
+            "samples": _tone(frames),
+        }
+        for index in range(count)
+    ]
+
+
+def test_speech_rate_high_flags_a_truncated_long_unit(tmp_path):
+    # Six units at 14 chars/s (the shipped book's median) and one that fits
+    # the same 100 characters into 3 s: 33 chars/s, so words are missing.
+    specs = _rate_specs(14.0)
+    truncated_frames = 3000
+    specs.append(
+        {
+            "text": "This sentence lost half its words.".ljust(100, "x"),
+            "frames": truncated_frames,
+            "samples": _tone(truncated_frames),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    entries = [
+        entry for entry in report["flagged"] if entry["reason"] == "speech_rate_high"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["index"] == 6
+    assert entries[0]["chars"] >= qa.THRESHOLDS.speech_rate_min_chars
+    assert entries[0]["chars_per_second"] > entries[0]["threshold_chars_per_second"]
+    assert entries[0]["threshold_chars_per_second"] == pytest.approx(22.0)
+    assert report["summary"]["by_reason"]["speech_rate_high"] == 1
+
+
+def test_speech_rate_high_ignores_normal_and_short_units(tmp_path):
+    specs = _rate_specs(14.0)
+    # 39 characters in one second is 39 chars/s, but padding and pauses own a
+    # line that short, so the signal must not judge it.
+    specs.append({"text": "y" * 39, "frames": 1000, "samples": _tone(1000)})
+    # 40 characters at 40 chars/s *is* judged, and is the only flag.
+    specs.append({"text": "z" * 40, "frames": 1000, "samples": _tone(1000)})
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    flagged = {
+        entry["index"]
+        for entry in report["flagged"]
+        if entry["reason"] == "speech_rate_high"
+    }
+    assert flagged == {7}
+    # The median covers every unit with text, including the two short ones.
+    assert report["summary"]["speech_rate"]["median_chars_per_second"] > 0
+    assert report["summary"]["speech_rate"]["min_chars"] == 40
+
+
+def test_speech_rate_threshold_is_relative_for_a_fast_book():
+    assert qa.speech_rate_threshold(10.0) == pytest.approx(22.0)
+    assert qa.speech_rate_threshold(20.0) == pytest.approx(30.0)
+
+
+def test_speech_rate_high_does_not_replace_the_old_signals(tmp_path):
+    """A unit can be both a duration outlier and implausibly fast.
+
+    The reasons are independent on purpose: duration_z_low is the generic
+    outlier arm and speech_rate_high names the defect, so the report keeps
+    both entries instead of letting one mask the other.
+    """
+    specs = _normal_specs(40)
+    specs.append(
+        {
+            "text": "This sentence was cut off before it ended.",
+            "frames": 100,
+            "samples": _tone(100),
+        }
+    )
+    _build(tmp_path, specs)
+    report = _report(tmp_path)
+
+    reasons = {entry["reason"] for entry in report["flagged"] if entry["index"] == 40}
+    assert "duration_z_low" in reasons
+    assert "speech_rate_high" in reasons
+
+
 def test_generate_qa_flags_are_opt_in():
     """Default renders must not pay for a QA pass or change their exit code."""
     import generate

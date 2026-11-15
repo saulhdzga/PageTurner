@@ -200,6 +200,43 @@ are counted from. A work directory remembers the source EPUB hash, the engine,
 the voice name and — for the cloning engines — the reference file's hash and
 language, and refuses to resume against a different book, engine or voice.
 
+### Repairing truncated sentences
+
+The fast Pocket models finish a book quickly but cut some sentences short: the
+take ends early, words are missing, and the unit's characters-per-second rate
+is impossibly high. `repair.py` re-renders exactly those units with a larger
+checkpoint of the same model and writes the take over the old WAV only when it
+is longer. It never touches `alignment.json`, `audio.m4b` or `work/source.json`:
+the caller re-runs `generate.py --resume` with the original arguments to
+rebuild chapters, timings and the mux from the repaired units.
+
+```bash
+# What would be repaired? (dry run is the default and needs no server)
+python repair.py --out /work/out/hijos-de-dune-pocket \
+    --pocket-language spanish_24l \
+    --pocket-voice /pocket/ref24.safetensors
+
+# Repair in place, then rebuild the book with the ORIGINAL configuration
+python repair.py --out /work/out/hijos-de-dune-pocket --apply \
+    --pocket-language spanish_24l --pocket-voice /pocket/ref24.safetensors \
+    --pocket-bin /pocket/pocket-tts --pocket-jobs 2
+python generate.py --epub book.epub --out /work/out/hijos-de-dune-pocket \
+    --engine pocket --pocket-language spanish --pocket-voice /pocket/ref.safetensors \
+    --pocket-bin /pocket/pocket-tts --pocket-jobs 2 --keep-units --resume
+```
+
+The selection rule is the QA gate's `speech_rate_high` signal, with its
+constants in one place (`qa.Thresholds`): units of at least 40 characters whose
+rate exceeds `max(22.0, 1.5 * book median)` chars/s. Measured on the 12,463-unit
+Spanish render (median 14.05 chars/s, threshold 22.0): 128 units selected, all
+128 replaced, 8.1 minutes with two servers, and the repaired set's median rate
+moved from 23.0 to 14.6 chars/s — the book's own pace.
+
+A repair that fails on one sentence is logged with its unit index and skipped;
+the run continues. A take that comes back at a different sample rate, in more
+than one channel, or no longer than the file already on disk is rejected and
+the original is kept.
+
 ### Parallel chapter ranges
 
 Rendering is CPU-bound, so several containers can render disjoint chapter
@@ -485,11 +522,16 @@ chars/s) the mean moved from 24.4 to 20.7 chars/s with 11 of 12 re-rendered. The
 outliers that survive
 are sentences the model truncates on *every* draw (measured: ten draws of one of
 them stayed between 0.47 and 0.67 of the expected duration), which no number of
-retries repairs, and QA does not catch them either — `duration_z_low` is -4,
-which on this book is 78 chars/s, and the shipped report flags none. The
-undistilled `spanish_24l` checkpoint read both survivors measured here in full
-(0.90-1.19 of the expected duration), so a render that needs those sentences
-back should start there.
+retries repairs. The undistilled `spanish_24l` checkpoint read both survivors
+measured here in full (0.90-1.19 of the expected duration), so a render that
+needs those sentences back should start there — or re-render only them with
+`repair.py` (see [Repairing truncated sentences](#repairing-truncated-sentences)).
+
+The gate now has a name for this defect: `speech_rate_high` flags a unit of at
+least 40 characters whose rate clears `max(22.0, 1.5 * book median)` chars/s.
+On the shipped Spanish render the old `duration_z_low` (-4, which is 78 chars/s)
+flagged none of the 118 units above 22.1 chars/s; `speech_rate_high` flags all
+of them, plus the handful just under that band.
 
 `work/source.json` records `engine: "pocket"`, the voice stem, the conditioning
 file's SHA-256 and the model language. `--resume` refuses a work directory where
@@ -625,3 +667,5 @@ the work tree keeps every WAV it produced, so `--resume` can continue.
 | `tests/test_pocket_backend.py` | streaming WAV with placeholder sizes, per-sentence `.part` write, zero-frame separators, loud failure on silence, restart-and-retry recovery, truncated-take retry and longest-take policy, round-robin pool, pocket identity in `source.json` and resume refusal |
 | `tests/test_alignment.py` | `source_index` points at the pre-drop WAV name even when a zero-frame unit shifts the positional index |
 | `tests/test_prune.py` | pruning after a finished render and after a merge, `--keep-units`, slice mode never pruning, resume refusal on a pruned `source.json`, byte-identical alignment with and without pruning, a failed mux and a rejected `--qa-strict` gate both keeping the work tree |
+| `tests/test_qa.py` | every gate signal on a synthetic render: duration outliers both ways, silence arms, near-silence, clipping, repeated text, token cap, the truncation rate (`speech_rate_high`) and its short-text exclusion |
+| `tests/test_repair.py` | repair selection against a synthetic alignment (floor, relative threshold, median population, short-text exclusion, `source_index` paths), dry run versus `--apply`, the longer-take-only rule, sample-rate rejection, per-unit failures and backend restart, and derived files left byte-identical |
