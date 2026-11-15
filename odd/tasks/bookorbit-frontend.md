@@ -1,0 +1,107 @@
+# BookOrbit as reading front end
+
+## Objective
+
+Run BookOrbit alongside CWA on the lab. CWA keeps ownership of files, ingest,
+conversion and `calibredb`; BookOrbit becomes the reading front end (catalog,
+OPDS, dashboard, KOReader progress and highlights).
+
+## Problem
+
+CWA's OPDS and web UI are functional but dated, and they expose no reading
+layer: no dashboard, no per-device reading stats, no cross-reader highlights.
+BookOrbit provides those, but it is not a library manager — it scans folders
+into its own database and has no calibredb, no format conversion and no ingest
+pipeline.
+
+## Why this shape
+
+Calibre is the ecosystem anchor: `metadata.db`, `calibredb`, format handling
+and the tooling everyone writes against. BookOrbit is a reading layer. Splitting
+on that seam keeps the library authoritative and gains the reading experience.
+
+CWA writes metadata into the EPUBs, so BookOrbit's scan reads clean embedded
+metadata instead of guessing from filenames. The split compounds rather than
+conflicts.
+
+## Decision change (user, 2026-11-15)
+
+Reading progress moves from CWA to BookOrbit. This reverses the "DECIDED: CWA
+is the authority for reading position" block in
+`docs/cwa-integration-contract.md` (owned by session B — amendment to be
+recorded there, not edited blindly).
+
+Consequences that must not be lost:
+
+- The Android app's resume source is `/ingest/meta` (CWA KOSync state). Under
+  BookOrbit authority that becomes stale and must be re-sourced (B7).
+- CWA's chain KOReader -> CWA -> Kobo no longer carries device progress.
+- Exactly one KOReader sync owner. CWA's kosync config and BookOrbit's plugin
+  must never run together on the same device.
+
+## Scope
+
+In scope:
+
+- A separate compose stack on the lab, reading the Calibre library read-only.
+- OPDS access through BookOrbit for the phone app and for KOReader.
+- Moving KOReader progress to BookOrbit.
+- Recording the authority change for the app.
+
+Out of scope (deliberately, until the split proves out):
+
+- BookOrbit upload dialog, Book Dock, auto-finalize or folder watching writes.
+- CWA -> BookOrbit migration import.
+- `publish.py` audiobook attachment changes.
+- Any change to `/ingest`, `/ingest/meta`, `/ingest/audiobooks` or `/shots`.
+
+## Constraints
+
+- BookOrbit must never write into the Calibre library: mount `:ro`. CWA remains
+  the only writer.
+- BookOrbit wants a local disk. The lab library is local; no SMB/NFS.
+- No public exposure in the first increment. Bind to the Tailscale address and
+  verify before adding a tunnel ingress and caddy site block.
+- Two credential systems after the split: CWA basic auth for ingest, BookOrbit
+  OPDS accounts (Basic, separate credentials) for catalog access.
+
+## Tasks
+
+| ID | Task | Route | Evidence |
+| --- | --- | --- | --- |
+| B1 | Compose stack `ops/bookorbit/`, read-only library mount, loopback/Tailscale publication | inline | mechanical adaptation of the upstream template; no design decision |
+| B2 | `.env.example` with secrets, paths and bind address | inline | same work unit as B1 |
+| B3 | Deploy on lab, confirm both containers healthy and app reachable over Tailscale | delegated (remote) | requires host access |
+| B4 | Create BookOrbit library pointing at `/books`, run the scan, confirm series and covers import | delegated (remote) | requires host access |
+| B5 | Enable OPDS, create an `opds_access` account, verify `/api/v1/opds` with Basic auth | delegated (remote) | requires host access |
+| B6 | KOReader: add a second `opds.lua` catalog entry; install the BookOrbit plugin; retire the CWA kosync config | device, user-assisted | password entry is user-only |
+| B7 | App: server profile for BookOrbit OPDS with capability detection; re-source resume away from `/ingest/meta` | delegated (writer) | 2+ non-trivial files |
+| B8 | Amend the integration contract's authority block and record the new owner | inline | doc correction, no code |
+
+## Acceptance criteria
+
+- `bookorbit-app` and `bookorbit-db` healthy; app answers on the Tailscale
+  address; no port published publicly.
+- The library scan produces the same book count CWA reports, with series data
+  populated.
+- `/api/v1/opds` returns Atom with Basic auth and the expected browse sections
+  (All Books, Recent, Libraries, Collections, SmartScopes, Authors, Series).
+- KOReader syncs progress to BookOrbit and the dashboard shows it; CWA kosync is
+  no longer configured.
+- No file in the Calibre library has been modified by BookOrbit (`:ro` enforced,
+  and a post-run mtime spot check).
+
+## Checks
+
+Resolved mode: none configured for this repository. Validation for this feature
+is deployment-level: container health, HTTP probes against OPDS, a read-only
+mount assertion, and a library-integrity spot check.
+
+## Progress
+
+- 2026-11-15: B1, B2 drafted locally. Deployment blocked on remote access
+  authorization.
+
+## Next step
+
+Authorize remote access to `lab`, then B3.

@@ -6,3 +6,7 @@ local.properties
 # Python bytecode from the audiobook tooling
 __pycache__/
 .pytest_cache/
+
+# BookOrbit deployment: real secrets and the stack's local state
+ops/bookorbit/.env
+ops/bookorbit/data/
