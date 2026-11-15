@@ -156,7 +156,7 @@ mount assertion, and a library-integrity spot check.
 - 2026-11-16: B6 prepared, device not yet attached:
   `ops/koreader/bookorbit-cutover.md` (runbook), `ops/koreader/add-opds-catalog.py`
   (adds the catalog, refuses duplicates), `ops/koreader/install-bookorbit-plugin.sh`
-  (pinned to `c77966cc5294`).
+  (pinned to `c77966cc529423e993fae8a298aa77048b43bba2`).
 
   Device access is the container workaround already used in this project, not a
   host MTP package: the Kindle's USB node carries a uaccess ACL for gdm only, so
@@ -167,6 +167,22 @@ mount assertion, and a library-integrity spot check.
   Two constraints that came out of doing it before and are now encoded in the
   helpers: jmtpfs cannot overwrite in place (every write is remove-then-copy),
   and KOReader must be closed or it rewrites `settings.reader.lua` on exit.
+- 2026-11-16: read the device. The real `opds.lua` is an **array** of catalogs
+  (`["servers"] = { [1] = ..., [7] = cwa }`), not a name-keyed table. A key
+  inserted at the top level of the returned table is valid Lua that KOReader
+  ignores — it would have failed silently. `add-opds-catalog.py` was rewritten
+  to append `[8]` inside `["servers"]`, and the result was syntax-checked with
+  `luac5.1 -p` in a throwaway container before touching the device.
+- 2026-11-16: device state, measured rather than assumed. `cwasync.koplugin` is
+  installed with `auto_sync = false`; the stock `kosync` plugin is disabled in
+  `plugins_disabled`; `settings/kosync.lua` still points at
+  `https://books.saulhdz.dev/kosync` with `auto_sync = false`. Nothing is
+  syncing today, so the cutover is additive rather than a swap.
+- 2026-11-16: catalog `bookorbit` written as `[8]` (read back, `luac5.1` clean)
+  and `bookorbit.koplugin` installed (100 files, matching the pinned source).
+- 2026-11-16: pinned fetch needs the full 40-character SHA. `git fetch --depth 1
+  origin <abbrev>` fails with "couldn't find remote ref"; the pin is now
+  `c77966cc529423e993fae8a298aa77048b43bba2`.
 
 ## Next step
 

@@ -83,7 +83,7 @@ ssh lab 'bash ~/bin/install-bookorbit-plugin.sh --dry-run'
 ssh lab 'bash ~/bin/install-bookorbit-plugin.sh'
 ```
 
-Pinned to commit `c77966cc5294`, so a later run installs the same bytes.
+Pinned to commit `c77966cc529423e993fae8a298aa77048b43bba2`, so a later run installs the same bytes.
 `put-dir` removes and replaces `koreader/plugins/bookorbit.koplugin` wholesale;
 that is safe because the plugin keeps its state in `settings/`, not in its own
 directory.

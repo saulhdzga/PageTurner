@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-PIN="c77966cc5294"
+PIN="c77966cc529423e993fae8a298aa77048b43bba2"
 REPO="https://github.com/bookorbit/bookorbit.git"
 SRC_SUBDIR="koreader-plugin/bookorbit.koplugin"
 DEST="koreader/plugins/bookorbit.koplugin"
