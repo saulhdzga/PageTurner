@@ -40,6 +40,40 @@ Consequences, binding on session A:
    observes the pre-pull page. Any `open` handler should assume position may
    change under it once.
 
+## SUPERSEDED 2026-11-16: BookOrbit is the reading authority
+
+The decision above is no longer in force. Reading position, status, ratings,
+highlights and reading time now belong to **BookOrbit**, which runs as a
+separate stack beside CWA on the same host and reads the Calibre library
+read-only. CWA keeps ownership of the files: ingest, conversion, metadata
+write-through and `calibredb`.
+
+This was a user decision, taken once BookOrbit's KOReader plugin was verified
+end to end over the public edge. Consequences, binding on both sessions:
+
+1. **The phone app may no longer read `/ingest/meta` as the resume authority.**
+   `position` in that payload comes from CWA's `kosync_progress`, which stopped
+   being written when KOReader moved to BookOrbit. It is frozen at cutover, not
+   slowly going stale. The field may still be used for series and publication
+   date, which CWA still owns.
+2. **Exactly one sync plugin runs on the device.** CWA's `cwasync` and the stock
+   `kosync` are both disabled in `plugins_disabled`; BookOrbit's plugin is the
+   only one. Do not re-enable either without disabling the other first.
+3. **Progress lives behind BookOrbit's API.** `GET /api/v1/koreader/books/:id/progress`
+   answers for a user-scoped API key; the plugin catalog endpoints under
+   `/plugin/*` require KOReader credentials instead and are not a substitute.
+4. **Delivery naming matters.** The KOReader delivery pattern is
+   `{title} - {authors}`, matching Calibre's on-disk `<Title - Author>.epub`.
+   Any other pattern breaks the `/documents/Calibre/<server filename>`
+   convergence this contract relies on, and therefore `publish.py --kindle`.
+5. **CWA's KOReader hash is no longer the identifier that matters.** BookOrbit
+   matches on KOReader's partial MD5, but its own hash history and manual links
+   take precedence. Files delivered through BookOrbit self-register; files that
+   arrived by other means may never match.
+
+Implementation record: `odd/tasks/bookorbit-frontend.md`.
+Deployment: `ops/bookorbit/`, device cutover: `ops/koreader/bookorbit-cutover.md`.
+
 ## Verified facts (2026-10-31, session B)
 
 Public edge, `books.saulhdz.dev` → Cloudflare tunnel → `cwa-public-proxy`

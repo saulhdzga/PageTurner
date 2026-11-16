@@ -75,8 +75,7 @@ Out of scope (deliberately, until the split proves out):
 | B4 | Create BookOrbit library pointing at `/books`, run the scan, confirm series and covers import | delegated (remote) | requires host access |
 | B5 | Enable OPDS, create an `opds_access` account, verify `/api/v1/opds` with Basic auth | delegated (remote) | requires host access |
 | B6 | KOReader: add a second `opds.lua` catalog entry; install the BookOrbit plugin; retire the CWA kosync config | device, user-assisted | password entry is user-only |
-| B7 | App: server profile for BookOrbit OPDS with capability detection; re-source resume away from `/ingest/meta` | delegated (writer) | 2+ non-trivial files |
-| B8 | Amend the integration contract's authority block and record the new owner | inline | doc correction, no code |
+| B7 | App: server profile for BookOrbit OPDS with capability detection; re-source resume away from `/ingest/meta` | delegated (writer) | 2+ non-trivial files || B8 | Amend the integration contract's authority block and record the new owner | inline | doc correction, no code |
 
 ## Acceptance criteria
 
