@@ -328,6 +328,18 @@ mount assertion, and a library-integrity spot check.
   misattribute Freedom's reading time to Hijos and needs a per-row merge
   decision.
 
+- 2026-11-16: duplicates resolved. `1a7ea9e5f1` was Hijos de Dune's real hash
+  sitting on a Freedom® row (111s queued to land on Hijos); `4e74ce0c9a` was
+  Freedom's real hash with an empty duplicate beside it; `5a7e256313` was two
+  Herederos rows, one empty — the user's test open, working as intended rather
+  than a second book.
+
+  Fix: Freedom's stale-row events were re-pointed to its real-hash row
+  (`update page_stat_data set id_book = 87 where id_book = 13`) before deleting
+  the stale row and the two empty ones, so no seconds were lost. Result 80 → 77
+  rows, events unchanged at 1112, no duplicate md5 left, `integrity_check` ok,
+  written with KOReader closed and read back.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
