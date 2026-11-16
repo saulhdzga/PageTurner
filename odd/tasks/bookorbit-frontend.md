@@ -289,6 +289,23 @@ mount assertion, and a library-integrity spot check.
   Rule recorded: no `.sdr` → remove and re-download; `.sdr` present → never
   remove, open-and-link instead.
 
+- 2026-11-16: on-device paths fixed without opening a single book. The state
+  file already held a `["books"]` entry per matched hash with `bookId`/`fileId`
+  but no `file`, and `matchedFileMaps()` filters on exactly that field. Injected
+  `["file"]` for every matched hash whose path we had measured: **69 added, 8
+  already present, 0 unknown**, taking the file count from 8 to 77 of 80 matched
+  entries. Validated with `luac5.1 -p`, written with KOReader closed, read back.
+
+  Rejected the alternative for good reason: seeding ReadHistory plus the file
+  map only attaches a path when a match-check runs, and those hashes carried
+  fresh stamps so they would have been skipped — it needed a forced recheck as
+  well, and it would have pushed books to *Reading*. Injecting a path into the
+  plugin's own cache states a measured fact and touches nothing else.
+
+  The 3 entries without a path are the stale-hash links from earlier
+  (`e885a82a`, `c2f8c370`, `cbc4c6af`). Artemisa's true hash `7b2ee0de` is
+  present and matched separately, so those links are now dead weight.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
