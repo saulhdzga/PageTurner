@@ -197,9 +197,26 @@ mount assertion, and a library-integrity spot check.
   `APP_URL` stays on the tailnet address on purpose: it feeds email links and
   Kobo endpoints, and the Kobo endpoints are not published.
 
-- 2026-11-16: device URL flip to the public host is **pending**: the Kindle
-  dropped off the USB bus before the catalog entry could be rewritten, so
-  `koreader/settings/opds.lua` still points at the LAN address.
+- 2026-11-16: device URL flip to the public host is **done**. `opds.lua` now
+  carries `https://books.saulhdz.dev/api/v1/opds` for the `bookorbit` catalog
+  (validated with `luac5.1 -p` before the write, read back after). The
+  `pageturn.koplugin` and `cwasync.koplugin` entries are untouched.
+
+- 2026-11-16: sync verified through the edge, not just on the LAN. Caddy's
+  access log shows `host: books.saulhdz.dev`, `Cf-Connecting-Ip` and 201s for
+  `plugin/progress`, `plugin/book-states`, `plugin/annotations/exchange`,
+  `plugin/bookmarks/exchange`, plus 200s for catalog thumbnails.
+
+  Server state after two syncs: 1 KOReader user, 4 `koreader_device_progress`
+  rows, 8 `koreader_page_stats`, 1 `book_file_hash_history`. Device id
+  `7BE75AC4DD0D4681895DB6D7A149305F` matches the device's own
+  `settings.reader.lua`, so the rows are attributed to the right reader.
+
+  Unit note for future queries: `koreader_device_progress.percentage` is a
+  **fraction** (0..1) while `reading_progress.percentage` is **0..100**. They
+  agree — `0.011764706` vs `1.18` is the same position. A `reading_progress` of
+  `0.09` means 0.09%, not 9%: these rows are all "book opened at the cover",
+  which is expected for a first sync test.
 
 ## Next step
 
