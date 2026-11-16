@@ -218,6 +218,28 @@ mount assertion, and a library-integrity spot check.
   `0.09` means 0.09%, not 9%: these rows are all "book opened at the cover",
   which is expected for a first sync test.
 
+- 2026-11-16: matched-book coverage explained and partially repaired. The sweep
+  enumerates **KOReader's statistics database and history**, not the filesystem:
+  80 EPUBs sit on the device, 13 have statistics, ~12 were candidates, 6 matched.
+  The rest were hash mismatches, not plugin failures — the device copies differ
+  from the library files because CWA rewrites metadata into the EPUBs. Artemisa
+  is the cleanest proof: identical size (932,647) and a different hash.
+
+  Re-delivering the library was rejected as the fix: KOReader's
+  `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
+  book's reading history — destroying the data the sync exists to move.
+
+  Three manual links were created through the API (`POST
+  /api/v1/koreader/unmatched-books/:hash/link`, body `{bookId}`):
+  Artemisa -> 9/file 25, Juego de tronos -> 37/file 111, Daemon -> 26/file 77.
+  Two entries remain unmatched and are not books: `KOReader Quickstart Guide`
+  and a log dump (`Summary of logs/ccdb ...html`). `Halo Silentium` cannot be
+  linked — it is not in the library.
+
+  A linked copy with different bytes is `positionCompatible: false`: status,
+  rating, reading time and progress-as-percentage sync; highlights and exact
+  positions do not.
+
 ## Next step
 
 B6: add a second KOReader catalog entry, install the BookOrbit plugin, retire
