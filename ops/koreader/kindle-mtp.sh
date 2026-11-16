@@ -73,17 +73,17 @@ case "$cmd" in
     ;;
 
   ls)
-    with_device 'ls -la '"${1:-.}"''
+    with_device "ls -la $(printf "%q" "${1:-.}")"
     ;;
 
   cat)
     [ $# -ge 1 ] || die "cat needs a path"
-    with_device 'cat '"$1"''
+    with_device "cat $(printf "%q" "$1")"
     ;;
 
   get)
     [ $# -eq 2 ] || die "get needs <path> <local>"
-    with_device 'cp '"$1"' /staging/out'
+    with_device "cp $(printf "%q" "$1") /staging/out"
     cp "$STAGE/out" "$2"
     echo "copied to $2"
     ;;
@@ -92,14 +92,14 @@ case "$cmd" in
     [ $# -eq 2 ] || die "put needs <local> <path>"
     [ -f "$1" ] || die "not a file: $1"
     cp "$1" "$STAGE/payload"
-    with_device 'rm -rf '"$2"'; cp /staging/payload '"$2"'; md5sum '"$2"''
+    with_device "rm -rf $(printf "%q" "$2"); cp /staging/payload $(printf "%q" "$2"); md5sum $(printf "%q" "$2")"
     ;;
 
   put-dir)
     [ $# -eq 2 ] || die "put-dir needs <local> <path>"
     [ -d "$1" ] || die "not a directory: $1"
     cp -r "$1" "$STAGE/payload"
-    with_device 'rm -rf '"$2"'; cp -r /staging/payload '"$2"'; find '"$2"' -type f | wc -l'
+    with_device "rm -rf $(printf "%q" "$2"); cp -r /staging/payload $(printf "%q" "$2"); find $(printf "%q" "$2") -type f | wc -l"
     ;;
 
   exec)
