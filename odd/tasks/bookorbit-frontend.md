@@ -248,6 +248,30 @@ mount assertion, and a library-integrity spot check.
   `e885a82a…`, a stale and now-dead hash. It is harmless but meaningless once
   the sweep sees `7b2ee0de…`.
 
+- 2026-11-16: B6 sync retirement done. `["cwasync"] = true` added to
+  `plugins_disabled` beside the existing `["kosync"] = true`, so both legacy
+  sync paths are off at the plugin level rather than merely configured inert.
+  Validated with `luac5.1 -p` before writing and read back after. Both settings
+  blocks stay in place as the rollback path; `["cwasync"]` still holds the CWA
+  admin password in plaintext, which is now inert but should be rotated.
+
+- 2026-11-16: seeding outcome. The statistics database kept all 86 rows through
+  a KOReader start (73 zero-read-time), and the next sweep reported
+  "77 books, 0 reading events… 3 books need to be opened and synced once" — so
+  the on-device view finally reflects the real library instead of 4-7 books.
+
+  Remaining unmatched: `2001`, `Choque de reyes`, `Tormenta de espadas`,
+  `Festín de cuervos`, `Halo Silentium`. The first four exist in the library but
+  are byte-different, so they can never match by hash. They also **cannot be
+  linked through the API** while discovered from statistics:
+  `isLinkableUnmatchedBook` requires `source === 'file' | 'current_file'` and
+  `metadataAmbiguous === false`, and seeded candidates carry
+  `source = 'statistics'`. Opening each once converts the source to `file` and
+  makes them linkable. `Halo Silentium` is not in the library at all.
+
+  `KOReader Quickstart Guide` and the `Summary of logs/ccdb …html` entry were
+  dismissed (200, both removed).
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
