@@ -340,6 +340,29 @@ mount assertion, and a library-integrity spot check.
   rows, events unchanged at 1112, no duplicate md5 left, `integrity_check` ok,
   written with KOReader closed and read back.
 
+- 2026-11-16: `Halo Silentium` was never "not in the library" — it is book 52,
+  titled **Silentium** (Greg Bear, series `Halo - Forerunner` #3). The earlier
+  title search only looked for "Halo" in `book_metadata.title`, where it appears
+  only in the series name. Corrected.
+
+  The device orphan (hash `8aa582c4`, 131s from a pre-conversion test copy) was
+  deleted with its 5 page events: 77 rows, 1108 events, integrity ok. Silentium
+  was then downloaded through the catalog, which registered `e905f83f` for file
+  157 in `book_file_hash_history` and wrote the plugin state entry with a path.
+
+  Note for later: the plugin's delivery honours its series naming pattern, so
+  the file landed at
+  `/mnt/us/documents/Calibre/Series/Halo - Forerunner/03.00 - Silentium.epub`,
+  not beside the library's `Silentium - Greg Bear.epub`. Hashing still matches,
+  but the `/documents/Calibre/<server filename>` convergence used by
+  `publish.py --kindle` does not hold for plugin deliveries with that pattern
+  enabled.
+
+  The five leftover unmatched rows (the four removed books plus Halo) refused
+  the API's dismiss-all, which returned `count: 0` for them, so they were
+  deleted straight from `koreader_unmatched_books` after the plugin's own
+  `unmatched` state was cleared. Queue now empty.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
