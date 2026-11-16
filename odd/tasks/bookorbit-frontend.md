@@ -363,6 +363,18 @@ mount assertion, and a library-integrity spot check.
   deleted straight from `koreader_unmatched_books` after the plugin's own
   `unmatched` state was cleared. Queue now empty.
 
+- 2026-11-16: delivery naming pattern fixed. It was
+  `<Series/{series}/|Standalone/{authors:first} - |Standalone/><{seriesIndex:fixed2} - >{title}`,
+  i.e. every download lands in `Series/<series>/` or `Standalone/`, which breaks
+  the flat `<Title - Author>.epub` convention the other 76 files use and that
+  `publish.py --kindle` and the KOReader OPDS catalog both depend on. Set to
+  `{title} - {authors}` at user level via
+  `PUT /api/v1/koreader/file-naming-pattern`.
+
+  The mis-placed `Series/Halo - Forerunner/03.00 - Silentium.epub` was deleted
+  along with the empty `Series` tree, and the book is to be re-downloaded so the
+  plugin records the flat path itself. Device back to 76 files until then.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
