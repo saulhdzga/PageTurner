@@ -272,6 +272,23 @@ mount assertion, and a library-integrity spot check.
   `KOReader Quickstart Guide` and the `Summary of logs/ccdb …html` entry were
   dismissed (200, both removed).
 
+- 2026-11-16: the four byte-different, never-opened books were removed from the
+  device rather than opened and linked: `2001`, `Choque de reyes`,
+  `Tormenta de espadas`, `Festín de cuervos`. All four had no `.sdr` sidecar and
+  zero read time, so there was no position or highlight to orphan, and removal
+  lets them be re-downloaded from BookOrbit with the library's exact bytes —
+  which buys full position sync instead of the percentage-only deal a manual
+  link gives.
+
+  Their seeded statistics rows were deleted with them (86 → 82 rows,
+  `integrity_check` ok) so the old hashes cannot linger as permanent unmatched
+  entries. Their review entries were dismissed (200 each). Device count went
+  80 → 76 EPUBs. `Halo Silentium` was deliberately kept: 131s and 4 pages of
+  real reading, no sidecar, and no library counterpart to re-download from.
+
+  Rule recorded: no `.sdr` → remove and re-download; `.sdr` present → never
+  remove, open-and-link instead.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
