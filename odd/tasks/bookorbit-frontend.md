@@ -306,6 +306,28 @@ mount assertion, and a library-integrity spot check.
   (`e885a82a`, `c2f8c370`, `cbc4c6af`). Artemisa's true hash `7b2ee0de` is
   present and matched separately, so those links are now dead weight.
 
+- 2026-11-16: loose ends closed.
+  `statistics.sqlite3`: Artemisa's stale row 5 was re-pointed to the real hash
+  `7b2ee0de` (keeping its 188 min and its `page_stat_data` ids), the empty
+  duplicate row 20 was deleted, and the three junk rows (Quickstart, both
+  `Summary of logs` dumps) were deleted with their 7 page events. 84 -> 80 rows,
+  1119 -> 1112 events, `integrity_check` ok, written with KOReader closed and
+  read back.
+
+  Hash links: only `c2f8c370` (Juego de tronos) and `cbc4c6af` (Daemon) remain.
+  Both are **load-bearing**, not leftovers — their device bytes match no library
+  file, so the link is the only binding they have. `e885a82a` (Artemisa) was
+  deleted, and its stale block removed from the plugin state, because the real
+  hash now carries the identity.
+
+  Unmatched queue is empty; `Halo Silentium` dismissed (its file is gone and the
+  book is not in the library, so its 131 min has nowhere to go).
+
+  Still outstanding, deliberately: `1a7ea9e5f1` is shared by a Freedom® row and
+  Hijos de Dune, and `4e74ce0c9a` appears twice for Freedom. The first can
+  misattribute Freedom's reading time to Hijos and needs a per-row merge
+  decision.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.
