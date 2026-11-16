@@ -286,6 +286,19 @@ mount assertion, and a library-integrity spot check.
   so books never opened by KOReader cannot appear as on-device regardless of
   what is physically there.
 
+  Mechanism confirmed in the plugin source: `CatalogUtil` bounds the not-on-device
+  walk to `NOT_ON_DEVICE_SCAN_PAGES = 5` pages of 100 and caps ids at 200, and
+  the filter itself is `self:isOnDevice(book)`, which resolves through
+  `matchedFileMaps()` — matched books with a stored local path. Nothing in the
+  catalog path lists the filesystem, so adding files to the device cannot move
+  that number; only fingerprinting them can.
+
+  Verified independently: KOReader's partial MD5 can be reproduced from inside
+  the MTP container with `dd` at offsets `0, 1024, 4096, 16384, …` (1024-byte
+  reads). The Quickstart file reproduces `f57f1d89…` and Artemisa reproduces
+  `7b2ee0de…`, the server's library hash — so true digests are obtainable
+  without transferring whole books.
+
 ## Next step
 
 B6: add a second KOReader catalog entry, install the BookOrbit plugin, retire
