@@ -30,10 +30,10 @@ import dev.pageturner.core.ProgressEntry;
  * thing on screen when the Kindle is asleep or CWA is unreachable, which is
  * exactly when a reader is most likely to open it.
  *
- * <p>The file name is a hash of the CWA address and user, so pointing the app at
- * another library selects another file. Nothing secret is stored: no password,
- * no access token, and the hash is derived from the two identifying values, not
- * the credentials.
+ * <p>The file name is a hash of the backend, its address, and its user, so
+ * pointing the app at another library selects another file. Nothing secret is
+ * stored: no password, no access token, and the hash is derived from the
+ * identifying values, not the credentials.
  */
 final class LibraryCache {
 
@@ -80,6 +80,25 @@ final class LibraryCache {
     /** File-name-safe identity for one CWA account. */
     static String key(String url, String user) {
         return sha256((url == null ? "" : url.trim())
+                + "\n" + (user == null ? "" : user.trim()));
+    }
+
+    /**
+     * File-name-safe identity for one account on one backend.
+     *
+     * <p>The backend is part of the hash because the same host can serve both
+     * catalogues, and a snapshot built from one of them is not a stale copy of
+     * the other. CWA deliberately keeps the two-argument key above, so caches
+     * written before the backend preference existed are still found — reading
+     * an old entry as CWA is the only sensible interpretation of it.
+     */
+    static String key(String backend, String url, String user) {
+        String name = backend == null ? "" : backend.trim();
+        if (name.isEmpty() || "cwa".equalsIgnoreCase(name)) {
+            return key(url, user);
+        }
+        return sha256(name + "\n"
+                + (url == null ? "" : url.trim())
                 + "\n" + (user == null ? "" : user.trim()));
     }
 

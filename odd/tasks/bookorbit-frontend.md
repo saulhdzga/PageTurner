@@ -374,6 +374,24 @@ mount assertion, and a library-integrity spot check.
   along with the empty `Series` tree, and the book is to be re-downloaded so the
   plugin records the flat path itself. Device back to 76 files until then.
 
+- 2026-11-16: B7 implemented. New `BookOrbitClient` (OPDS catalogue + per-book
+  `canonicalPercentage`) is additive and unused until configured; the app gained
+  a `backend` preference (`cwa` default, `bookorbit`) with its own URL, OPDS
+  credentials and API key, and `LibraryActivity` maps BookOrbit books onto
+  `CwaBook` so every downstream consumer is untouched. Series comes from the
+  catalogue's sort-link title instead of `/ingest/meta`, and progress is fetched
+  per device book with 6 threads, a 200-book cap and a 60 s budget, failures
+  degrading to "no position".
+
+  `LibraryCache.key()` folds the backend into the hash only for BookOrbit, so
+  existing CWA caches and `ReadAlongActivity` keep resolving unchanged.
+
+  Caveat carried forward: `ProgressEntry.percent` is an Integer, so 0.09 %
+  renders as 0 % — the same lossiness the CWA path already had, not a
+  regression, but the shelf hides anything under 0.5 %.
+
+  Build: `tools/build.sh assembleDebug` green, APK at `build/PageTurner-debug.apk`.
+
   Re-delivering the library was rejected as the fix: KOReader's
   `statistics.sqlite3` keys books by `md5`, so replacing a file orphans that
   book's reading history — destroying the data the sync exists to move.

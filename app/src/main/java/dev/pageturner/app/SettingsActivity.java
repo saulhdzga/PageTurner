@@ -55,6 +55,14 @@ public class SettingsActivity extends Activity {
     private static final String KEY_CWA_PASS = "cwa_pass";
     private static final String KEY_CF_ID = "cf_access_id";
     private static final String KEY_CF_SECRET = "cf_access_secret";
+    /** Which catalogue and progress source the library reads. */
+    private static final String KEY_BACKEND = "backend";
+    private static final String KEY_BOOKORBIT_URL = "bookorbit_url";
+    private static final String KEY_BOOKORBIT_USER = "bookorbit_user";
+    private static final String KEY_BOOKORBIT_PASS = "bookorbit_pass";
+    private static final String KEY_BOOKORBIT_API_KEY = "bookorbit_api_key";
+    private static final String BACKEND_CWA = "cwa";
+    private static final String BACKEND_BOOKORBIT = "bookorbit";
 
     /** Long enough for a Wi-Fi round trip, short enough not to feel hung. */
     private static final int SCAN_WINDOW_MS = 1200;
@@ -64,6 +72,7 @@ public class SettingsActivity extends Activity {
 
     private SharedPreferences prefs;
     private boolean padVertical;
+    private String backend = BACKEND_CWA;
 
     private TextView addressValue;
     private TextView scanStatus;
@@ -74,6 +83,8 @@ public class SettingsActivity extends Activity {
     private Button forgetButton;
     private TextView horizontalCell;
     private TextView verticalCell;
+    private TextView backendCwaCell;
+    private TextView backendBookOrbitCell;
 
     private LinearLayout shotsList;
     private TextView shotsStatus;
@@ -88,10 +99,13 @@ public class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
+        backend = BACKEND_BOOKORBIT.equals(prefs.getString(KEY_BACKEND, BACKEND_CWA))
+                ? BACKEND_BOOKORBIT : BACKEND_CWA;
         setContentView(buildUi());
         refreshAddress();
         refreshPairing();
         refreshAxis();
+        refreshBackend();
         loadShots();
     }
 
@@ -134,6 +148,9 @@ public class SettingsActivity extends Activity {
 
         root.addView(sectionLabel("Calibre (CWA)", pad));
         root.addView(cwaCard(pad));
+
+        root.addView(sectionLabel("BookOrbit", pad));
+        root.addView(bookOrbitCard(pad));
 
         root.addView(sectionLabel("Screenshots", pad));
         root.addView(shotsCard(pad));
@@ -470,11 +487,15 @@ public class SettingsActivity extends Activity {
     }
 
     private TextView axisCell(String text, boolean vertical) {
+        return choiceCell(text, () -> setAxis(vertical));
+    }
+
+    private TextView choiceCell(String text, Runnable onTap) {
         TextView cell = Ui.title(this, text);
         cell.setGravity(Gravity.CENTER);
         cell.setClickable(true);
         cell.setFocusable(true);
-        cell.setOnClickListener(v -> setAxis(vertical));
+        cell.setOnClickListener(v -> onTap.run());
         return cell;
     }
 
@@ -518,6 +539,57 @@ public class SettingsActivity extends Activity {
         hint.setPadding(0, Ui.dp(this, 8), 0, 0);
         card.addView(hint);
         return card;
+    }
+
+    // ------------------------------------------------------------ bookorbit
+
+    private View bookOrbitCard(int pad) {
+        LinearLayout card = card(pad);
+        card.addView(Ui.micro(this, "BACKEND"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.topMargin = Ui.dp(this, 8);
+        card.addView(row, rowParams);
+
+        backendCwaCell = choiceCell("CWA", () -> setBackend(BACKEND_CWA));
+        backendBookOrbitCell = choiceCell("BookOrbit", () -> setBackend(BACKEND_BOOKORBIT));
+        row.addView(backendCwaCell, new LinearLayout.LayoutParams(0, Ui.dp(this, 52), 1f));
+        LinearLayout.LayoutParams orbitParams = new LinearLayout.LayoutParams(
+                0, Ui.dp(this, 52), 1f);
+        orbitParams.leftMargin = Ui.dp(this, Ui.GAP);
+        row.addView(backendBookOrbitCell, orbitParams);
+
+        prefField(card, "URL", "https://books.example.dev", KEY_BOOKORBIT_URL, false, true);
+        prefField(card, "OPDS user", "username", KEY_BOOKORBIT_USER, false, true);
+        prefField(card, "OPDS password", "password", KEY_BOOKORBIT_PASS, true, false);
+        prefField(card, "API key", "koreader api key", KEY_BOOKORBIT_API_KEY, true, false);
+
+        TextView hint = Ui.micro(this,
+                "Only used when the backend above is BookOrbit: the OPDS account reads "
+                        + "the catalogue, the API key reads reading progress.");
+        hint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        card.addView(hint);
+        return card;
+    }
+
+    private void setBackend(String value) {
+        if (backend.equals(value)) {
+            return;
+        }
+        backend = value;
+        prefs.edit().putString(KEY_BACKEND, backend).apply();
+        refreshBackend();
+    }
+
+    private void refreshBackend() {
+        if (backendCwaCell == null || backendBookOrbitCell == null) {
+            return;
+        }
+        styleChoice(backendCwaCell, BACKEND_CWA.equals(backend));
+        styleChoice(backendBookOrbitCell, !BACKEND_CWA.equals(backend));
     }
 
     // ----------------------------------------------------------- screenshots

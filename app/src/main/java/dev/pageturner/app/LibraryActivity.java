@@ -68,6 +68,18 @@ public class LibraryActivity extends Activity {
     private static final String KEY_CWA_PASS = "cwa_pass";
     private static final String KEY_CF_ID = "cf_access_id";
     private static final String KEY_CF_SECRET = "cf_access_secret";
+    /** Catalogue/progress backend: {@code cwa} (default) or {@code bookorbit}. */
+    private static final String KEY_BACKEND = "backend";
+    private static final String KEY_BOOKORBIT_URL = "bookorbit_url";
+    private static final String KEY_BOOKORBIT_USER = "bookorbit_user";
+    private static final String KEY_BOOKORBIT_PASS = "bookorbit_pass";
+    private static final String KEY_BOOKORBIT_API_KEY = "bookorbit_api_key";
+    private static final String BACKEND_BOOKORBIT = "bookorbit";
+    /** BookOrbit has one progress call per book, so the walk is bounded twice. */
+    private static final int PROGRESS_THREADS = 6;
+    private static final int PROGRESS_MAX_BOOKS = 200;
+    /** Wall-clock ceiling for the progress walk; unfinished books count as unread. */
+    private static final int PROGRESS_BUDGET_SECONDS = 60;
     private static final String KEY_SHOW_PATHS = "library_show_paths";
     private static final String KEY_GRID = "library_grid";
     private static final String KEY_SORT = "library_sort";
@@ -898,8 +910,20 @@ public class LibraryActivity extends Activity {
     // --------------------------------------------------------------- data
 
     private String cacheKey() {
+        if (isBookOrbit()) {
+            return LibraryCache.key(BACKEND_BOOKORBIT,
+                    prefs.getString(KEY_BOOKORBIT_URL, ""),
+                    prefs.getString(KEY_BOOKORBIT_USER, ""));
+        }
+        // The two-argument key is what every cache written before the backend
+        // preference existed already uses, so CWA keeps finding its own file.
         return LibraryCache.key(prefs.getString(KEY_CWA_URL, ""),
                 prefs.getString(KEY_CWA_USER, ""));
+    }
+
+    private boolean isBookOrbit() {
+        String value = prefs.getString(KEY_BACKEND, "");
+        return value != null && BACKEND_BOOKORBIT.equalsIgnoreCase(value.trim());
     }
 
     /**
@@ -1018,6 +1042,11 @@ public class LibraryActivity extends Activity {
         final String cwaPass = prefs.getString(KEY_CWA_PASS, "");
         final String cfId = prefs.getString(KEY_CF_ID, "");
         final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
+        final boolean bookOrbit = isBookOrbit();
+        final String orbitUrl = prefs.getString(KEY_BOOKORBIT_URL, "");
+        final String orbitUser = prefs.getString(KEY_BOOKORBIT_USER, "");
+        final String orbitPass = prefs.getString(KEY_BOOKORBIT_PASS, "");
+        final String orbitKey = prefs.getString(KEY_BOOKORBIT_API_KEY, "");
 
         Outcome out = new Outcome();
         List<BookEntry> books = null;
@@ -1034,25 +1063,45 @@ public class LibraryActivity extends Activity {
                 kindleError = e.getMessage();
             }
         }
-        // Progress authority is CWA's database (decision D1): the device
-        // sidecar is NOT consulted, and the two are never compared.
         java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
-        if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
-            try {
-                for (CwaClient.MetaEntry entry
-                        : CwaClient.fetchMeta(cwaUrl, cfId, cfSecret)) {
-                    meta.put(normalize(entry.title), entry);
+        // The BookOrbit entries are kept as fetched only long enough to read the
+        // series and the book id; every consumer downstream takes CwaBook.
+        List<BookOrbitClient.Book> orbitBooks = null;
+        java.util.Map<String, Integer> orbitIds = new java.util.HashMap<>();
+        if (bookOrbit) {
+            if (!orbitUrl.isEmpty()) {
+                try {
+                    orbitBooks = BookOrbitClient.fetchCatalog(orbitUrl, orbitUser, orbitPass);
+                    catalogue = new ArrayList<>(orbitBooks.size());
+                    for (BookOrbitClient.Book book : orbitBooks) {
+                        catalogue.add(new CwaClient.CwaBook(book.title, book.author,
+                                book.acquisitionHref, book.coverHref, book.updated));
+                        orbitIds.put(normalize(book.title), book.bookId);
+                    }
+                } catch (Exception e) {
+                    out.catalogError = e.getMessage();
                 }
-            } catch (Exception ignored) {
-                // Meta is an enhancement: without it, sorting falls back to
-                // OPDS fields and the series option simply does nothing.
             }
-        }
-        if (!cwaUrl.isEmpty()) {
-            try {
-                catalogue = CwaClient.fetchCatalog(cwaUrl, cwaUser, cwaPass);
-            } catch (Exception e) {
-                out.catalogError = e.getMessage();
+        } else {
+            // Progress authority is CWA's database (decision D1): the device
+            // sidecar is NOT consulted, and the two are never compared.
+            if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
+                try {
+                    for (CwaClient.MetaEntry entry
+                            : CwaClient.fetchMeta(cwaUrl, cfId, cfSecret)) {
+                        meta.put(normalize(entry.title), entry);
+                    }
+                } catch (Exception ignored) {
+                    // Meta is an enhancement: without it, sorting falls back to
+                    // OPDS fields and the series option simply does nothing.
+                }
+            }
+            if (!cwaUrl.isEmpty()) {
+                try {
+                    catalogue = CwaClient.fetchCatalog(cwaUrl, cwaUser, cwaPass);
+                } catch (Exception e) {
+                    out.catalogError = e.getMessage();
+                }
             }
         }
 
@@ -1085,6 +1134,26 @@ public class LibraryActivity extends Activity {
             }
         }
 
+        if (orbitBooks != null) {
+            // BookOrbit needs no second call for series: the OPDS entry carries
+            // it. Positions do cost one request per book, so only the books the
+            // device actually has are asked for.
+            java.util.Map<Integer, Integer> positions = books == null
+                    ? new java.util.HashMap<>()
+                    : fetchOrbitPositions(books, catalogue, orbitIds, orbitUrl, orbitKey);
+            for (BookOrbitClient.Book book : orbitBooks) {
+                Integer position = positions.get(orbitIds.get(normalize(book.title)));
+                meta.put(normalize(book.title), new CwaClient.MetaEntry(
+                        book.title,
+                        book.author,
+                        book.series,
+                        "",
+                        book.seriesIndex == null ? 0 : book.seriesIndex,
+                        position,
+                        null));
+            }
+        }
+
         StringBuilder note = new StringBuilder();
         if (deviceAnswered) {
             note.append(books.size()).append(" on device");
@@ -1093,7 +1162,7 @@ public class LibraryActivity extends Activity {
         }
         // Only surface this when it is actionable: series sorting needs the
         // metadata, so silently missing it would look like a broken sort.
-        if (meta.isEmpty() && catalogue != null
+        if (meta.isEmpty() && catalogue != null && !bookOrbit
                 && cfId != null && !cfId.isEmpty()) {
             note.append(" \u00B7 no series metadata");
         }
@@ -1102,13 +1171,14 @@ public class LibraryActivity extends Activity {
         } else if (out.catalogError != null) {
             note.append(" \u00B7 catalogue unavailable: ").append(out.catalogError);
         } else {
-            note.append(" \u00B7 CWA not configured");
+            note.append(bookOrbit
+                    ? " \u00B7 BookOrbit not configured" : " \u00B7 CWA not configured");
         }
         if (kindleError != null && catalogue == null) {
             note.append(" (").append(kindleError).append(")");
         }
 
-        // Build the reading list from CWA positions only.
+        // Build the reading list from the backend's positions only.
         List<dev.pageturner.core.ProgressEntry> progress = null;
         if (books != null && catalogue != null) {
             progress = new ArrayList<>();
@@ -1133,6 +1203,84 @@ public class LibraryActivity extends Activity {
         out.note = note.toString();
         out.state = LibraryCache.create(books, catalogue, missing, progress, meta);
         return out;
+    }
+
+    /**
+     * Reading progress for the books the device has, one request per book.
+     *
+     * <p>BookOrbit publishes KOReader positions one book at a time, with no bulk
+     * endpoint, so this is the expensive part of a refresh. Three things keep it
+     * bounded: only books that resolved to a catalogue entry are asked for, at
+     * most {@link #PROGRESS_MAX_BOOKS} of them, and a fixed pool of
+     * {@link #PROGRESS_THREADS} means a full device is a handful of round trips
+     * rather than a hundred serialised ones.
+     *
+     * @return rounded percentages keyed by BookOrbit book id; a book that fails
+     *     or does not answer within the budget is simply absent
+     */
+    private static java.util.Map<Integer, Integer> fetchOrbitPositions(
+            List<BookEntry> books, List<CwaClient.CwaBook> catalogue,
+            java.util.Map<String, Integer> bookIds, String url, String apiKey) {
+        java.util.Map<Integer, Integer> positions = new java.util.HashMap<>();
+        if (books == null || catalogue == null || catalogue.isEmpty() || bookIds.isEmpty()) {
+            return positions;
+        }
+
+        java.util.Set<Integer> wanted = new java.util.LinkedHashSet<>();
+        for (BookEntry deviceBook : books) {
+            CwaClient.CwaBook match = bestMatch(deviceBook, catalogue);
+            Integer id = match == null ? null : bookIds.get(normalize(match.title));
+            if (id != null) {
+                wanted.add(id);
+            }
+            if (wanted.size() >= PROGRESS_MAX_BOOKS) {
+                break;
+            }
+        }
+        if (wanted.isEmpty()) {
+            return positions;
+        }
+
+        List<Integer> ordered = new ArrayList<>(wanted);
+        List<java.util.concurrent.Callable<Double>> tasks = new ArrayList<>(ordered.size());
+        for (final Integer id : ordered) {
+            tasks.add(() -> {
+                try {
+                    return BookOrbitClient.fetchProgress(url, apiKey, id);
+                } catch (Exception e) {
+                    // One unreadable book must not cost the whole refresh.
+                    return null;
+                }
+            });
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(PROGRESS_THREADS);
+        List<java.util.concurrent.Future<Double>> futures;
+        try {
+            futures = pool.invokeAll(tasks, PROGRESS_BUDGET_SECONDS,
+                    java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return positions;
+        } finally {
+            pool.shutdownNow();
+        }
+
+        for (int i = 0; i < ordered.size(); i++) {
+            Double percent;
+            try {
+                percent = futures.get(i).get();
+            } catch (Exception e) {
+                // Cancelled by the budget, or the task itself blew up.
+                continue;
+            }
+            if (percent != null) {
+                // BookOrbit already reports percent of the book, so this is a
+                // unit-preserving conversion, not a rescale.
+                positions.put(ordered.get(i), Integer.valueOf((int) Math.round(percent)));
+            }
+        }
+        return positions;
     }
 
     /** The result of one fetch, kept separate from what is currently rendered. */
