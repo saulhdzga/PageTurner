@@ -240,6 +240,29 @@ mount assertion, and a library-integrity spot check.
   rating, reading time and progress-as-percentage sync; highlights and exact
   positions do not.
 
+- 2026-11-16: first sweep after the links: 9 books matched, 1085 reading events
+  uploaded (`koreader_page_stats` 8 -> 1091, mostly Daemon at 1079). Artemisa's
+  status reached the server as `read`, which is the part that worked.
+
+  The position did not, and the data says why: `koreader_device_progress` for
+  Artemisa (file 25) holds `percentage = 0.002079`, `progress = ''` and
+  `sync_timestamp` from late October — a stale value with no locator, not a
+  100% finish. Books whose bytes match (Hijos de Dune, file 151) carry a real
+  xpointer and `chapter_index = 6`. So a linked different-bytes copy moves
+  status but not place, exactly as documented.
+
+  "On device" is narrower than "matched": `matchedFileMaps()` needs a stored
+  local path, and a match resolved from a link rather than from a scan candidate
+  has no `file`, so it never appears in that list. Matched-book count and
+  on-device count are therefore different numbers by design.
+
+- 2026-11-16: device-side ceiling confirmed. 80 EPUBs on the device, 80 `.sdr`
+  sidecars (28 directories), but KOReader's own message is "4 books need to be
+  opened and synced once", and the sweep's candidate list comes only from
+  `statistics.sqlite3` (13 rows) and read history. There is no filesystem walk,
+  so books never opened by KOReader cannot appear as on-device regardless of
+  what is physically there.
+
 ## Next step
 
 B6: add a second KOReader catalog entry, install the BookOrbit plugin, retire
