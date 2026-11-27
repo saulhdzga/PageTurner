@@ -21,4 +21,6 @@ ssh lab 'cd ~/docker/calibre-web-automated && docker compose up -d cwa-ingest-ap
 ```
 
 The ingest route is authenticated by a Cloudflare Access service token scoped to
-`books.saulhdz.dev/ingest`; `/login` and `/upload` remain unpublished.
+`books.saulhdz.dev/ingest`. The CWA web UI is published separately at
+`https://calibre.saulhdz.dev`, protected by Cloudflare Access with the owner's
+email; it is not served from the device/API host.

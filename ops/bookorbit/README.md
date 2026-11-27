@@ -70,29 +70,37 @@ ssh lab 'find ~/docker/calibre-web-automated/calibre-library -newermt "-2 hours"
 
 ## Public edge
 
-BookOrbit is reachable on the existing hostname, `https://books.saulhdz.dev`,
-under two path prefixes only:
+The device/API host remains `https://books.saulhdz.dev`. It exposes only the
+paths the Kindle, the Android app, and the reader plugins use:
 
 ```
 /api/v1/opds*      → bookorbit-app:3000
 /api/v1/koreader*  → bookorbit-app:3000
+/opds*             → calibre-web-automated:8083
+/kosync*           → calibre-web-automated:8083
+/ingest*           → cwa-ingest-api:8081 (Cloudflare Access service token)
+/shots*            → cwa-shots-api:8082
 ```
 
-`/`, the web UI and `/api/v1/health` return 404. The admin surface stays on the
-LAN and tailnet, mirroring how CWA publishes only `/opds` and `/kosync`.
+`/` and every other path on that hostname return 404.
 
-This reuses the existing tunnel and certificate, so there is no new DNS record
-and no new ingress rule. The stack joins `calibre-web-automated_default` so
-caddy can resolve `bookorbit-app`; without that network it answers 502.
+The web frontends use separate hostnames through the same tunnel and Caddy
+container:
 
-Two consequences worth keeping in mind:
+```
+https://orbit.saulhdz.dev    → bookorbit-app:3000       (Cloudflare Access)
+https://calibre.saulhdz.dev  → calibre-web-automated:8083 (Cloudflare Access)
+```
 
-- Caddy evaluates path routes on one site block. CWA's paths and BookOrbit's
-  `/api/v1/*` paths do not collide today; a future route has to be checked
-  against both apps.
-- `APP_URL` deliberately stays on the tailnet address. It drives email links and
-  Kobo endpoints, and the Kobo endpoints are not published, so pointing it at
-  the public host would advertise URLs that 404.
+Both frontend hostnames require the owner's email through Cloudflare Access.
+They use separate hostnames rather than subpaths because both applications
+generate root-relative assets and cookies. The stack joins
+`calibre-web-automated_default` so Caddy can resolve `bookorbit-app`; without
+that network it answers 502.
+
+`APP_URL` deliberately stays on the tailnet address. It drives email links and
+Kobo endpoints, and the Kobo endpoints are not published. The public BookOrbit
+UI is served at `orbit.saulhdz.dev`; its rendered assets are root-relative.
 
 **Access logging is enabled on the `:8080` site** (backup:
 `Caddyfile.bak-20261116-accesslog`). Without it caddy logs only lifecycle
