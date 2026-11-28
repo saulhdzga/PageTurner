@@ -63,7 +63,7 @@ Out of scope unless separately authorized:
 | K1 | Resolve the rebase conflicts by porting current `master` versions of `KindleClient`, `KindleStatus`, `PageMatcher`, and `Protocol`; retain the other four existing Kotlin ports. | delegated writer | `a5bf17b`; lab build green; assessment medium/under_budget |
 | K2 | Port the remaining current core classes: `OpdsLinks`, `PassageLocator`, `Reanchor`, `Resume`, `ResumeLocator`, and `UdpAuth`. | delegated writer | `870dd78`; lab build green; independent verification PASS; assessment medium/under_budget |
 | K3 | Update `tools/test-core.sh` for Kotlin compilation while keeping the five Java harnesses unchanged as interoperability contracts; add missing focused checks. | delegated writer | `b448143`, `6a79060`; six harnesses PASS; both reviews approved/burned |
-| K4 | Run local core checks when tooling permits; obtain authorization for the lab Android build and run `tools/build.sh assembleDebug`. | fresh verification worker | Six harnesses PASS; final `assembleDebug` green in 1m39s |
+| K4 | Run local core checks when tooling permits; obtain authorization for the lab Android build and run `tools/build.sh assembleDebug`. | fresh verification worker | Six harnesses PASS; final `assembleDebug` green in 1m39s; Android 11 emulator smoke PASS |
 | K5 | Review the final diff, record exact verification results, and report the next merge/delivery decision. | inline verification | Complete; two native reviews approved/burned; delivery decision pending |
 
 ## Acceptance criteria
@@ -149,5 +149,11 @@ see the kotlin rewrite to it fully compleeting
   1m39s. All 13 core classes are Kotlin, all six core harnesses pass, both native
   review authorities are burned, and the feature is complete on
   `feat/kotlin-core`.
+- 2026-11-28: Runtime smoke test used the existing lab `android-container`
+  (`budtmo/docker-android:emulator_11.0`) and AVD `samsung_galaxy_s10_11.0` on
+  Android 11. The APK installed successfully, cold launch completed in 1.642s,
+  `MainActivity`, `SettingsActivity`, `LibraryActivity`, and `ReadAlongActivity`
+  all resumed, the app process remained alive, and no fatal/crash log entries
+  were observed. The emulator was left running on `MainActivity`.
 - Next step: user decision on merge/push/PR. Neither merge nor delivery is
   authorized by the refactor request.
