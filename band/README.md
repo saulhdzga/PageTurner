@@ -11,7 +11,7 @@ it as a UDP packet.
 
 ## What does NOT work
 
-- **Gadgetbridge** — verified against `DeviceType.java` in master: the enum stops
+- **Gadgetbridge** — verified against `DeviceType.java` on main: the enum stops
   at `MIBAND9PRO`. There is no `MIBAND10`.
 - **Custom firmware / apps on the band** — Xiaomi publishes no SDK for the Smart
   Band line and the firmware is signed. Watch faces (`.bin`) are display
