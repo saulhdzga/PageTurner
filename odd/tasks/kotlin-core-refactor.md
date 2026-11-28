@@ -60,11 +60,11 @@ Out of scope unless separately authorized:
 
 | ID | Task | Route | Evidence |
 | --- | --- | --- | --- |
-| K1 | Resolve the rebase conflicts by porting current `master` versions of `KindleClient`, `KindleStatus`, `PageMatcher`, and `Protocol`; retain the other four existing Kotlin ports. | delegated writer | `a5bf17b`; lab build green; assessment medium/under_budget |
-| K2 | Port the remaining current core classes: `OpdsLinks`, `PassageLocator`, `Reanchor`, `Resume`, `ResumeLocator`, and `UdpAuth`. | delegated writer | `870dd78`; lab build green; independent verification PASS; assessment medium/under_budget |
-| K3 | Update `tools/test-core.sh` for Kotlin compilation while keeping the five Java harnesses unchanged as interoperability contracts; add missing focused checks. | delegated writer | `b448143`, `6a79060`; six harnesses PASS; both reviews approved/burned |
-| K4 | Run local core checks when tooling permits; obtain authorization for the lab Android build and run `tools/build.sh assembleDebug`. | fresh verification worker | Six harnesses PASS; final `assembleDebug` green in 1m39s; Android 11 emulator smoke PASS |
-| K5 | Review the final diff, record exact verification results, and report the next merge/delivery decision. | inline verification | Complete; two native reviews approved/burned; delivery decision pending |
+| K1 | Resolve the rebase conflicts by porting current `master` versions of `KindleClient`, `KindleStatus`, `PageMatcher`, and `Protocol`; retain the other four existing Kotlin ports. | delegated writer | `5ad456c`; lab build green; assessment medium/under_budget |
+| K2 | Port the remaining current core classes: `OpdsLinks`, `PassageLocator`, `Reanchor`, `Resume`, `ResumeLocator`, and `UdpAuth`. | delegated writer | `09ff111`; lab build green; independent verification PASS; assessment medium/under_budget |
+| K3 | Update `tools/test-core.sh` for Kotlin compilation while keeping the five Java harnesses unchanged as interoperability contracts; add missing focused checks. | delegated writer | `b62d9e6`, `82d055d`; six harnesses PASS; rebased reviews approved/burned |
+| K4 | Run local core checks when tooling permits; obtain authorization for the lab Android build and run `tools/build.sh assembleDebug`. | fresh verification worker | Six harnesses PASS; rebased `assembleDebug` green in 1m40s; Android 11 emulator smoke PASS |
+| K5 | Review the final diff, record exact verification results, and report the next merge/delivery decision. | inline verification | Complete; rebased K3/K3b reviews approved/burned; merge/push authorized |
 
 ## Acceptance criteria
 
@@ -91,8 +91,9 @@ functional verification, not strict TDD.
 
 Forecast: the full module migration naturally exceeds the advisory 400-line
 work-unit heuristic because it replaces 13 classes and preserves behavior.
-Default strategy: `ask-on-risk`. No merge, push, or PR is authorized yet, so no
-chain strategy or size exception is selected at this stage.
+Default strategy: `ask-on-risk`. Merge and push to `master` were explicitly
+authorized on 2026-11-28. PR creation and the separate `master` → `main` rename
+are not authorized yet.
 
 ## Log
 
@@ -155,5 +156,25 @@ see the kotlin rewrite to it fully compleeting
   `MainActivity`, `SettingsActivity`, `LibraryActivity`, and `ReadAlongActivity`
   all resumed, the app process remained alive, and no fatal/crash log entries
   were observed. The emulator was left running on `MainActivity`.
-- Next step: user decision on merge/push/PR. Neither merge nor delivery is
-  authorized by the refactor request.
+### L3 — user request
+
+ok, lets do it, and once we're ready, i prefer main over master nomenclature so add that to our task list
+
+### Rebase and delivery evidence
+
+- 2026-11-28: Fetched `origin/master` and rebased the six feature commits onto
+  `002a026` without conflicts. Rewritten work-unit hashes: K1 `5ad456c`, K2
+  `09ff111`, K3 `b62d9e6`, K3b `82d055d`.
+- 2026-11-28: Re-ran `tools/test-core.sh` (all six harnesses passed), lab
+  `assembleDebug` (green in 1m40s), and the Android 11 emulator smoke test
+  (Main, Settings, Library, and Read Along resumed; no current-process fatal
+  logs).
+- 2026-11-28: Re-assessed the rewritten commits. K1/K2 remained
+  medium/`under_budget`. K3 review lineage `review-f8006d7d981e51b9` and K3b
+  review lineage `review-3144f8066b5d783a` were both approved, acknowledged,
+  and burned.
+- 2026-11-28: Added `odd/tasks/main-branch-rename.md` as a separate follow-up;
+  the rename itself is not authorized yet.
+- Next step: fast-forward `master` to the rebased feature tip and push
+  `origin/master`, as authorized. Then report the separate `main` rename task
+  as pending a future go-ahead.
