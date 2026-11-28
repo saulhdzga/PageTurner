@@ -67,5 +67,6 @@ continue
   Fresh clone defaults to `main`; local `main` tracks `origin/main`;
   `origin/HEAD` resolves to `origin/main`; active worktrees are clean.
 - 2026-11-29: Independent delivery-risk verification found the two stale
-  read-along references; both were corrected. The rename is complete. Two
-  pre-existing prunable worktree entries remain untouched.
+  read-along references; both were corrected. The limited blocker recheck
+  passed with no new blockers. The rename is complete. Two pre-existing
+  prunable worktree entries remain untouched.
