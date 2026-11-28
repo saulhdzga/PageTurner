@@ -2,54 +2,75 @@
 #
 # Compile and run the pure read-along checks.
 #
-# The project has no JUnit, so this is a plain javac harness: it needs only the
-# JDK, no Gradle, no Android SDK and no device. A local javac is used when one
-# exists; otherwise the lab's build image (which has the JDK) compiles it, the
-# same way tools/build.sh moves the Android build off this ARM64 machine.
+# The core module is Kotlin. A local kotlinc/kotlin pair is used when available;
+# otherwise the lab's build image compiles the module through Gradle and then
+# compiles the unchanged Java harnesses against the resulting classes jar.
+# Kotlin's stdlib is supplied from the Gradle distribution for the remote path.
 
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_DIR"
 LAB="${LAB:-lab}"
 IMAGE="${IMAGE:-pageturner-build}"
 
-CORE="core/src/main/java/dev/pageturner/core"
-SOURCES=(
-    "$CORE/PageMatcher.java"
-    "$CORE/Protocol.java"
-    "$CORE/UdpAuth.java"
-    "$CORE/Reanchor.java"
-    "$CORE/Resume.java"
-    "$CORE/ResumeLocator.java"
-    "$CORE/PassageLocator.java"
-    "tools/core-check/ReanchorCheck.java"
-    "tools/core-check/ResumeCheck.java"
-    "tools/core-check/ResumeLocatorCheck.java"
-    "tools/core-check/PassageCheck.java"
-    "tools/core-check/UdpAuthCheck.java"
+MAINS=(
+    ReanchorCheck
+    ResumeCheck
+    ResumeLocatorCheck
+    PassageCheck
+    UdpAuthCheck
+    KotlinCoreInteropCheck
 )
 
-if command -v javac >/dev/null 2>&1; then
-    OUT="$(mktemp -d)"
-    trap 'rm -rf "$OUT"' EXIT
-    javac -d "$OUT" "${SOURCES[@]}"
-    java -cp "$OUT" dev.pageturner.core.ReanchorCheck
-    java -cp "$OUT" dev.pageturner.core.ResumeCheck
-    java -cp "$OUT" dev.pageturner.core.ResumeLocatorCheck
-    java -cp "$OUT" dev.pageturner.core.PassageCheck
-    java -cp "$OUT" dev.pageturner.core.UdpAuthCheck
+cleanup_local() {
+    if [ -n "${LOCAL_OUT:-}" ] && [ -d "$LOCAL_OUT" ]; then
+        rm -rf "$LOCAL_OUT"
+    fi
+}
+
+cleanup_remote() {
+    if [ -n "${REMOTE_WORK:-}" ]; then
+        ssh "$LAB" "rm -rf '$REMOTE_WORK'" >/dev/null 2>&1 || true
+    fi
+}
+
+if command -v kotlinc >/dev/null 2>&1 \
+    && command -v kotlin >/dev/null 2>&1 \
+    && command -v javac >/dev/null 2>&1; then
+    LOCAL_OUT="$(mktemp -d)"
+    trap cleanup_local EXIT
+    mapfile -t SOURCES < <(find core/src/main/kotlin -type f -name '*.kt' -print)
+    kotlinc -jvm-target 17 "${SOURCES[@]}" -d "$LOCAL_OUT"
+    javac -cp "$LOCAL_OUT" -d "$LOCAL_OUT" tools/core-check/*.java
+    for main in "${MAINS[@]}"; do
+        kotlin -classpath "$LOCAL_OUT" "dev.pageturner.core.$main"
+    done
     exit 0
 fi
 
-REMOTE="$(ssh "$LAB" 'mktemp -d /tmp/pageturner-core-check.XXXXXX')"
-echo "==> no local javac; compiling on $LAB in $REMOTE"
-tar -C "$PROJECT_DIR" -cf - "${SOURCES[@]}" \
-    | ssh "$LAB" "tar -xf - -C '$REMOTE'"
-ssh "$LAB" "docker run --rm -v '$REMOTE':/src -w /src '$IMAGE' bash -lc '
-    rm -rf /tmp/core-check-out && mkdir -p /tmp/core-check-out &&
-    javac -d /tmp/core-check-out $CORE/PageMatcher.java $CORE/Protocol.java $CORE/UdpAuth.java $CORE/Reanchor.java $CORE/Resume.java $CORE/ResumeLocator.java $CORE/PassageLocator.java tools/core-check/ReanchorCheck.java tools/core-check/ResumeCheck.java tools/core-check/ResumeLocatorCheck.java tools/core-check/PassageCheck.java tools/core-check/UdpAuthCheck.java &&
-    java -cp /tmp/core-check-out dev.pageturner.core.ReanchorCheck &&
-    java -cp /tmp/core-check-out dev.pageturner.core.ResumeCheck &&
-    java -cp /tmp/core-check-out dev.pageturner.core.ResumeLocatorCheck &&
-    java -cp /tmp/core-check-out dev.pageturner.core.PassageCheck &&
-    java -cp /tmp/core-check-out dev.pageturner.core.UdpAuthCheck'"
+REMOTE_WORK="$(ssh "$LAB" 'mktemp -d /tmp/pageturner-core-check.XXXXXX')"
+trap cleanup_remote EXIT
+
+echo "==> no local Kotlin toolchain; compiling on $LAB in $REMOTE_WORK"
+tar -C "$PROJECT_DIR" -czf - \
+    --exclude=./build \
+    --exclude=./.gradle \
+    --exclude=./.git \
+    --exclude='*/build' \
+    . | ssh "$LAB" "tar -xzf - -C '$REMOTE_WORK'"
+
+ssh "$LAB" "docker run --rm -v '$REMOTE_WORK':/project -w /project '$IMAGE' bash -lc '
+    set -euo pipefail
+    gradle --no-daemon :core:bundleLibCompileToJarDebug
+
+    CORE=core/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar
+    STDLIB=\$(find /opt/gradle-*/lib -maxdepth 1 -name \"kotlin-stdlib-*.jar\" | head -1)
+    OUT=/tmp/core-check-out
+    rm -rf \"\$OUT\" && mkdir -p \"\$OUT\"
+
+    javac -cp \"\$CORE\" -d \"\$OUT\" tools/core-check/*.java
+    for main in ReanchorCheck ResumeCheck ResumeLocatorCheck PassageCheck UdpAuthCheck KotlinCoreInteropCheck; do
+        java -cp \"\$OUT:\$CORE:\$STDLIB\" dev.pageturner.core.\$main
+    done
+'"
