@@ -48,5 +48,6 @@ once we're ready, i prefer main over master nomenclature so add that to our task
 
 ### Status
 
-Task created on 2026-11-28. Execution is pending the Kotlin merge/push and a
-separate go-ahead for the branch rename.
+Task created on 2026-11-28. The Kotlin core refactor was merged and pushed at
+`009a68f`; this rename task is ready for a separate go-ahead. No rename has been
+performed.

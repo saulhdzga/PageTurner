@@ -175,6 +175,7 @@ ok, lets do it, and once we're ready, i prefer main over master nomenclature so 
   and burned.
 - 2026-11-28: Added `odd/tasks/main-branch-rename.md` as a separate follow-up;
   the rename itself is not authorized yet.
-- Next step: fast-forward `master` to the rebased feature tip and push
-  `origin/master`, as authorized. Then report the separate `main` rename task
-  as pending a future go-ahead.
+- 2026-11-28: Fast-forwarded `master` to `009a68f` and pushed
+  `origin/master`; local and remote default branches are synchronized.
+- Next step: the `master` → `main` rename is tracked in
+  `odd/tasks/main-branch-rename.md` and awaits a separate go-ahead.
