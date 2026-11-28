@@ -92,6 +92,19 @@ https://orbit.saulhdz.dev    → bookorbit-app:3000       (Cloudflare Access)
 https://calibre.saulhdz.dev  → calibre-web-automated:8083 (Cloudflare Access)
 ```
 
+On the home LAN, Caddy also serves port 80:
+
+```
+http://orbit.local    → bookorbit-app:3000
+http://calibre.local  → calibre-web-automated:8083
+```
+
+The `.local` names are published over mDNS by `ops/local-hostnames/local-mdns.sh`.
+macOS, iOS, and most Linux clients resolve them automatically; Linux hosts
+without `libnss-mdns` need it installed or a hosts-file fallback. Tailscale
+MagicDNS provides one machine name, not per-service names, so it is not used for
+these LAN aliases.
+
 Both frontend hostnames require the owner's email through Cloudflare Access.
 They use separate hostnames rather than subpaths because both applications
 generate root-relative assets and cookies. The stack joins
