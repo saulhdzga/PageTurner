@@ -53,12 +53,16 @@ REMOTE_WORK="$(ssh "$LAB" 'mktemp -d /tmp/pageturner-core-check.XXXXXX')"
 trap cleanup_remote EXIT
 
 echo "==> no local Kotlin toolchain; compiling on $LAB in $REMOTE_WORK"
-tar -C "$PROJECT_DIR" -czf - \
-    --exclude=./build \
-    --exclude=./.gradle \
-    --exclude=./.git \
-    --exclude='*/build' \
-    . | ssh "$LAB" "tar -xzf - -C '$REMOTE_WORK'"
+SYNC_PATHS=(
+    settings.gradle.kts
+    build.gradle.kts
+    gradle.properties
+    core/build.gradle.kts
+    core/src/main
+    tools/core-check
+)
+tar -C "$PROJECT_DIR" -czf - "${SYNC_PATHS[@]}" \
+    | ssh "$LAB" "tar -xzf - -C '$REMOTE_WORK'"
 
 ssh "$LAB" "docker run --rm -v '$REMOTE_WORK':/project -w /project '$IMAGE' bash -lc '
     set -euo pipefail
