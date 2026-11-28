@@ -1,7 +1,7 @@
 # Plan: read-along upgrades
 
 Accepted proposals, in execution order. One worktree per feature, one work-unit
-commit per task, merged to `master` only after its checks pass.
+commit per task, merged to `main` only after its checks pass.
 
 | # | Feature | Area | Depends on |
 |---|---|---|---|
@@ -25,7 +25,7 @@ good from bad without listening to it. 3 is the friction users actually feel.
 
 ## Working agreement for all of them
 
-- Worktree per feature, branch `feat/<name>`, base `master`.
+- Worktree per feature, branch `feat/<name>`, base `main`.
 - Android changes build with `tools/build.sh`; UI verified on the lab emulator
   (noVNC) before the phone.
 - Python changes test with `cd ops/audiobook && ./run.sh test`.

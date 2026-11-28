@@ -21,8 +21,8 @@ updating every repository-owned reference.
 | R1 | Audit repository docs, scripts, CI, OpenCode config, and worktree instructions for `master` references. | inline | Complete; only `band/README.md` required an active-reference update |
 | R2 | Create local `main` at the merged `master` tip and set its upstream to `origin/main`. | inline | Complete; local `main` tracks `origin/main` |
 | R3 | Rename the GitHub default branch and remote branch from `master` to `main`. | inline | Complete; GitHub default is `main`; remote `master` ref removed by rename |
-| R4 | Update repository-owned references and verify clone/worktree behavior. | inline | In progress; README updated, clone/worktree checks pending |
-| R5 | Confirm `main` is the default locally and on GitHub; remove the obsolete local branch only with explicit confirmation. | inline | Pending final verification |
+| R4 | Update repository-owned references and verify clone/worktree behavior. | inline | Complete; README/read-along references updated; fresh clone and active worktrees verified |
+| R5 | Confirm `main` is the default locally and on GitHub; remove the obsolete local branch only with explicit confirmation. | inline | Complete; local/remote default is `main`; old refs absent |
 
 ## Acceptance criteria
 
@@ -47,8 +47,6 @@ updating every repository-owned reference.
 
 once we're ready, i prefer main over master nomenclature so add that to our task list
 
-### Status
-
 ### L2 — user request
 
 continue
@@ -62,7 +60,12 @@ continue
 - 2026-11-29: GitHub's branch-rename API renamed remote `master` to `main`.
   GitHub confirms `main` is the default branch and the old remote `master` ref
   is absent. No history was rewritten.
-- 2026-11-29: Active-reference audit found one required update in
-  `band/README.md`; other matches are historical logs or unrelated prose.
-- Pending: commit/push the documentation update, fresh-clone/worktree smoke
-  checks, and independent delivery-risk verification.
+- 2026-11-29: Active-reference audit updated `band/README.md` and, after
+  independent verification, `odd/tasks/readalong-upgrades.md`. Remaining
+  `master` mentions are historical logs or unrelated prose.
+- 2026-11-29: Documentation commit `89013ca` was assessed passive and pushed.
+  Fresh clone defaults to `main`; local `main` tracks `origin/main`;
+  `origin/HEAD` resolves to `origin/main`; active worktrees are clean.
+- 2026-11-29: Independent delivery-risk verification found the two stale
+  read-along references; both were corrected. The rename is complete. Two
+  pre-existing prunable worktree entries remain untouched.
