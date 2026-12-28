@@ -37,44 +37,58 @@ import dev.pageturner.core.ProgressEntry;
  */
 final class LibraryCache {
 
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
     private static final String PREFIX = "library-cache-";
     private static final String SUFFIX = ".json";
 
     private LibraryCache() {
     }
 
-    /** One snapshot. Null lists keep their meaning: no device / no catalogue. */
+    /**
+     * One snapshot. Null lists keep their meaning: no device / no catalogue /
+     * no audiobook index. {@code deviceAnswered} records whether the Kindle
+     * answered the refresh that produced {@code installed}, so a cached stale
+     * device list can never be mistaken for an authoritative one.
+     */
     static final class State {
         final List<BookEntry> installed;
         final List<CwaClient.CwaBook> catalog;
         final List<CwaClient.CwaBook> missing;
         final List<ProgressEntry> progress;
         final Map<String, CwaClient.MetaEntry> meta;
+        final List<AudiobookCatalog.Entry> audiobooks;
+        final boolean deviceAnswered;
         /** Content hash, so a refresh can tell "same library" from "new books". */
         final String hash;
 
         private State(List<BookEntry> installed, List<CwaClient.CwaBook> catalog,
                       List<CwaClient.CwaBook> missing, List<ProgressEntry> progress,
-                      Map<String, CwaClient.MetaEntry> meta, String hash) {
+                      Map<String, CwaClient.MetaEntry> meta,
+                      List<AudiobookCatalog.Entry> audiobooks, boolean deviceAnswered,
+                      String hash) {
             this.installed = installed;
             this.catalog = catalog;
             this.missing = missing;
             this.progress = progress;
             this.meta = meta;
+            this.audiobooks = audiobooks;
+            this.deviceAnswered = deviceAnswered;
             this.hash = hash == null ? "" : hash;
         }
 
         boolean hasData() {
-            return installed != null || catalog != null;
+            return installed != null || catalog != null || audiobooks != null;
         }
     }
 
     static State create(List<BookEntry> installed, List<CwaClient.CwaBook> catalog,
                         List<CwaClient.CwaBook> missing, List<ProgressEntry> progress,
-                        Map<String, CwaClient.MetaEntry> meta) {
-        State state = new State(installed, catalog, missing, progress, meta, "");
-        return new State(installed, catalog, missing, progress, meta, sha256(signature(state)));
+                        Map<String, CwaClient.MetaEntry> meta,
+                        List<AudiobookCatalog.Entry> audiobooks, boolean deviceAnswered) {
+        State state = new State(installed, catalog, missing, progress, meta,
+                audiobooks, deviceAnswered, "");
+        return new State(installed, catalog, missing, progress, meta,
+                audiobooks, deviceAnswered, sha256(signature(state)));
     }
 
     /** File-name-safe identity for one CWA account. */
@@ -127,6 +141,9 @@ final class LibraryCache {
                     root.isNull("missing") ? null : catalogFrom(root.getJSONArray("missing")),
                     root.isNull("progress") ? null : progressFrom(root.getJSONArray("progress")),
                     metaFrom(root.optJSONObject("meta")),
+                    root.isNull("audiobooks")
+                            ? null : audiobooksFrom(root.getJSONArray("audiobooks")),
+                    root.optBoolean("device_answered", false),
                     root.optString("hash"));
         } catch (Exception e) {
             // A truncated or older cache is the same thing as no cache. The
@@ -190,6 +207,9 @@ final class LibraryCache {
         root.put("missing", catalogToJson(state.missing));
         root.put("progress", progressToJson(state.progress));
         root.put("meta", metaToJson(state.meta));
+        root.put("audiobooks", state.audiobooks == null
+                ? JSONObject.NULL : audiobooksToJson(state.audiobooks));
+        root.put("device_answered", state.deviceAnswered);
         return root;
     }
 
@@ -253,6 +273,42 @@ final class LibraryCache {
         return object;
     }
 
+    private static JSONArray audiobooksToJson(List<AudiobookCatalog.Entry> entries)
+            throws JSONException {
+        JSONArray array = new JSONArray();
+        if (entries == null) {
+            return array;
+        }
+        for (AudiobookCatalog.Entry entry : entries) {
+            JSONArray renders = new JSONArray();
+            for (AudiobookCatalog.Render render : entry.renders) {
+                renders.put(new JSONObject()
+                        .put("id", render.id)
+                        .put("current", render.current)
+                        .put("voice", render.voice)
+                        .put("engine", render.engine)
+                        .put("duration", render.duration)
+                        .put("units", render.units)
+                        .put("bytes", render.bytes)
+                        .put("published", render.published));
+            }
+            array.put(new JSONObject()
+                    .put("slug", entry.slug)
+                    .put("title", entry.title)
+                    .put("author", entry.author)
+                    .put("language", entry.language)
+                    .put("voice", entry.voice)
+                    .put("engine", entry.engine)
+                    .put("duration", entry.duration)
+                    .put("units", entry.units)
+                    .put("bytes", entry.bytes)
+                    .put("published", entry.published)
+                    .put("render", entry.render)
+                    .put("renders", renders));
+        }
+        return array;
+    }
+
     private static List<BookEntry> booksFrom(JSONArray array) throws JSONException {
         List<BookEntry> books = new ArrayList<>(array.length());
         for (int i = 0; i < array.length(); i++) {
@@ -311,6 +367,54 @@ final class LibraryCache {
         return meta;
     }
 
+    private static List<AudiobookCatalog.Entry> audiobooksFrom(JSONArray array)
+            throws JSONException {
+        List<AudiobookCatalog.Entry> entries = new ArrayList<>(array.length());
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            String slug = item.optString("slug");
+            if (slug.isEmpty()) {
+                continue;
+            }
+            List<AudiobookCatalog.Render> renders = new ArrayList<>();
+            JSONArray renderArray = item.optJSONArray("renders");
+            for (int j = 0; renderArray != null && j < renderArray.length(); j++) {
+                JSONObject r = renderArray.optJSONObject(j);
+                if (r == null) {
+                    continue;
+                }
+                renders.add(new AudiobookCatalog.Render(
+                        r.optString("id"),
+                        r.optBoolean("current"),
+                        r.optString("voice"),
+                        r.optString("engine"),
+                        r.optDouble("duration", 0),
+                        r.optInt("units", 0),
+                        r.optLong("bytes", 0),
+                        r.optString("published")));
+            }
+            if (renders.isEmpty()) {
+                // An entry with no render cannot be downloaded; keeping it
+                // would only crash Entry.current().
+                continue;
+            }
+            entries.add(new AudiobookCatalog.Entry(
+                    slug,
+                    item.optString("title"),
+                    item.optString("author"),
+                    item.optString("language"),
+                    item.optString("voice"),
+                    item.optString("engine"),
+                    item.optDouble("duration", 0),
+                    item.optInt("units", 0),
+                    item.optLong("bytes", 0),
+                    item.optString("published"),
+                    item.optString("render"),
+                    renders));
+        }
+        return entries;
+    }
+
     // ----------------------------------------------------------- signature
 
     /**
@@ -322,6 +426,7 @@ final class LibraryCache {
     private static String signature(State state) {
         StringBuilder out = new StringBuilder(2048);
         out.append("v").append(VERSION).append('\n');
+        out.append("device:").append(state.deviceAnswered).append('\n');
 
         if (state.installed == null) {
             out.append("books:none\n");
@@ -361,6 +466,43 @@ final class LibraryCache {
                         .append(value.seriesIndex).append('\t')
                         .append(value.position).append('\t')
                         .append(value.positionRaw).append('\n');
+            }
+        }
+
+        if (state.audiobooks == null) {
+            out.append("audiobooks:none\n");
+        } else {
+            List<AudiobookCatalog.Entry> sorted = new ArrayList<>(state.audiobooks);
+            sorted.sort(Comparator.comparing((AudiobookCatalog.Entry entry) -> entry.slug)
+                    .thenComparing(entry -> entry.render)
+                    .thenComparing(entry -> entry.title));
+            for (AudiobookCatalog.Entry entry : sorted) {
+                out.append("audiobook\t")
+                        .append(entry.slug).append('\t')
+                        .append(entry.title).append('\t')
+                        .append(entry.author).append('\t')
+                        .append(entry.language).append('\t')
+                        .append(entry.voice).append('\t')
+                        .append(entry.engine).append('\t')
+                        .append(entry.duration).append('\t')
+                        .append(entry.units).append('\t')
+                        .append(entry.bytes).append('\t')
+                        .append(entry.published).append('\t')
+                        .append(entry.render).append('\n');
+                List<AudiobookCatalog.Render> renders = new ArrayList<>(entry.renders);
+                renders.sort(Comparator.comparing(render -> render.id));
+                for (AudiobookCatalog.Render render : renders) {
+                    out.append("render\t")
+                            .append(entry.slug).append('\t')
+                            .append(render.id).append('\t')
+                            .append(render.current).append('\t')
+                            .append(render.voice).append('\t')
+                            .append(render.engine).append('\t')
+                            .append(render.duration).append('\t')
+                            .append(render.units).append('\t')
+                            .append(render.bytes).append('\t')
+                            .append(render.published).append('\n');
+                }
             }
         }
         return out.toString();

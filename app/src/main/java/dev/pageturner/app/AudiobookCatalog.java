@@ -56,6 +56,27 @@ public final class AudiobookCatalog {
     private AudiobookCatalog() {
     }
 
+    /**
+     * The folder one published audiobook downloads into, or null when the slug
+     * is not safe to use as a path segment.
+     */
+    public static File localDir(File filesDir, String slug) {
+        if (slug == null || !SAFE_SLUG.matcher(slug).matches()) {
+            return null;
+        }
+        return new File(new File(filesDir, "audiobooks"), slug);
+    }
+
+    /**
+     * Whether {@code dir} holds a complete local audiobook. Hash checking stays
+     * at download and playback; this only answers whether both files are there.
+     */
+    public static boolean isLocalComplete(File dir) {
+        return dir != null
+                && new File(dir, AUDIO).isFile()
+                && new File(dir, ALIGNMENT).isFile();
+    }
+
     /** Byte progress of one download. Called on the worker thread, once per chunk. */
     public interface ProgressListener {
         /**

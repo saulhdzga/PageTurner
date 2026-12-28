@@ -16,14 +16,27 @@ The fixture is shaped to hit the cases that keep breaking:
   Foundation (7), Earthsea (6), and 10 standalones. Short sections (2 books) and
   full ones (12, which divides evenly by three) are both present because they
   exercise the grouped-grid row padding differently.
-- **6 missing books**, two of them inside Dune, so `↓ Not on Kindle` appears in
-  the series it belongs to instead of in an appendix.
+- **6 missing books**, two of them inside Dune. When a refresh actually gets a
+  Kindle answer (`device_answered: true` in the fixture, or `mock_kindle.py`
+  answering `ls`), `↓ Not on Kindle` appears in the series it belongs to
+  instead of in an appendix; while the Kindle is offline, no fresh absent
+  verdict is derived from the saved device list and those rows carry no chip.
 - **Mixed progress**: 0%, six mid-book, three finished, so `✓ Read`, `◐ N%` and
-  `↓ Not on Kindle` all render in the list and the tiles.
+  (with a Kindle answer) `↓ Not on Kindle` all render in the list and tiles.
 - **`meta` only for series books**, with `series` and `series_index`; the
   standalones have no entry and group under `Standalone`.
 - **Empty `coverUrl`**: no network in the emulator, so the tiles must lay out
   from the letter placeholder alone.
+- **3 published audiobooks**: `dune-frank-herbert` matches the device file
+  `Dune - Frank Herbert.epub` by exact slug and carries two renders (`v2`
+  current, `v1` older) so the voice chooser can be opened; `children-of-dune`
+  and `2666` have no device file and match their catalogue-only rows by folded
+  title and author (`2666` also exercises the accented `Roberto Bolaño`). All
+  three start as available (no local folder), so `♫ Audiobook` appears beside
+  the reading state in the list and in the top-right corner of the grid tile.
+  Copy an `audiobooks/<slug>/` folder with both `audio.m4b` and
+  `alignment.json` under the app's `files/` directory to see the on-phone
+  state (`♪ Audiobook on phone`, delete action) and test Delete offline.
 
 ### File name
 
@@ -86,9 +99,17 @@ is `exported="false"` and the shell gets a `Permission Denial`.
 
 ### Notes
 
+- The cache format is version 2: `device_answered` says whether the Kindle
+  answered the refresh that produced `installed`, and `audiobooks` holds the
+  last published audiobook index. On a cold start the cached rows paint first
+  with no `↓ Not on Kindle` verdict taken from a saved device list; an old v1
+  cache is ignored.
 - The refresh after launch will fail (no CWA) on purpose: the screen keeps the
   cached rows and says `Showing saved library · updating…`. If the emulator can
-  reach the URL, the refresh replaces the fixture with the real catalogue.
+  reach the URL, the refresh replaces the fixture with the real catalogue. With
+  no Kindle IP, or a Kindle that does not answer, the catalogue refresh still
+  completes and the status line reports Kindle, catalogue, and audiobook state
+  separately.
 - Changing the URL or user changes the file name. The app deletes caches for
   accounts it no longer has configured (`LibraryCache.prune`), so regenerate
   instead of renaming the file.

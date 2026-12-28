@@ -33,6 +33,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +42,7 @@ import java.util.concurrent.Executors;
 
 import dev.pageturner.core.BookEntry;
 import dev.pageturner.core.KindleClient;
+import dev.pageturner.core.PageMatcher;
 
 /**
  * The library: what is on the Kindle, and what the CWA catalogue has that the
@@ -94,11 +96,15 @@ public class LibraryActivity extends Activity {
     private static final int TEXT = 0xFFEEEEEE;
     private static final int MUTED = 0xFF888888;
     private static final int HEADER = 0xFF9BB4D0;
+    /** Audiobook state, distinct from the device and reading colours. */
+    private static final int AUDIO = 0xFFB48CE8;
 
     private static final int TYPE_HEADER = 0;
     private static final int TYPE_BOOK = 1;
 
     private final ExecutorService net = Executors.newSingleThreadExecutor();
+    /** Audio transfers run separately so one download never freezes the library. */
+    private final ExecutorService downloads = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private SharedPreferences prefs;
@@ -117,6 +123,14 @@ public class LibraryActivity extends Activity {
     private List<dev.pageturner.core.ProgressEntry> progressEntries;
     /** Series/index/pubdate by normalised title; empty when meta is unreachable. */
     private java.util.Map<String, CwaClient.MetaEntry> metaByTitle = new java.util.HashMap<>();
+    /** Last published audiobook index; null when it was never available. */
+    private List<AudiobookCatalog.Entry> audiobooks;
+    /** True only when the Kindle answered the refresh that produced installed. */
+    private boolean deviceAnswered;
+    /** One audio download at a time; the UI reads these on the main thread. */
+    private boolean downloadingAudiobook;
+    private String downloadingTitle;
+    private int reportedDownloadPercent = -2;
 
     private TextView statusLabel;
     private LibraryAdapter adapter;
@@ -213,6 +227,7 @@ public class LibraryActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         net.shutdownNow();
+        downloads.shutdownNow();
         if (coverLoader != null) {
             coverLoader.shutdown();
         }
@@ -464,22 +479,243 @@ public class LibraryActivity extends Activity {
         if (row == null || row.isHeader) {
             return;
         }
-        if (!row.onDevice) {
+        boolean hasAudiobookAction = !row.audiobookSlug.isEmpty()
+                && (row.audiobookOnPhone || row.audiobook != null);
+        if (!row.onDevice && !hasAudiobookAction) {
             // Only one thing a catalogue-only book can do, so ask directly
             // instead of showing a one-item menu.
             confirmDownload(row);
             return;
         }
+        List<String> actions = new ArrayList<>();
+        if (row.onDevice) {
+            actions.add("Open");
+            actions.add("Delete from Kindle");
+        } else {
+            actions.add("Download to Kindle");
+        }
+        if (row.audiobookOnPhone) {
+            actions.add("Delete audiobook from phone");
+        } else if (row.audiobook != null) {
+            actions.add("Download audiobook to phone");
+        }
+        String[] items = actions.toArray(new String[0]);
         new AlertDialog.Builder(this)
                 .setTitle(row.title)
-                .setItems(new String[]{"Open", "Delete from Kindle"}, (dialog, which) -> {
-                    if (which == 0) {
-                        openOnKindle(row);
-                    } else {
-                        confirmDelete(row);
-                    }
-                })
+                .setItems(items, (dialog, which) -> onRowAction(row, items[which]))
                 .show();
+    }
+
+    private void onRowAction(Row row, String action) {
+        switch (action) {
+            case "Open":
+                openOnKindle(row);
+                break;
+            case "Delete from Kindle":
+                confirmDelete(row);
+                break;
+            case "Download to Kindle":
+                confirmDownload(row);
+                break;
+            case "Download audiobook to phone":
+                startAudiobookDownload(row.audiobook);
+                break;
+            case "Delete audiobook from phone":
+                confirmDeleteAudiobook(row.title, row.audiobookSlug);
+                break;
+            default:
+                break;
+        }
+    }
+
+    // ------------------------------------------------------- phone audio
+
+    /** Starts a phone download, asking for a voice when several are published. */
+    private void startAudiobookDownload(AudiobookCatalog.Entry entry) {
+        if (entry == null) {
+            return;
+        }
+        if (downloadingAudiobook) {
+            Toast.makeText(this, "An audiobook download is already running",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (entry.renders.size() > 1) {
+            showAudiobookRenderChooser(entry);
+            return;
+        }
+        downloadAudiobookRender(entry, entry.current());
+    }
+
+    /**
+     * Offers the retained renders of a book, current first. Mirrors the
+     * read-along chooser so choosing a voice behaves the same in both places.
+     */
+    private void showAudiobookRenderChooser(AudiobookCatalog.Entry entry) {
+        final List<AudiobookCatalog.Render> renders = new ArrayList<>(entry.renders);
+        renders.sort((a, b) -> Boolean.compare(b.current, a.current));
+        String[] labels = new String[renders.size()];
+        for (int i = 0; i < renders.size(); i++) {
+            labels[i] = renders.get(i).label();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Choose a voice")
+                .setItems(labels, (dialog, which) ->
+                        downloadAudiobookRender(entry, renders.get(which)))
+                .setPositiveButton("Download current",
+                        (dialog, which) -> downloadAudiobookRender(entry, entry.current()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /**
+     * Downloads one render into {@code audiobooks/<slug>/} without touching
+     * the Kindle. Failure removes the created folder so no half audiobook
+     * looks like a complete one.
+     */
+    private void downloadAudiobookRender(AudiobookCatalog.Entry entry,
+                                         AudiobookCatalog.Render render) {
+        if (entry == null || downloadingAudiobook) {
+            return;
+        }
+        final File dir = AudiobookCatalog.localDir(getFilesDir(), entry.slug);
+        if (dir == null) {
+            setStatus("Download failed: bad audiobook slug", true);
+            return;
+        }
+        final String renderId = render == null || render.current ? "" : render.id;
+        final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
+        final String cfId = prefs.getString(KEY_CF_ID, "");
+        final String cfSecret = prefs.getString(KEY_CF_SECRET, "");
+        final String title = entry.title.isEmpty() ? entry.slug : entry.title;
+        downloadingAudiobook = true;
+        downloadingTitle = title;
+        reportedDownloadPercent = -2;
+        setStatus("Downloading " + title + "…", false);
+        downloads.execute(() -> {
+            String error = null;
+            try {
+                AudiobookCatalog.download(cwaUrl, cfId, cfSecret, entry.slug, renderId,
+                        dir, this::onAudiobookDownloadProgress);
+            } catch (Exception e) {
+                error = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            if (error != null) {
+                deleteTree(dir);
+            }
+            final String finalError = error;
+            ui.post(() -> {
+                downloadingAudiobook = false;
+                downloadingTitle = null;
+                if (finalError != null) {
+                    setStatus("Download failed: " + finalError, true);
+                    Toast.makeText(this, "Download failed: " + finalError,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    setStatus("Downloaded " + title + " to phone", false);
+                    Toast.makeText(this, "Downloaded " + title + " to phone",
+                            Toast.LENGTH_SHORT).show();
+                }
+                renderRows();
+            });
+        });
+    }
+
+    /**
+     * Runs on the download executor once per chunk. Only a changed whole
+     * percent is posted, so a large file cannot flood the main thread.
+     */
+    private void onAudiobookDownloadProgress(long done, long total) {
+        int percent = total <= 0 ? -1 : (int) Math.min(100, (done * 100) / total);
+        if (percent == reportedDownloadPercent) {
+            return;
+        }
+        reportedDownloadPercent = percent;
+        ui.post(() -> showAudiobookProgress(percent, done, total));
+    }
+
+    private void showAudiobookProgress(int percent, long done, long total) {
+        if (!downloadingAudiobook) {
+            return;
+        }
+        String title = downloadingTitle == null ? "audiobook" : downloadingTitle;
+        statusLabel.setTextColor(MUTED);
+        if (percent < 0) {
+            // No Content-Length: bytes so far, with no invented percentage.
+            statusLabel.setText("Downloading " + title + "… " + mbLabel(done));
+            return;
+        }
+        statusLabel.setText("Downloading " + title + " " + percent + "% ("
+                + mbLabel(done) + " of " + mbLabel(total) + ")");
+    }
+
+    private void confirmDeleteAudiobook(String title, String slug) {
+        if (slug == null || slug.isEmpty()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Delete audiobook from phone")
+                .setMessage(title + "\n\nRemoves the downloaded audiobook from this phone. "
+                        + "The Kindle file and the catalogue copy are untouched.")
+                .setPositiveButton("Delete", (dialog, which) ->
+                        deleteAudiobookFromPhone(title, slug))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /**
+     * Removes only the local folder; works while the Kindle is offline.
+     * Runs on the audio executor so a refresh blocked on a Kindle timeout
+     * never delays the delete.
+     */
+    private void deleteAudiobookFromPhone(String title, String slug) {
+        if (downloadingAudiobook) {
+            Toast.makeText(this, "An audiobook download is already running",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final File dir = AudiobookCatalog.localDir(getFilesDir(), slug);
+        if (dir == null) {
+            setStatus("Delete failed: bad audiobook slug", true);
+            return;
+        }
+        setStatus("Deleting audiobook\u2026", false);
+        downloads.execute(() -> {
+            final String error = deleteTree(dir);
+            ui.post(() -> {
+                if (error != null) {
+                    setStatus("Delete failed: " + error, true);
+                    Toast.makeText(this, "Delete failed: " + error,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    setStatus("Deleted audiobook for " + title, false);
+                    Toast.makeText(this, "Deleted audiobook for " + title,
+                            Toast.LENGTH_SHORT).show();
+                }
+                renderRows();
+            });
+        });
+    }
+
+    /** Deletes a file or a directory tree; returns what failed, or null. */
+    private static String deleteTree(File file) {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                String error = deleteTree(child);
+                if (error != null) {
+                    return error;
+                }
+            }
+        }
+        return file.delete() || !file.exists() ? null : "could not delete " + file.getName();
+    }
+
+    private static String mbLabel(long bytes) {
+        if (bytes <= 0) {
+            return "0 MB";
+        }
+        return Math.max(1, Math.round(bytes / 1_000_000.0)) + " MB";
     }
 
     private void confirmDownload(Row row) {
@@ -752,6 +988,82 @@ public class LibraryActivity extends Activity {
         return best;
     }
 
+    // ----------------------------------------------------------- audiobooks
+
+    /**
+     * Attaches published-audiobook and on-phone state to one row.
+     *
+     * <p>A row with a Kindle path matches the index by exact slug; a
+     * catalogue-only row by folded title and author. On-phone presence is
+     * always read from disk, so a local folder stays visible and deletable
+     * even when the index is unavailable.
+     */
+    private void attachAudiobook(Row row, boolean deviceFile) {
+        AudiobookCatalog.Entry entry;
+        String slug;
+        if (deviceFile) {
+            String pathSlug = PageMatcher.slugFor(row.path);
+            entry = matchAudiobookBySlug(pathSlug);
+            slug = entry != null ? entry.slug : pathSlug;
+        } else {
+            entry = matchAudiobookByTitleAndAuthor(row.title, row.author);
+            slug = entry == null ? "" : entry.slug;
+        }
+        boolean onPhone = audiobookOnPhone(slug);
+        if (!onPhone && entry == null) {
+            // Without a published entry the row only has audiobook state when
+            // a complete local folder proves it is on this phone.
+            slug = "";
+        }
+        row.audiobook = entry;
+        row.audiobookSlug = slug == null ? "" : slug;
+        row.audiobookOnPhone = onPhone;
+    }
+
+    private AudiobookCatalog.Entry matchAudiobookBySlug(String slug) {
+        if (audiobooks == null || slug == null || slug.isEmpty()) {
+            return null;
+        }
+        for (AudiobookCatalog.Entry entry : audiobooks) {
+            if (slug.equals(entry.slug)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    /** Catalogue-only matching: folded title and author, only when unambiguous. */
+    private AudiobookCatalog.Entry matchAudiobookByTitleAndAuthor(String title, String author) {
+        if (audiobooks == null) {
+            return null;
+        }
+        String wantTitle = normalize(title);
+        if (wantTitle.isEmpty()) {
+            return null;
+        }
+        String wantAuthor = normalize(author);
+        AudiobookCatalog.Entry match = null;
+        for (AudiobookCatalog.Entry entry : audiobooks) {
+            if (!wantTitle.equals(normalize(entry.title))) {
+                continue;
+            }
+            if (!wantAuthor.equals(normalize(entry.author))) {
+                continue;
+            }
+            if (match != null) {
+                // More than one entry claims this title and author: never guess.
+                return null;
+            }
+            match = entry;
+        }
+        return match;
+    }
+
+    private boolean audiobookOnPhone(String slug) {
+        return AudiobookCatalog.isLocalComplete(
+                AudiobookCatalog.localDir(getFilesDir(), slug));
+    }
+
     /** Accent- and case-insensitive Spanish collation: "Última" sorts under U. */
     private static final java.text.Collator COLLATOR = buildCollator();
 
@@ -953,7 +1265,16 @@ public class LibraryActivity extends Activity {
                     showCached(cached);
                 });
             }
-            final Outcome outcome = fetch(cached == null ? null : cached.installed);
+            final Outcome outcome = fetch(
+                    cached == null ? null : cached.installed,
+                    cached == null ? null : cached.audiobooks,
+                    cached == null ? null : cached.progress,
+                    partial -> ui.post(() -> {
+                        if (generation != loadGeneration) {
+                            return;
+                        }
+                        applyOutcome(partial, cached != null);
+                    }));
             ui.post(() -> {
                 if (generation != loadGeneration) {
                     return;
@@ -977,9 +1298,19 @@ public class LibraryActivity extends Activity {
         // A sleeping Kindle must not take the rows it already contributed with
         // it, so the device list is offered to the fetch as a fallback.
         final List<BookEntry> previous = installed == null ? null : new ArrayList<>(installed);
+        final List<AudiobookCatalog.Entry> previousAudio =
+                audiobooks == null ? null : new ArrayList<>(audiobooks);
+        final List<dev.pageturner.core.ProgressEntry> previousProgress =
+                progressEntries == null ? null : new ArrayList<>(progressEntries);
 
         net.execute(() -> {
-            final Outcome outcome = fetch(previous);
+            final Outcome outcome = fetch(previous, previousAudio, previousProgress,
+                    partial -> ui.post(() -> {
+                        if (generation != loadGeneration) {
+                            return;
+                        }
+                        applyOutcome(partial, false);
+                    }));
             ui.post(() -> {
                 if (generation != loadGeneration) {
                     return;
@@ -995,7 +1326,13 @@ public class LibraryActivity extends Activity {
         catalogMissing = cached.missing;
         progressEntries = cached.progress;
         metaByTitle = cached.meta;
-        renderedHash = cached.hash;
+        audiobooks = cached.audiobooks;
+        // The saved list is last-known device data, not a current answer: no
+        // "Not on Kindle" verdict may be derived from it until the Kindle
+        // answers this refresh.
+        deviceAnswered = false;
+        renderedHash = LibraryCache.create(installed, catalog, catalogMissing,
+                progressEntries, metaByTitle, audiobooks, deviceAnswered).hash;
         setStatus("Showing saved library \u00B7 updating\u2026", false);
         renderRows();
     }
@@ -1005,9 +1342,25 @@ public class LibraryActivity extends Activity {
         boolean showingSomething = installed != null || catalog != null;
 
         if (catalogueFailed && showingSomething) {
-            // A failed refresh must not wipe a list that is still useful: the
-            // saved copy stays and the status line says why it did not update.
+            // A failed catalogue refresh must not wipe a list that is still
+            // useful, but the current Kindle and audiobook probes still apply.
+            if (outcome.deviceAnswered) {
+                installed = outcome.books;
+                if (catalog != null) {
+                    catalogMissing = missingFrom(installed, catalog);
+                }
+            }
+            if (outcome.audiobooks != null) {
+                audiobooks = outcome.audiobooks;
+            }
+            deviceAnswered = outcome.deviceAnswered;
             setStatus(outcome.note, true);
+            String displayHash = LibraryCache.create(installed, catalog, catalogMissing,
+                    progressEntries, metaByTitle, audiobooks, deviceAnswered).hash;
+            if (!displayHash.equals(renderedHash)) {
+                renderRows();
+                renderedHash = displayHash;
+            }
             return;
         }
 
@@ -1016,15 +1369,18 @@ public class LibraryActivity extends Activity {
         catalogMissing = outcome.missing;
         progressEntries = outcome.progress;
         metaByTitle = outcome.meta;
+        audiobooks = outcome.audiobooks;
+        deviceAnswered = outcome.deviceAnswered;
         setStatus(outcome.note, catalogueFailed);
 
-        boolean changed = outcome.state != null
-                && !outcome.state.hash.equals(renderedHash);
+        String displayHash = LibraryCache.create(installed, catalog, catalogMissing,
+                progressEntries, metaByTitle, audiobooks, deviceAnswered).hash;
+        boolean changed = !displayHash.equals(renderedHash);
         if (changed) {
             // Only a real content change re-renders: re-rendering an identical
             // list would reset the scroll position and the selection.
             renderRows();
-            renderedHash = outcome.state.hash;
+            renderedHash = displayHash;
         }
         if (outcome.state != null && outcome.state.hasData() && (changed || !hadCache)) {
             LibraryCache.write(getFilesDir(), loadedKey, outcome.state);
@@ -1035,7 +1391,10 @@ public class LibraryActivity extends Activity {
      * One network pass. Runs off the UI thread and returns everything the
      * screen needs, so the apply step can be a single quick edit.
      */
-    private Outcome fetch(List<BookEntry> previousInstalled) {
+    private Outcome fetch(List<BookEntry> previousInstalled,
+                          List<AudiobookCatalog.Entry> previousAudiobooks,
+                          List<dev.pageturner.core.ProgressEntry> previousProgress,
+                          java.util.function.Consumer<Outcome> onCatalogueReady) {
         final String host = prefs.getString(KEY_IP, null);
         final String cwaUrl = prefs.getString(KEY_CWA_URL, "");
         final String cwaUser = prefs.getString(KEY_CWA_USER, "");
@@ -1052,17 +1411,10 @@ public class LibraryActivity extends Activity {
         List<BookEntry> books = null;
         List<CwaClient.CwaBook> catalogue = null;
         List<CwaClient.CwaBook> missing = null;
+        List<AudiobookCatalog.Entry> audiobooks = null;
+        String audiobookError = null;
         String kindleError = null;
 
-        // Independent sources: a sleeping Kindle must not hide the catalogue,
-        // and a broken catalogue must not hide the device.
-        if (host != null) {
-            try {
-                books = booksOnly(KindleClient.installed(host));
-            } catch (Exception e) {
-                kindleError = e.getMessage();
-            }
-        }
         java.util.Map<String, CwaClient.MetaEntry> meta = new java.util.HashMap<>();
         // The BookOrbit entries are kept as fetched only long enough to read the
         // series and the book id; every consumer downstream takes CwaBook.
@@ -1105,6 +1457,58 @@ public class LibraryActivity extends Activity {
             }
         }
 
+        // The audiobook index is independent of the library backend and of the
+        // Kindle: a missing URL/token or a failed fetch never fails the refresh.
+        if (cwaUrl.isEmpty()) {
+            audiobookError = "CWA not configured";
+        } else if (cfId == null || cfId.isEmpty()) {
+            audiobookError = "Access token not configured";
+        } else {
+            try {
+                audiobooks = AudiobookCatalog.fetch(cwaUrl, cfId, cfSecret);
+            } catch (Exception e) {
+                audiobookError = e.getMessage();
+            }
+        }
+        if (audiobooks == null && previousAudiobooks != null) {
+            // Offline is not empty: keep the last known audiobook states so a
+            // failed refresh does not strip audiobook marks from the rows.
+            audiobooks = previousAudiobooks;
+        }
+
+        // Publish the catalogue and audiobook results before probing the
+        // Kindle: a sleeping device can take its full timeout to answer, and the
+        // refresh must not wait that long to show what the servers returned.
+        if (onCatalogueReady != null) {
+            Outcome early = new Outcome();
+            early.books = previousInstalled;
+            early.catalog = catalogue;
+            early.missing = catalogue == null ? null
+                    : missingFrom(previousInstalled, catalogue);
+            early.progress = previousProgress;
+            early.meta = new java.util.HashMap<>(meta);
+            early.audiobooks = audiobooks;
+            early.deviceAnswered = false;
+            early.catalogError = out.catalogError;
+            early.note = catalogueNote(
+                    host == null ? "no Kindle selected" : "checking Kindle\u2026",
+                    catalogue, bookOrbit, out.catalogError, cfId, early.meta.size(),
+                    audiobooks, audiobookError);
+            early.state = LibraryCache.create(early.books, early.catalog, early.missing,
+                    early.progress, early.meta, early.audiobooks, false);
+            onCatalogueReady.accept(early);
+        }
+
+        // Independent sources: a sleeping Kindle must not hide the catalogue,
+        // and a broken catalogue must not hide the device.
+        if (host != null) {
+            try {
+                books = booksOnly(KindleClient.installed(host));
+            } catch (Exception e) {
+                kindleError = e.getMessage();
+            }
+        }
+
         boolean deviceAnswered = books != null;
         if (books == null && previousInstalled != null && !previousInstalled.isEmpty()) {
             // "Offline" is not "empty": keeping the device rows the reader
@@ -1114,24 +1518,7 @@ public class LibraryActivity extends Activity {
         }
 
         if (catalogue != null) {
-            // A catalogue title counts as installed only if some device file
-            // resolves to it as its best match. Checking the other direction
-            // made short titles ("Dune") claim the whole series.
-            java.util.Set<CwaClient.CwaBook> matched = new java.util.HashSet<>();
-            if (books != null) {
-                for (BookEntry book : books) {
-                    CwaClient.CwaBook match = bestMatch(book, catalogue);
-                    if (match != null) {
-                        matched.add(match);
-                    }
-                }
-            }
-            missing = new ArrayList<>();
-            for (CwaClient.CwaBook book : catalogue) {
-                if (books == null || !matched.contains(book)) {
-                    missing.add(book);
-                }
-            }
+            missing = missingFrom(books, catalogue);
         }
 
         if (orbitBooks != null) {
@@ -1154,28 +1541,18 @@ public class LibraryActivity extends Activity {
             }
         }
 
-        StringBuilder note = new StringBuilder();
+        String deviceText;
         if (deviceAnswered) {
-            note.append(books.size()).append(" on device");
+            deviceText = books.size() + " on device";
+        } else if (host == null) {
+            deviceText = "no Kindle selected";
         } else {
-            note.append("Kindle offline");
+            deviceText = "Kindle offline";
         }
-        // Only surface this when it is actionable: series sorting needs the
-        // metadata, so silently missing it would look like a broken sort.
-        if (meta.isEmpty() && catalogue != null && !bookOrbit
-                && cfId != null && !cfId.isEmpty()) {
-            note.append(" \u00B7 no series metadata");
-        }
-        if (catalogue != null) {
-            note.append(" \u00B7 ").append(catalogue.size()).append(" in catalogue");
-        } else if (out.catalogError != null) {
-            note.append(" \u00B7 catalogue unavailable: ").append(out.catalogError);
-        } else {
-            note.append(bookOrbit
-                    ? " \u00B7 BookOrbit not configured" : " \u00B7 CWA not configured");
-        }
+        String note = catalogueNote(deviceText, catalogue, bookOrbit, out.catalogError,
+                cfId, meta.size(), audiobooks, audiobookError);
         if (kindleError != null && catalogue == null) {
-            note.append(" (").append(kindleError).append(")");
+            note += " (" + kindleError + ")";
         }
 
         // Build the reading list from the backend's positions only.
@@ -1200,9 +1577,77 @@ public class LibraryActivity extends Activity {
         out.missing = missing;
         out.progress = progress;
         out.meta = meta;
-        out.note = note.toString();
-        out.state = LibraryCache.create(books, catalogue, missing, progress, meta);
+        out.audiobooks = audiobooks;
+        out.deviceAnswered = deviceAnswered;
+        out.note = note;
+        out.state = LibraryCache.create(books, catalogue, missing, progress, meta,
+                audiobooks, deviceAnswered);
         return out;
+    }
+
+    /**
+     * Status line for everything the refresh learned besides the device
+     * answer itself. Shared by the early (catalogue-only) and final outcomes
+     * so both read the same way.
+     */
+    private static String catalogueNote(String deviceText, List<CwaClient.CwaBook> catalogue,
+                                        boolean bookOrbit, String catalogError, String cfId,
+                                        int metaSize,
+                                        List<AudiobookCatalog.Entry> audiobooks,
+                                        String audiobookError) {
+        StringBuilder note = new StringBuilder(deviceText);
+        // Only surface this when it is actionable: series sorting needs the
+        // metadata, so silently missing it would look like a broken sort.
+        if (metaSize == 0 && catalogue != null && !bookOrbit
+                && cfId != null && !cfId.isEmpty()) {
+            note.append(" \u00B7 no series metadata");
+        }
+        if (catalogue != null) {
+            note.append(" \u00B7 ").append(catalogue.size()).append(" in catalogue");
+        } else if (catalogError != null) {
+            note.append(" \u00B7 catalogue unavailable: ").append(catalogError);
+        } else {
+            note.append(bookOrbit
+                    ? " \u00B7 BookOrbit not configured" : " \u00B7 CWA not configured");
+        }
+        if (audiobookError != null) {
+            // Keep cached rows usable, but still say this refresh could not
+            // confirm the audiobook catalogue.
+            note.append(" \u00B7 audiobooks unavailable: ").append(audiobookError);
+        } else if (audiobooks != null) {
+            note.append(" \u00B7 ").append(audiobooks.size())
+                    .append(audiobooks.size() == 1 ? " audiobook" : " audiobooks");
+        } else {
+            note.append(" \u00B7 audiobooks unavailable");
+        }
+        return note.toString();
+    }
+
+    /**
+     * Catalogue books that do not resolve to any device file.
+     *
+     * <p>A catalogue title counts as installed only if some device file
+     * resolves to it as its best match. Checking the other direction made
+     * short titles ("Dune") claim the whole series.
+     */
+    private static List<CwaClient.CwaBook> missingFrom(List<BookEntry> books,
+                                                      List<CwaClient.CwaBook> catalogue) {
+        java.util.Set<CwaClient.CwaBook> matched = new java.util.HashSet<>();
+        if (books != null) {
+            for (BookEntry book : books) {
+                CwaClient.CwaBook match = bestMatch(book, catalogue);
+                if (match != null) {
+                    matched.add(match);
+                }
+            }
+        }
+        List<CwaClient.CwaBook> missing = new ArrayList<>();
+        for (CwaClient.CwaBook book : catalogue) {
+            if (books == null || !matched.contains(book)) {
+                missing.add(book);
+            }
+        }
+        return missing;
     }
 
     /**
@@ -1290,6 +1735,8 @@ public class LibraryActivity extends Activity {
         List<CwaClient.CwaBook> missing;
         List<dev.pageturner.core.ProgressEntry> progress;
         java.util.Map<String, CwaClient.MetaEntry> meta;
+        List<AudiobookCatalog.Entry> audiobooks;
+        boolean deviceAnswered;
         String note = "";
         String catalogError;
         LibraryCache.State state;
@@ -1328,10 +1775,12 @@ public class LibraryActivity extends Activity {
                         "Shelf: " + shelfName + " (" + shelfSorted.size() + ")"));
                 for (CwaClient.CwaBook book : shelfSorted) {
                     BookEntry onDevice = findInstalled(book);
-                    boolean absent = installed != null && onDevice == null;
-                    rows.add(Row.book(book.title, book.author, seriesTag(book.title),
+                    boolean absent = deviceAnswered && onDevice == null;
+                    Row row = Row.book(book.title, book.author, seriesTag(book.title),
                             onDevice != null ? onDevice.path : book.href,
-                            onDevice != null, book.coverHref, absent, false, -1, book.updated));
+                            onDevice != null, book.coverHref, absent, false, -1, book.updated);
+                    attachAudiobook(row, onDevice != null);
+                    rows.add(row);
                 }
             }
             showRows(rows, false);
@@ -1371,6 +1820,7 @@ public class LibraryActivity extends Activity {
                             false, false, entry.percent,
                             match == null ? "" : match.updated);
                     shelfRow.shelfOnly = true;
+                    attachAudiobook(shelfRow, true);
                     if (matchesQuery(shelfRow.title, shelfRow.author, shelfRow.series)) {
                         readingRows.add(shelfRow);
                     }
@@ -1405,7 +1855,7 @@ public class LibraryActivity extends Activity {
                 String title = match != null && !match.title.isEmpty()
                         ? match.title : book.baseName();
                 dev.pageturner.core.ProgressEntry progress = progressByPath.get(book.path);
-                merged.add(Row.book(title,
+                Row row = Row.book(title,
                         match == null ? "" : match.author,
                         seriesTag(title),
                         book.path, true,
@@ -1413,13 +1863,17 @@ public class LibraryActivity extends Activity {
                         false,
                         progress != null && progress.finished,
                         progress == null ? -1 : progress.percent,
-                        match == null ? "" : match.updated));
+                        match == null ? "" : match.updated);
+                attachAudiobook(row, true);
+                merged.add(row);
             }
             if (catalogMissing != null) {
                 for (CwaClient.CwaBook book : catalogMissing) {
-                    merged.add(Row.book(book.title, book.author, seriesTag(book.title),
+                    Row row = Row.book(book.title, book.author, seriesTag(book.title),
                             book.href, false, book.coverHref,
-                            true, false, -1, book.updated));
+                            deviceAnswered, false, -1, book.updated);
+                    attachAudiobook(row, false);
+                    merged.add(row);
                 }
             }
             // Sorted together rather than trusting either feed: Calibre orders
@@ -1477,8 +1931,10 @@ public class LibraryActivity extends Activity {
                     previousCat = catLabel;
                     sectioned = true;
                 }
-                rows.add(Row.book(book.title, book.author, seriesTag(book.title),
-                        book.href, false, book.coverHref, false, false, -1, book.updated));
+                Row row = Row.book(book.title, book.author, seriesTag(book.title),
+                        book.href, false, book.coverHref, false, false, -1, book.updated);
+                attachAudiobook(row, false);
+                rows.add(row);
             }
         }
 
@@ -1883,8 +2339,9 @@ public class LibraryActivity extends Activity {
      */
     private View statusLine(Row row) {
         TextView chip = stateChip(row);
+        TextView audio = audiobookChip(row);
         boolean hasSeries = !row.series.isEmpty();
-        if (!hasSeries && chip == null) {
+        if (!hasSeries && chip == null && audio == null) {
             return null;
         }
 
@@ -1903,13 +2360,18 @@ public class LibraryActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
 
-        if (chip != null) {
+        boolean first = true;
+        for (TextView view : new TextView[]{chip, audio}) {
+            if (view == null) {
+                continue;
+            }
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (hasSeries) {
-                params.leftMargin = dp(8);
+            if (hasSeries || !first) {
+                params.leftMargin = dp(6);
             }
-            line.addView(chip, params);
+            line.addView(view, params);
+            first = false;
         }
         return line;
     }
@@ -1939,7 +2401,24 @@ public class LibraryActivity extends Activity {
         } else {
             return null;
         }
+        return chip(glyph, label, color);
+    }
 
+    /**
+     * Published audiobook state: available to download, or already on this
+     * phone. A separate chip so it can sit beside the reading state.
+     */
+    private TextView audiobookChip(Row row) {
+        if (row.audiobookSlug.isEmpty()) {
+            return null;
+        }
+        if (row.audiobookOnPhone) {
+            return chip("\u266A", "Audiobook on phone", Ui.OK);
+        }
+        return chip("\u266A", "Audiobook", AUDIO);
+    }
+
+    private TextView chip(String glyph, String label, int color) {
         TextView chip = new TextView(this);
         chip.setText(glyphText(glyph, label));
         chip.setTextColor(color);
@@ -2137,6 +2616,19 @@ public class LibraryActivity extends Activity {
             frame.addView(badge, params);
         }
 
+        // Audiobook state gets the opposite corner so it is visible even when
+        // the row also carries a reading badge.
+        TextView audioBadge = gridAudioBadge(row);
+        if (audioBadge != null) {
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END);
+            params.topMargin = dp(5);
+            params.rightMargin = dp(5);
+            frame.addView(audioBadge, params);
+        }
+
         // The bottom edge is the one place a tile can show how far into the
         // book the reader is without adding a line of text.
         if (row.percent > 0 && !row.finished) {
@@ -2211,7 +2703,20 @@ public class LibraryActivity extends Activity {
         } else {
             return null;
         }
+        return gridBadgeView(text, description, color, sizeSp);
+    }
 
+    private TextView gridAudioBadge(Row row) {
+        if (row.audiobookSlug.isEmpty()) {
+            return null;
+        }
+        if (row.audiobookOnPhone) {
+            return gridBadgeView("\u266A", "Audiobook on phone", Ui.OK, 13f);
+        }
+        return gridBadgeView("\u266A", "Audiobook", AUDIO, 13f);
+    }
+
+    private TextView gridBadgeView(String text, String description, int color, float sizeSp) {
         TextView badge = new TextView(this);
         badge.setText(text);
         badge.setTextColor(color);
@@ -2469,6 +2974,12 @@ public class LibraryActivity extends Activity {
         boolean shelfOnly;
         /** Stable identity of a section header; empty on book rows. */
         final String sectionKey;
+        /** Published audiobook entry, or null when the index has none. */
+        AudiobookCatalog.Entry audiobook;
+        /** Local folder name; set when the book is published or on this phone. */
+        String audiobookSlug = "";
+        /** True when audio.m4b and alignment.json both exist on this phone. */
+        boolean audiobookOnPhone;
 
         private Row(boolean isHeader, String sectionKey, String title, String author,
                     String series, String path, boolean onDevice, String coverUrl,

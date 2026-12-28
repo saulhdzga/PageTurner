@@ -8,11 +8,15 @@ rendered in an emulator with no CWA, no Kindle and no network.
 
 The JSON it writes must match LibraryCache.toJson():
 
-    root      version, hash, saved_at, installed, catalog, missing, progress, meta
+    root      version, hash, saved_at, installed, catalog, missing, progress,
+              meta, audiobooks, device_answered
     installed {name, path}
     catalog   {title, author, href, cover, updated}
     progress  {name, path, percent, finished}
     meta      {title, authors, series, pubdate, series_index, position, position_raw}
+    audiobooks {slug, title, author, language, voice, engine, duration, units,
+                bytes, published, render, renders}
+    render    {id, current, voice, engine, duration, units, bytes, published}
 
     (catalog and missing share one shape; meta is keyed by the normalised title,
     exactly like LibraryActivity.metaByTitle.)
@@ -38,9 +42,101 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 PREFIX = "library-cache-"
 SUFFIX = ".json"
+
+# Published audiobook fixture. Dune matches a device file by exact slug and
+# carries two renders so the render chooser can be exercised. Children of
+# Dune has no device file and matches its catalogue row by folded title and
+# author; 2666 likewise, with an accented author name (Roberto Bolaño).
+AUDIOBOOKS = [
+    {
+        "slug": "dune-frank-herbert",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "language": "en",
+        "voice": "es-MX-JorgeNeural",
+        "engine": "edge",
+        "duration": 73800.0,
+        "units": 5120,
+        "bytes": 225646596,
+        "published": "2026-12-27T20:00:00+00:00",
+        "render": "v2",
+        "renders": [
+            {
+                "id": "v2",
+                "current": True,
+                "voice": "es-MX-JorgeNeural",
+                "engine": "edge",
+                "duration": 73800.0,
+                "units": 5120,
+                "bytes": 225646596,
+                "published": "2026-12-27T20:00:00+00:00",
+            },
+            {
+                "id": "v1",
+                "current": False,
+                "voice": "es-MX-DaliaNeural",
+                "engine": "edge",
+                "duration": 74100.0,
+                "units": 5120,
+                "bytes": 226100000,
+                "published": "2026-12-26T18:00:00+00:00",
+            },
+        ],
+    },
+    {
+        "slug": "children-of-dune",
+        "title": "Children of Dune",
+        "author": "Frank Herbert",
+        "language": "en",
+        "voice": "es-MX-JorgeNeural",
+        "engine": "edge",
+        "duration": 65400.0,
+        "units": 4600,
+        "bytes": 198000000,
+        "published": "2026-12-27T21:00:00+00:00",
+        "render": "r1",
+        "renders": [
+            {
+                "id": "r1",
+                "current": True,
+                "voice": "es-MX-JorgeNeural",
+                "engine": "edge",
+                "duration": 65400.0,
+                "units": 4600,
+                "bytes": 198000000,
+                "published": "2026-12-27T21:00:00+00:00",
+            },
+        ],
+    },
+    {
+        "slug": "2666-roberto-bolano",
+        "title": "2666",
+        "author": "Roberto Bolaño",
+        "language": "es",
+        "voice": "es-MX-JorgeNeural",
+        "engine": "edge",
+        "duration": 130200.0,
+        "units": 9000,
+        "bytes": 401000000,
+        "published": "2026-12-27T22:00:00+00:00",
+        "render": "r1",
+        "renders": [
+            {
+                "id": "r1",
+                "current": True,
+                "voice": "es-MX-JorgeNeural",
+                "engine": "edge",
+                "duration": 130200.0,
+                "units": 9000,
+                "bytes": 401000000,
+                "published": "2026-12-27T22:00:00+00:00",
+            },
+        ],
+    },
+]
 
 # ---------------------------------------------------------------- library
 #
@@ -212,13 +308,16 @@ def build(cwa_url):
 
     return {
         "version": VERSION,
-        "hash": content_hash(installed, catalog, missing, progress, meta),
+        "hash": content_hash(installed, catalog, missing, progress, meta,
+                             AUDIOBOOKS, True),
         "saved_at": int(time.time() * 1000),
         "installed": installed,
         "catalog": catalog,
         "missing": missing,
         "progress": progress,
         "meta": meta,
+        "audiobooks": AUDIOBOOKS,
+        "device_answered": True,
     }
 
 
@@ -236,14 +335,19 @@ def _jint_or_null(value):
     return "null" if value is None else str(int(value))
 
 
-def content_hash(installed, catalog, missing, progress, meta):
+def _jbool(value):
+    return "true" if value else "false"
+
+
+def content_hash(installed, catalog, missing, progress, meta,
+                 audiobooks=None, device_answered=False):
     """LibraryCache.signature, so the fixture carries the hash the app would.
 
     The hash only decides whether a successful refresh re-renders, so a wrong
     one is harmless, but matching it means a regenerated fixture behaves exactly
     like a cache the app wrote itself.
     """
-    out = [f"v{VERSION}\n"]
+    out = [f"v{VERSION}\n", f"device:{_jbool(device_answered)}\n"]
 
     if installed is None:
         out.append("books:none\n")
@@ -282,6 +386,40 @@ def content_hash(installed, catalog, missing, progress, meta):
                 _jint_or_null(value["position"]),
                 _jdouble(value["position_raw"]),
             )) + "\n")
+
+    if audiobooks is None:
+        out.append("audiobooks:none\n")
+    else:
+        for entry in sorted(audiobooks,
+                            key=lambda item: (item["slug"], item["render"],
+                                              item["title"])):
+            out.append("\t".join((
+                "audiobook",
+                entry["slug"],
+                entry["title"],
+                entry["author"],
+                entry["language"],
+                entry["voice"],
+                entry["engine"],
+                _jdouble(entry["duration"]),
+                str(int(entry["units"])),
+                str(int(entry["bytes"])),
+                entry["published"],
+                entry["render"],
+            )) + "\n")
+            for render in sorted(entry["renders"], key=lambda item: item["id"]):
+                out.append("\t".join((
+                    "render",
+                    entry["slug"],
+                    render["id"],
+                    _jbool(render["current"]),
+                    render["voice"],
+                    render["engine"],
+                    _jdouble(render["duration"]),
+                    str(int(render["units"])),
+                    str(int(render["bytes"])),
+                    render["published"],
+                )) + "\n")
 
     return sha256("".join(out))
 
@@ -350,7 +488,8 @@ def main(argv=None):
     print(f"cache key: {key}")
     print(f"cache file name: {name}")
     print(f"{len(state['installed'])} on device, {len(state['catalog'])} in catalogue, "
-          f"{len(state['missing'])} missing, {len(state['progress'])} with progress")
+          f"{len(state['missing'])} missing, {len(state['progress'])} with progress, "
+          f"{len(state['audiobooks'])} audiobooks")
     return 0
 
 
