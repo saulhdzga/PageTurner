@@ -46,14 +46,20 @@ public final class CoverLoader {
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final File dir;
+    private final String scope;
     private final String authHeader;
 
-    public CoverLoader(File cacheDir, String user, String password) {
+    /**
+     * @param scope names the backend and account whose covers are cached here,
+     *     so two libraries sharing a URL cannot reuse each other's images
+     */
+    public CoverLoader(File cacheDir, String scope, String user, String password) {
         this.dir = new File(cacheDir, "covers");
         if (!dir.exists() && !dir.mkdirs()) {
             // A missing cache directory is not fatal; covers simply refetch.
             dir.getParentFile();
         }
+        this.scope = scope == null ? "" : scope;
         this.authHeader = buildAuth(user, password);
     }
 
@@ -62,7 +68,8 @@ public final class CoverLoader {
             callback.onCover(null);
             return;
         }
-        Bitmap cached = memory.get(url);
+        String memoryKey = url + "#" + targetPx;
+        Bitmap cached = memory.get(memoryKey);
         if (cached != null) {
             callback.onCover(cached);
             return;
@@ -77,7 +84,7 @@ public final class CoverLoader {
             }
             Bitmap bitmap = data == null ? null : decodeSampled(data, targetPx);
             if (bitmap != null) {
-                memory.put(url, bitmap);
+                memory.put(memoryKey, bitmap);
             }
             final Bitmap result = bitmap;
             ui.post(() -> callback.onCover(result));
@@ -172,7 +179,7 @@ public final class CoverLoader {
     }
 
     private File fileFor(String url) {
-        return new File(dir, sha1(url) + ".img");
+        return new File(dir, sha1(scope + "\n" + url) + ".img");
     }
 
     private static String sha1(String value) {

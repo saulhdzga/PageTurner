@@ -238,6 +238,15 @@ def cache_key(url, user):
     return sha256((url or "").strip() + "\n" + (user or "").strip())
 
 
+def cache_key_for(backend, url, user):
+    """Match LibraryCache.key(backend, url, user) for the selected backend."""
+    name = (backend or "cwa").strip()
+    if name.lower() == "bookorbit":
+        return sha256(name + "\n" + (url or "").strip() + "\n"
+                      + (user or "").strip())
+    return cache_key(url, user)
+
+
 def device_file_name(title, author):
     """A plausible Kindle file name: title - first author.epub.
 
@@ -427,25 +436,33 @@ def content_hash(installed, catalog, missing, progress, meta,
 # ------------------------------------------------------------------- cli
 
 
-def prefs_xml(url, user):
+def prefs_xml(url, user, backend="cwa", bookorbit_url="", bookorbit_user=""):
     """A complete SharedPreferences file for the fixture.
 
     Series sorting is what produces the section headers ("DUNE · 12 books"),
     and the grid flag decides which view the activity opens in, so both are
-    part of making the screenshot reproducible.
+    part of making the screenshot reproducible. BookOrbit mode writes the
+    explicit backend plus its URL/user so the fixture cache key matches.
     """
     escape = (lambda text: text.replace("&", "&amp;")
                .replace("<", "&lt;").replace(">", "&gt;")
                .replace("'", "&apos;").replace('"', "&quot;"))
-    return (
-        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
-        "<map>\n"
-        f"    <string name=\"cwa_url\">{escape(url.strip())}</string>\n"
-        f"    <string name=\"cwa_user\">{escape(user.strip())}</string>\n"
-        "    <int name=\"library_sort\" value=\"3\" />\n"
-        "    <boolean name=\"library_grid\" value=\"true\" />\n"
-        "</map>\n"
-    )
+    lines = [
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>",
+        "<map>",
+        f"    <string name=\"cwa_url\">{escape(url.strip())}</string>",
+        f"    <string name=\"cwa_user\">{escape(user.strip())}</string>",
+    ]
+    if (backend or "cwa").strip().lower() == "bookorbit":
+        lines.append("    <string name=\"backend\">bookorbit</string>")
+        lines.append(
+            f"    <string name=\"bookorbit_url\">{escape(bookorbit_url.strip())}</string>")
+        lines.append(
+            f"    <string name=\"bookorbit_user\">{escape(bookorbit_user.strip())}</string>")
+    lines.append("    <int name=\"library_sort\" value=\"3\" />")
+    lines.append("    <boolean name=\"library_grid\" value=\"true\" />")
+    lines.append("</map>\n")
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -455,6 +472,12 @@ def main(argv=None):
                         help="CWA base URL; must match the cwa_url preference")
     parser.add_argument("--cwa-user", default="",
                         help="CWA user; must match the cwa_user preference")
+    parser.add_argument("--backend", choices=("cwa", "bookorbit"), default="cwa",
+                        help="cache key/preset backend (default: cwa)")
+    parser.add_argument("--bookorbit-url", default="",
+                        help="BookOrbit base URL; required for --backend bookorbit")
+    parser.add_argument("--bookorbit-user", default="",
+                        help="BookOrbit OPDS user; must match bookorbit_user")
     parser.add_argument("-o", "--out", default=None,
                         help="output path, or a directory to write the canonical "
                              "file name into (default: current directory)")
@@ -464,11 +487,19 @@ def main(argv=None):
 
     url = args.cwa_url.strip()
     user = args.cwa_user.strip()
-    key = cache_key(url, user)
+    backend = args.backend
+    orbit_url = args.bookorbit_url.strip()
+    orbit_user = args.bookorbit_user.strip()
+    if backend == "bookorbit" and not orbit_url:
+        parser.error("--backend bookorbit requires --bookorbit-url")
+    if backend == "bookorbit":
+        key = cache_key_for(backend, orbit_url, orbit_user)
+    else:
+        key = cache_key_for(backend, url, user)
     name = f"{PREFIX}{key}{SUFFIX}"
 
     if args.prefs_xml:
-        sys.stdout.write(prefs_xml(url, user))
+        sys.stdout.write(prefs_xml(url, user, backend, orbit_url, orbit_user))
         return 0
 
     state = build(url)

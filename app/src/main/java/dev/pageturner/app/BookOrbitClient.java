@@ -3,6 +3,7 @@ package dev.pageturner.app;
 import android.util.Base64;
 import android.util.Xml;
 
+import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.io.BufferedInputStream;
@@ -19,6 +20,8 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import dev.pageturner.core.SeriesTitle;
+
 /**
  * Reads the BookOrbit catalogue and the reading progress it owns.
  *
@@ -34,6 +37,13 @@ import java.util.regex.Pattern;
 public final class BookOrbitClient {
 
     private static final int TIMEOUT_MS = 15000;
+
+    /** The progress endpoint rejected the API key; callers surface this loudly. */
+    public static final class AuthException extends IOException {
+        AuthException(String message) {
+            super(message);
+        }
+    }
 
     /**
      * BookOrbit paginates at 50 entries per page. Twenty pages caps the walk at
@@ -52,17 +62,6 @@ public final class BookOrbitClient {
     /** Entry ids are {@code urn:bookorbit:book:<n>}; the number is the API's book id. */
     private static final Pattern BOOK_ID = Pattern.compile("^urn:bookorbit:book:(\\d+)$");
 
-    /** A series link's title attribute looks like {@code "Odisea espacial #1"}. */
-    private static final Pattern SERIES_INDEX = Pattern.compile("^(.*?)\\s*#\\s*(\\d+)\\s*$");
-
-    /**
-     * {@code canonicalPercentage} is a number in 0..100, so 0.09 means nine
-     * hundredths of a percent — not 9%. Matched with a regex because the app
-     * carries no JSON library and the progress payload is a single scalar.
-     */
-    private static final Pattern PERCENTAGE = Pattern.compile(
-            "\"canonicalPercentage\"\\s*:\\s*\"?(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)\"?");
-
     private BookOrbitClient() {
     }
 
@@ -74,7 +73,7 @@ public final class BookOrbitClient {
         /** Series name, or "" when the entry carries no series link. */
         public final String series;
         /** Position inside the series; null when BookOrbit did not publish one. */
-        public final Integer seriesIndex;
+        public final Double seriesIndex;
         /** ISO-8601 <updated> value; sorts correctly as a plain string. */
         public final String updated;
         /** Cover image URL, or "" when the entry offered none. */
@@ -84,7 +83,7 @@ public final class BookOrbitClient {
         /** Short format token for the acquisition link, or "" when there is none. */
         public final String format;
 
-        Book(int bookId, String title, String author, String series, Integer seriesIndex,
+        Book(int bookId, String title, String author, String series, Double seriesIndex,
              String updated, String coverHref, String acquisitionHref, String format) {
             this.bookId = bookId;
             this.title = title == null ? "" : title;
@@ -202,6 +201,10 @@ public final class BookOrbitClient {
         }
         try {
             int code = connection.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED
+                    || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                throw new AuthException("BookOrbit rejected the API key (HTTP " + code + ")");
+            }
             if (code != HttpURLConnection.HTTP_OK) {
                 throw new IOException("BookOrbit returned HTTP " + code + " for " + url);
             }
@@ -219,7 +222,7 @@ public final class BookOrbitClient {
      * A 200 with an unexpected body is not a failure: the app can live without
      * a synced position, so this returns null instead of throwing.
      */
-    private static Double parsePercentage(String body) {
+    static Double parsePercentage(String body) {
         if (body == null) {
             return null;
         }
@@ -227,13 +230,24 @@ public final class BookOrbitClient {
         if (trimmed.isEmpty() || "null".equals(trimmed)) {
             return null;
         }
-        Matcher matcher = PERCENTAGE.matcher(trimmed);
-        if (!matcher.find()) {
-            return null;
-        }
         try {
-            return Double.valueOf(Double.parseDouble(matcher.group(1)));
-        } catch (NumberFormatException e) {
+            Object value = new JSONObject(trimmed).opt("canonicalPercentage");
+            if (value == null || value == JSONObject.NULL) {
+                return null;
+            }
+            if (value instanceof Number) {
+                return Double.valueOf(((Number) value).doubleValue());
+            }
+            if (value instanceof String) {
+                String text = ((String) value).trim();
+                if (text.isEmpty() || "null".equals(text)) {
+                    return null;
+                }
+                return Double.valueOf(text);
+            }
+            return null;
+        } catch (Exception e) {
+            // A 200 without the expected scalar is not fatal: no position fits.
             return null;
         }
     }
@@ -386,14 +400,11 @@ public final class BookOrbitClient {
                             Matcher bookId = id == null ? null : BOOK_ID.matcher(id.trim());
                             if (bookId != null && bookId.matches()) {
                                 String series = null;
-                                Integer seriesIndex = null;
+                                Double seriesIndex = null;
                                 if (seriesTitle != null && !seriesTitle.trim().isEmpty()) {
-                                    series = seriesTitle.trim();
-                                    Matcher index = SERIES_INDEX.matcher(series);
-                                    if (index.matches()) {
-                                        series = index.group(1).trim();
-                                        seriesIndex = Integer.valueOf(index.group(2));
-                                    }
+                                    SeriesTitle.Parsed parsed = SeriesTitle.parse(seriesTitle);
+                                    series = parsed.name;
+                                    seriesIndex = parsed.index;
                                 }
                                 feed.books.add(new Book(
                                         Integer.parseInt(bookId.group(1)),

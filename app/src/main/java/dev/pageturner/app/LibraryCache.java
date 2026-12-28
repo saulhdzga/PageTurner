@@ -152,7 +152,7 @@ final class LibraryCache {
         }
     }
 
-    static void write(File dir, String key, State state) {
+    static void write(File dir, String key, State state, java.util.Set<String> keepKeys) {
         if (state == null || !state.hasData()) {
             return;
         }
@@ -173,22 +173,32 @@ final class LibraryCache {
                 tmp.delete();
             }
         }
-        prune(dir, file.getName());
+        prune(dir, file.getName(), keepKeys);
     }
 
     private static File fileFor(File dir, String key) {
         return new File(dir, PREFIX + key + SUFFIX);
     }
 
-    /** Drops caches for accounts that are no longer configured. */
-    private static void prune(File dir, String keep) {
+    /**
+     * Drops caches for accounts and backends that are no longer configured.
+     * The caller passes every configured identity so switching backend keeps
+     * the other offline library instead of deleting it.
+     */
+    private static void prune(File dir, String keepFile, java.util.Set<String> keepKeys) {
         File[] files = dir.listFiles();
         if (files == null) {
             return;
         }
         for (File file : files) {
             String name = file.getName();
-            if (name.startsWith(PREFIX) && name.endsWith(SUFFIX) && !name.equals(keep)) {
+            if (!name.startsWith(PREFIX) || !name.endsWith(SUFFIX)) {
+                continue;
+            }
+            String key = name.substring(PREFIX.length(), name.length() - SUFFIX.length());
+            boolean keep = name.equals(keepFile)
+                    || (keepKeys != null && keepKeys.contains(key));
+            if (!keep) {
                 file.delete();
             }
         }
