@@ -1214,9 +1214,9 @@ public class ReadAlongActivity extends Activity {
         if (slug.isEmpty()) {
             return null;
         }
-        String key = LibraryCache.key(
-                prefs.getString(KEY_CWA_URL, ""),
-                prefs.getString(KEY_CWA_USER, ""));
+        // Progress belongs to the active catalogue backend; only its cache
+        // carries the positions the library screen refreshed.
+        String key = LibraryBackend.activeKey(prefs);
         LibraryCache.State cache = LibraryCache.read(getFilesDir(), key);
         if (cache == null || cache.progress == null) {
             return null;

@@ -45,7 +45,7 @@ import dev.pageturner.core.KindleClient;
 import dev.pageturner.core.PageMatcher;
 
 /**
- * The library: what is on the Kindle, and what the CWA catalogue has that the
+ * The library: what is on the Kindle, and what the catalogue has that the
  * Kindle does not.
  *
  * <p>The two sides disagree about names. CWA knows a title and an author; the
@@ -70,13 +70,10 @@ public class LibraryActivity extends Activity {
     private static final String KEY_CWA_PASS = "cwa_pass";
     private static final String KEY_CF_ID = "cf_access_id";
     private static final String KEY_CF_SECRET = "cf_access_secret";
-    /** Catalogue/progress backend: {@code cwa} (default) or {@code bookorbit}. */
-    private static final String KEY_BACKEND = "backend";
     private static final String KEY_BOOKORBIT_URL = "bookorbit_url";
     private static final String KEY_BOOKORBIT_USER = "bookorbit_user";
     private static final String KEY_BOOKORBIT_PASS = "bookorbit_pass";
     private static final String KEY_BOOKORBIT_API_KEY = "bookorbit_api_key";
-    private static final String BACKEND_BOOKORBIT = "bookorbit";
     /** BookOrbit has one progress call per book, so the walk is bounded twice. */
     private static final int PROGRESS_THREADS = 6;
     private static final int PROGRESS_MAX_BOOKS = 200;
@@ -115,6 +112,8 @@ public class LibraryActivity extends Activity {
     /** Section labels the reader has collapsed; keys are the label text. */
     private java.util.Set<String> collapsedSections = new java.util.HashSet<>();
     private CoverLoader coverLoader;
+    /** Shelf rows come from CWA even when the catalogue backend is BookOrbit. */
+    private CoverLoader cwaCoverLoader;
 
     /** Raw results, kept so the Paths toggle never triggers a network call. */
     private List<BookEntry> installed;
@@ -215,12 +214,41 @@ public class LibraryActivity extends Activity {
     }
 
     private void createCoverLoader() {
+        shutdownCoverLoaders();
+        String cwaUrl = prefs.getString(KEY_CWA_URL, "");
+        String cwaUser = prefs.getString(KEY_CWA_USER, "");
+        String cwaPass = prefs.getString(KEY_CWA_PASS, "");
+        if (isBookOrbit()) {
+            String orbitUrl = prefs.getString(KEY_BOOKORBIT_URL, "");
+            String orbitUser = prefs.getString(KEY_BOOKORBIT_USER, "");
+            coverLoader = new CoverLoader(getCacheDir(),
+                    LibraryBackend.BOOKORBIT + "\n" + orbitUrl + "\n" + orbitUser,
+                    orbitUser, prefs.getString(KEY_BOOKORBIT_PASS, ""));
+            cwaCoverLoader = new CoverLoader(getCacheDir(),
+                    LibraryBackend.CWA + "\n" + cwaUrl + "\n" + cwaUser,
+                    cwaUser, cwaPass);
+        } else {
+            coverLoader = new CoverLoader(getCacheDir(),
+                    LibraryBackend.CWA + "\n" + cwaUrl + "\n" + cwaUser,
+                    cwaUser, cwaPass);
+            cwaCoverLoader = null;
+        }
+    }
+
+    private void shutdownCoverLoaders() {
         if (coverLoader != null) {
             coverLoader.shutdown();
+            coverLoader = null;
         }
-        coverLoader = new CoverLoader(getCacheDir(),
-                prefs.getString(KEY_CWA_USER, ""),
-                prefs.getString(KEY_CWA_PASS, ""));
+        if (cwaCoverLoader != null) {
+            cwaCoverLoader.shutdown();
+            cwaCoverLoader = null;
+        }
+    }
+
+    /** Shelf rows are always CWA; every other row uses the active backend. */
+    private CoverLoader coverLoaderForView() {
+        return shelfBooks != null && cwaCoverLoader != null ? cwaCoverLoader : coverLoader;
     }
 
     @Override
@@ -228,9 +256,7 @@ public class LibraryActivity extends Activity {
         super.onDestroy();
         net.shutdownNow();
         downloads.shutdownNow();
-        if (coverLoader != null) {
-            coverLoader.shutdown();
-        }
+        shutdownCoverLoaders();
     }
 
     @Override
@@ -719,11 +745,11 @@ public class LibraryActivity extends Activity {
     }
 
     private void confirmDownload(Row row) {
-        final String filename = safeFileName(row.title) + ".epub";
+        final String filename = downloadFileName(row.title, row.author);
         new AlertDialog.Builder(this)
                 .setTitle("Download to Kindle")
                 .setMessage(row.title + "\n\nSaved as \"" + filename + "\".\n\n"
-                        + "The Kindle pulls it from CWA directly, over its own connection.")
+                        + "The Kindle pulls it from the library server over its own connection.")
                 .setPositiveButton("Download", (d, w) -> doFetch(row.path, filename, row.title))
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -752,7 +778,7 @@ public class LibraryActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Delete from Kindle")
                 .setMessage(row.title + "\n\nRemoves the file and its reading position from the "
-                        + "device. The copy in CWA is untouched and it can be downloaded again.")
+                        + "device. The library copy is untouched and it can be downloaded again.")
                 .setPositiveButton("Delete", (d, w) -> doDelete(row.path, row.title))
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -777,6 +803,26 @@ public class LibraryActivity extends Activity {
         });
     }
 
+    /**
+     * Fallback name the Kindle uses when the server sends no Content-Disposition.
+     * It follows Calibre's `Title - FirstAuthor.epub` convention so delivery
+     * converges with the device's existing library files.
+     */
+    static String downloadFileName(String title, String author) {
+        String cleanTitle = safeFileName(title);
+        String cleaned = author == null ? "" : author.trim();
+        if (!cleaned.isEmpty()) {
+            int comma = cleaned.indexOf(',');
+            if (comma > 0) {
+                cleaned = cleaned.substring(0, comma).trim();
+            }
+            if (!cleaned.isEmpty()) {
+                return cleanTitle + " - " + safeFileName(cleaned) + ".epub";
+            }
+        }
+        return cleanTitle + ".epub";
+    }
+
     /** Filename-safe title: the plugin rejects path separators. */
     static String safeFileName(String title) {
         String cleaned = (title == null ? "" : title)
@@ -796,7 +842,7 @@ public class LibraryActivity extends Activity {
         if (row.onDevice) {
             openOnKindle(row);
         } else {
-            Toast.makeText(this, "not on the device yet — sync from CWA",
+            Toast.makeText(this, "not on the device yet — sync from " + backendName(),
                     Toast.LENGTH_SHORT).show();
         }
     }
@@ -1222,20 +1268,15 @@ public class LibraryActivity extends Activity {
     // --------------------------------------------------------------- data
 
     private String cacheKey() {
-        if (isBookOrbit()) {
-            return LibraryCache.key(BACKEND_BOOKORBIT,
-                    prefs.getString(KEY_BOOKORBIT_URL, ""),
-                    prefs.getString(KEY_BOOKORBIT_USER, ""));
-        }
-        // The two-argument key is what every cache written before the backend
-        // preference existed already uses, so CWA keeps finding its own file.
-        return LibraryCache.key(prefs.getString(KEY_CWA_URL, ""),
-                prefs.getString(KEY_CWA_USER, ""));
+        return LibraryBackend.activeKey(prefs);
     }
 
     private boolean isBookOrbit() {
-        String value = prefs.getString(KEY_BACKEND, "");
-        return value != null && BACKEND_BOOKORBIT.equalsIgnoreCase(value.trim());
+        return LibraryBackend.isBookOrbit(prefs);
+    }
+
+    private String backendName() {
+        return LibraryBackend.name(prefs);
     }
 
     /**
@@ -1383,7 +1424,8 @@ public class LibraryActivity extends Activity {
             renderedHash = displayHash;
         }
         if (outcome.state != null && outcome.state.hasData() && (changed || !hadCache)) {
-            LibraryCache.write(getFilesDir(), loadedKey, outcome.state);
+            LibraryCache.write(getFilesDir(), loadedKey, outcome.state,
+                    LibraryBackend.configuredKeys(prefs));
         }
     }
 
@@ -1435,8 +1477,8 @@ public class LibraryActivity extends Activity {
                 }
             }
         } else {
-            // Progress authority is CWA's database (decision D1): the device
-            // sidecar is NOT consulted, and the two are never compared.
+            // CWA still owns series and publication date. Its kosync position
+            // is frozen since the BookOrbit cutover and is not read as progress.
             if (!cwaUrl.isEmpty() && cfId != null && !cfId.isEmpty()) {
                 try {
                     for (CwaClient.MetaEntry entry
@@ -1521,13 +1563,16 @@ public class LibraryActivity extends Activity {
             missing = missingFrom(books, catalogue);
         }
 
+        OrbitPositions orbitPositions = new OrbitPositions();
         if (orbitBooks != null) {
             // BookOrbit needs no second call for series: the OPDS entry carries
             // it. Positions do cost one request per book, so only the books the
             // device actually has are asked for.
-            java.util.Map<Integer, Integer> positions = books == null
-                    ? new java.util.HashMap<>()
-                    : fetchOrbitPositions(books, catalogue, orbitIds, orbitUrl, orbitKey);
+            if (books != null) {
+                orbitPositions = fetchOrbitPositions(
+                        books, catalogue, orbitIds, orbitUrl, orbitKey);
+            }
+            java.util.Map<Integer, Integer> positions = orbitPositions.positions;
             for (BookOrbitClient.Book book : orbitBooks) {
                 Integer position = positions.get(orbitIds.get(normalize(book.title)));
                 meta.put(normalize(book.title), new CwaClient.MetaEntry(
@@ -1535,7 +1580,7 @@ public class LibraryActivity extends Activity {
                         book.author,
                         book.series,
                         "",
-                        book.seriesIndex == null ? 0 : book.seriesIndex,
+                        book.seriesIndex == null ? 0.0 : book.seriesIndex,
                         position,
                         null));
             }
@@ -1554,10 +1599,20 @@ public class LibraryActivity extends Activity {
         if (kindleError != null && catalogue == null) {
             note += " (" + kindleError + ")";
         }
+        if (orbitPositions.error != null) {
+            note += " \u00B7 progress unavailable: " + orbitPositions.error;
+        }
 
-        // Build the reading list from the backend's positions only.
+        // Only BookOrbit owns reading progress; CWA's frozen position is ignored.
         List<dev.pageturner.core.ProgressEntry> progress = null;
-        if (books != null && catalogue != null) {
+        if (bookOrbit && books != null && catalogue != null) {
+            java.util.Map<String, dev.pageturner.core.ProgressEntry> previousByPath =
+                    new java.util.HashMap<>();
+            if (previousProgress != null) {
+                for (dev.pageturner.core.ProgressEntry entry : previousProgress) {
+                    previousByPath.put(entry.path, entry);
+                }
+            }
             progress = new ArrayList<>();
             for (BookEntry deviceBook : books) {
                 CwaClient.CwaBook match = bestMatch(deviceBook, catalogue);
@@ -1568,6 +1623,17 @@ public class LibraryActivity extends Activity {
                     progress.add(new dev.pageturner.core.ProgressEntry(
                             deviceBook.name, deviceBook.path, entry.position,
                             entry.position >= 100));
+                    continue;
+                }
+                Integer id = match == null ? null : orbitIds.get(normalize(match.title));
+                if (id != null && orbitPositions.failedIds.contains(id)) {
+                    dev.pageturner.core.ProgressEntry previous =
+                            previousByPath.get(deviceBook.path);
+                    if (previous != null) {
+                        // A failed request keeps the last known position instead
+                        // of making the book look unread.
+                        progress.add(previous);
+                    }
                 }
             }
         }
@@ -1650,6 +1716,14 @@ public class LibraryActivity extends Activity {
         return missing;
     }
 
+    /** Result of one bounded progress walk, including which books failed. */
+    private static final class OrbitPositions {
+        final java.util.Map<Integer, Integer> positions = new java.util.HashMap<>();
+        final java.util.Set<Integer> failedIds =
+                java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+        String error;
+    }
+
     /**
      * Reading progress for the books the device has, one request per book.
      *
@@ -1660,15 +1734,18 @@ public class LibraryActivity extends Activity {
      * {@link #PROGRESS_THREADS} means a full device is a handful of round trips
      * rather than a hundred serialised ones.
      *
-     * @return rounded percentages keyed by BookOrbit book id; a book that fails
-     *     or does not answer within the budget is simply absent
+     * <p>A 401/403 is reported instead of looking like a library with no
+     * progress, and any failed book is marked so the caller can keep its last
+     * cached position.
+     *
+     * @return rounded percentages keyed by BookOrbit book id, plus failures
      */
-    private static java.util.Map<Integer, Integer> fetchOrbitPositions(
+    private static OrbitPositions fetchOrbitPositions(
             List<BookEntry> books, List<CwaClient.CwaBook> catalogue,
             java.util.Map<String, Integer> bookIds, String url, String apiKey) {
-        java.util.Map<Integer, Integer> positions = new java.util.HashMap<>();
+        OrbitPositions result = new OrbitPositions();
         if (books == null || catalogue == null || catalogue.isEmpty() || bookIds.isEmpty()) {
-            return positions;
+            return result;
         }
 
         java.util.Set<Integer> wanted = new java.util.LinkedHashSet<>();
@@ -1683,17 +1760,32 @@ public class LibraryActivity extends Activity {
             }
         }
         if (wanted.isEmpty()) {
-            return positions;
+            return result;
         }
 
         List<Integer> ordered = new ArrayList<>(wanted);
+        java.util.concurrent.atomic.AtomicBoolean answered =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<BookOrbitClient.AuthException> authError =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> otherError =
+                new java.util.concurrent.atomic.AtomicReference<>();
         List<java.util.concurrent.Callable<Double>> tasks = new ArrayList<>(ordered.size());
         for (final Integer id : ordered) {
             tasks.add(() -> {
                 try {
-                    return BookOrbitClient.fetchProgress(url, apiKey, id);
+                    Double percent = BookOrbitClient.fetchProgress(url, apiKey, id);
+                    answered.set(true);
+                    return percent;
+                } catch (BookOrbitClient.AuthException e) {
+                    authError.compareAndSet(null, e);
+                    result.failedIds.add(id);
+                    return null;
                 } catch (Exception e) {
-                    // One unreadable book must not cost the whole refresh.
+                    result.failedIds.add(id);
+                    if (otherError.get() == null) {
+                        otherError.set(e.getMessage());
+                    }
                     return null;
                 }
             });
@@ -1706,7 +1798,8 @@ public class LibraryActivity extends Activity {
                     java.util.concurrent.TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return positions;
+            result.error = "interrupted";
+            return result;
         } finally {
             pool.shutdownNow();
         }
@@ -1717,15 +1810,24 @@ public class LibraryActivity extends Activity {
                 percent = futures.get(i).get();
             } catch (Exception e) {
                 // Cancelled by the budget, or the task itself blew up.
+                result.failedIds.add(ordered.get(i));
                 continue;
             }
             if (percent != null) {
                 // BookOrbit already reports percent of the book, so this is a
                 // unit-preserving conversion, not a rescale.
-                positions.put(ordered.get(i), Integer.valueOf((int) Math.round(percent)));
+                result.positions.put(ordered.get(i),
+                        Integer.valueOf((int) Math.round(percent)));
             }
         }
-        return positions;
+        if (authError.get() != null) {
+            result.error = authError.get().getMessage();
+        } else if (!answered.get()) {
+            result.error = otherError.get() != null
+                    ? otherError.get()
+                    : "no answer within " + PROGRESS_BUDGET_SECONDS + "s";
+        }
+        return result;
     }
 
     /** The result of one fetch, kept separate from what is currently rendered. */
@@ -1911,8 +2013,9 @@ public class LibraryActivity extends Activity {
             sortCatalog(allSorted);
             List<CwaClient.CwaBook> catVisible = filterCatalog(allSorted);
             if (!catVisible.isEmpty()) {
-                rows.add(Row.header("CWA catalogue",
-                        "CWA catalogue (" + catVisible.size() + ")"));
+                String catalogueLabel = backendName() + " catalogue";
+                rows.add(Row.header(catalogueLabel,
+                        catalogueLabel + " (" + catVisible.size() + ")"));
             }
             java.util.Map<String, Integer> catCounts = new java.util.HashMap<>();
             for (CwaClient.CwaBook book : catVisible) {
@@ -2454,10 +2557,11 @@ public class LibraryActivity extends Activity {
         frame.addView(image, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        if (!row.coverUrl.isEmpty() && coverLoader != null) {
+        CoverLoader loader = coverLoaderForView();
+        if (!row.coverUrl.isEmpty() && loader != null) {
             // 72 dp is the thumbnail height, and the loader downsamples against
             // it, so a list row costs a small bitmap instead of a full cover.
-            coverLoader.load(row.coverUrl, dp(72), bitmap -> {
+            loader.load(row.coverUrl, dp(72), bitmap -> {
                 if (bitmap != null) {
                     image.setImageBitmap(bitmap);
                     initial.setVisibility(View.GONE);
@@ -2663,8 +2767,9 @@ public class LibraryActivity extends Activity {
         subtitle.setEllipsize(TextUtils.TruncateAt.END);
         box.addView(subtitle);
 
-        if (!row.coverUrl.isEmpty() && coverLoader != null) {
-            coverLoader.load(row.coverUrl, coverHeight, bitmap -> {
+        CoverLoader loader = coverLoaderForView();
+        if (!row.coverUrl.isEmpty() && loader != null) {
+            loader.load(row.coverUrl, coverHeight, bitmap -> {
                 if (bitmap != null) {
                     image.setImageBitmap(bitmap);
                     initial.setVisibility(View.GONE);

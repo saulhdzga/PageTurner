@@ -21,6 +21,7 @@ MAINS=(
     PassageCheck
     UdpAuthCheck
     KotlinCoreInteropCheck
+    SeriesTitleCheck
 )
 
 cleanup_local() {
@@ -74,7 +75,7 @@ ssh "$LAB" "docker run --rm -v '$REMOTE_WORK':/project -w /project '$IMAGE' bash
     rm -rf \"\$OUT\" && mkdir -p \"\$OUT\"
 
     javac -cp \"\$CORE\" -d \"\$OUT\" tools/core-check/*.java
-    for main in ReanchorCheck ResumeCheck ResumeLocatorCheck PassageCheck UdpAuthCheck KotlinCoreInteropCheck; do
+    for main in ReanchorCheck ResumeCheck ResumeLocatorCheck PassageCheck UdpAuthCheck KotlinCoreInteropCheck SeriesTitleCheck; do
         java -cp \"\$OUT:\$CORE:\$STDLIB\" dev.pageturner.core.\$main
     done
 '"

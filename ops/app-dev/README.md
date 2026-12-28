@@ -40,16 +40,38 @@ The fixture is shaped to hit the cases that keep breaking:
 
 ### File name
 
-`LibraryCache.key(url, user)` is the file identity:
+CWA uses `LibraryCache.key(url, user)` as the file identity:
 
 ```
 library-cache-<sha256(trim(cwa_url) + "\n" + trim(cwa_user))>.json
 ```
 
-That is a SHA-256 of the URL, a newline, and the user. Both are trimmed, and
-nothing secret is hashed (no password), so pointing the app at another account
-selects another file. The script prints the canonical name every run; use
-`--cwa-url`/`--cwa-user` to regenerate for a different account.
+BookOrbit folds the backend into the hash:
+
+```
+library-cache-<sha256("bookorbit\n" + trim(bookorbit_url) + "\n" + trim(bookorbit_user))>.json
+```
+
+That is a SHA-256 of the identifying values, and nothing secret is hashed (no
+password), so pointing the app at another account selects another file. The
+script prints the canonical name every run; use `--cwa-url`/`--cwa-user` to
+regenerate for a different CWA account.
+
+To generate a BookOrbit fixture and matching preferences:
+
+```sh
+python3 ops/app-dev/mock_library.py \
+    --backend bookorbit --cwa-url https://books.example.dev --cwa-user saul \
+    --bookorbit-url https://books.example.dev --bookorbit-user saul \
+    -o /tmp/library-cache-orbit.json
+python3 ops/app-dev/mock_library.py \
+    --backend bookorbit --cwa-url https://books.example.dev --cwa-user saul \
+    --bookorbit-url https://books.example.dev --bookorbit-user saul --prefs-xml
+```
+
+`--prefs-xml` writes `backend=bookorbit` plus `bookorbit_url`/`bookorbit_user`
+so the app resolves that cache key. A CWA fixture leaves `backend` unset, which
+keeps the legacy CWA default.
 
 ### Generate
 
@@ -111,8 +133,10 @@ is `exported="false"` and the shell gets a `Permission Denial`.
   completes and the status line reports Kindle, catalogue, and audiobook state
   separately.
 - Changing the URL or user changes the file name. The app deletes caches for
-  accounts it no longer has configured (`LibraryCache.prune`), so regenerate
-  instead of renaming the file.
+  accounts no longer configured, but keeps both configured backends' files
+  (`LibraryActivity` passes `LibraryBackend.configuredKeys` to
+  `LibraryCache.write`), so switching backend does not wipe the other offline
+  library. Regenerate instead of renaming a fixture.
 
 ## Mock Kindle
 

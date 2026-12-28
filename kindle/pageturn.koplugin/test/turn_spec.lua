@@ -67,8 +67,10 @@ local function fake_request(request)
 end
 
 package.loaded["libs/libkoreader-lfs"] = fake_lfs
+local OPDS_DIR = "/tmp/pageturn-opds-test"
 package.loaded["datastorage"] = {
     getFullDataDir = function() return "/mnt/us/koreader" end,
+    getSettingsDir = function() return OPDS_DIR end,
 }
 package.loaded["ltn12"] = {
     source = { string = function(s) return s end },
@@ -726,6 +728,42 @@ check("selection outside a book shows a message", #shown == 1
     and tostring(shown[1].text):find("Open a book first", 1, true) ~= nil)
 check("selection outside a book sends nothing", #fake_udp.sent == 0)
 reader.document = { file = "/mnt/us/documents/test.epub" }
+
+-- ----------------------------------------------------- download credentials
+
+os.execute("mkdir -p " .. OPDS_DIR)
+local opds_file = assert(io.open(OPDS_DIR .. "/opds.lua", "w"))
+opds_file:write([[return { ["servers"] = {
+    [1] = { ["title"] = "bookorbit", ["url"] = "https://books.example.dev/api/v1/opds",
+            ["username"] = "orbit", ["password"] = "orbit-pass" },
+    [2] = { ["title"] = "cwa", ["url"] = "https://books.example.dev/opds",
+            ["username"] = "cwa", ["password"] = "cwa-pass" },
+} }]])
+opds_file:close()
+settings["cwasync"] = {
+    server = "https://books.example.dev/", username = "legacy", password = "legacy-pass",
+}
+
+local cred_user, cred_pass = plugin:credentialsFor(
+    "https://books.example.dev/api/v1/opds/12/download?fileId=3")
+check("BookOrbit fetch uses its OPDS catalog credentials",
+    cred_user == "orbit" and cred_pass == "orbit-pass")
+cred_user, cred_pass = plugin:credentialsFor("https://books.example.dev/opds/12/download")
+check("CWA fetch uses the CWA OPDS catalog credentials",
+    cred_user == "cwa" and cred_pass == "cwa-pass")
+cred_user, cred_pass = plugin:credentialsFor("https://other.example/opds/1/download")
+check("fetch from an unknown server has no credentials",
+    cred_user == nil and cred_pass == nil)
+
+os.remove(OPDS_DIR .. "/opds.lua")
+cred_user, cred_pass = plugin:credentialsFor("https://books.example.dev/opds/12/download")
+check("cwasync credentials are the fallback without an OPDS catalog",
+    cred_user == "legacy" and cred_pass == "legacy-pass")
+local fetch_ok, fetch_err = plugin:fetchBook(
+    "https://unknown.example/opds/1/download|book.epub")
+check("fetch from an unknown server reports missing credentials",
+    fetch_ok == false and tostring(fetch_err):find("no credentials", 1, true) ~= nil)
+os.execute("rm -rf " .. OPDS_DIR)
 
 plugin:stop()
 

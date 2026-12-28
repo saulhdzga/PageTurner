@@ -1263,9 +1263,71 @@ local function safeFilename(name)
     return name
 end
 
--- The Kindle pulls from CWA itself: one hop, no multi-megabyte relay through
--- the phone. Credentials come from cwasync's stored settings, which live in
--- G_reader_settings, so no password is ever sent over the wire.
+-- OPDS catalog credentials live in KOReader's settings/opds.lua. Reading them
+-- on the device lets a BookOrbit download use the BookOrbit OPDS account
+-- without sending a password over UDP from the phone.
+local function opdsServers()
+    local okData, data = pcall(require, "datastorage")
+    if not okData or not data then
+        return {}
+    end
+    local okDir, dir = pcall(function() return data:getSettingsDir() end)
+    if not okDir or type(dir) ~= "string" or dir == "" then
+        return {}
+    end
+    local chunk = loadfile(dir .. "/opds.lua")
+    if not chunk then
+        return {}
+    end
+    local ok, parsed = pcall(chunk)
+    if not ok or type(parsed) ~= "table" or type(parsed["servers"]) ~= "table" then
+        return {}
+    end
+    return parsed["servers"]
+end
+
+local function urlHasPrefix(url, base)
+    if type(url) ~= "string" or type(base) ~= "string" then
+        return false
+    end
+    base = base:gsub("/+$", "")
+    if base == "" then
+        return false
+    end
+    return url == base or url:sub(1, #base + 1) == base .. "/"
+end
+
+local function originOf(url)
+    return tostring(url or ""):match("^(https?://[^/]+)")
+end
+
+-- Basic credentials for one download URL: a matching OPDS catalog entry first
+-- (BookOrbit), then cwasync's CWA server. Nothing is sent over the wire; the
+-- phone only passes the URL and fallback filename over UDP.
+function PageTurn:credentialsFor(url)
+    for _, server in ipairs(opdsServers()) do
+        if type(server) == "table"
+                and type(server.url) == "string"
+                and type(server.username) == "string" and server.username ~= ""
+                and type(server.password) == "string" and server.password ~= ""
+                and urlHasPrefix(url, server.url) then
+            return server.username, server.password
+        end
+    end
+    local sync = G_reader_settings:readSetting("cwasync") or {}
+    if sync.username and sync.password then
+        local server = sync.server
+        if type(server) ~= "string" or server == ""
+                or originOf(url) == originOf(server) then
+            return sync.username, sync.password
+        end
+    end
+    return nil, nil
+end
+
+-- The Kindle pulls from the library server itself: one hop, no multi-megabyte
+-- relay through the phone. Credentials stay on the device so no password is
+-- ever sent over the wire.
 function PageTurn:fetchBook(argument)
     local url, filename = argument:match("^(.-)|(.+)$")
     if not url or not filename then
@@ -1277,15 +1339,15 @@ function PageTurn:fetchBook(argument)
     if filename:match("[/\\]") then
         return false, "filename must not contain a path"
     end
-    local sync = G_reader_settings:readSetting("cwasync") or {}
-    if not (sync.username and sync.password) then
-        return false, "cwasync credentials not configured"
+    local username, password = self:credentialsFor(url)
+    if not username then
+        return false, "no credentials for " .. clip(originOf(url), 60)
     end
     local client, clientErr = httpClientFor(url)
     if not client then
         return false, clientErr
     end
-    local auth = "Basic " .. base64(sync.username .. ":" .. sync.password)
+    local auth = "Basic " .. base64(username .. ":" .. password)
 
     local dest = DOCUMENTS_ROOT .. "/Calibre/" .. filename
     local part = dest .. ".part"

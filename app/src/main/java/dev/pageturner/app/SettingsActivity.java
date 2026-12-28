@@ -99,8 +99,7 @@ public class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         padVertical = prefs.getBoolean(KEY_PAD_VERTICAL, false);
-        backend = BACKEND_BOOKORBIT.equals(prefs.getString(KEY_BACKEND, BACKEND_CWA))
-                ? BACKEND_BOOKORBIT : BACKEND_CWA;
+        backend = LibraryBackend.isBookOrbit(prefs) ? BACKEND_BOOKORBIT : BACKEND_CWA;
         setContentView(buildUi());
         refreshAddress();
         refreshPairing();
