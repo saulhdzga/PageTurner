@@ -1873,8 +1873,17 @@ public class ReadAlongActivity extends Activity {
     private void openSeekChannel() {
         UdpSession session = PageTurnApp.session();
         byte[] key = session == null ? null : session.key();
-        SeekListener listener = new SeekListener(key,
-                push -> ui.post(() -> handleSeek(push)));
+        SeekListener listener = new SeekListener(key, new SeekListener.Handler() {
+            @Override
+            public void onSeek(SeekListener.Seek push) {
+                ui.post(() -> handleSeek(push));
+            }
+
+            @Override
+            public void onMedia(SeekListener.Media push) {
+                ui.post(() -> handleMedia(push));
+            }
+        });
         if (!listener.start()) {
             return;
         }
@@ -1949,6 +1958,27 @@ public class ReadAlongActivity extends Activity {
             PageMatcher.Range match = PassageLocator.locate(active, push.text, anchor);
             ui.post(() -> onSeekLocated(push, match, current, anchor));
         });
+    }
+
+    /**
+     * Handles a playback command on the UI thread.
+     *
+     * <p>The plugin sends explicit play/pause rather than a toggle, so a lost
+     * datagram cannot leave the two sides disagreeing about the transport.
+     * These are the same methods as the on-screen transport and the MediaSession
+     * callbacks, including their asleep and disabled-state guards.
+     */
+    private void handleMedia(SeekListener.Media push) {
+        if (released || player == null) {
+            return;
+        }
+        if ("play".equals(push.action)) {
+            Log.i(TAG, "read-along: phone play requested by Kindle");
+            play();
+        } else if ("pause".equals(push.action)) {
+            Log.i(TAG, "read-along: phone pause requested by Kindle");
+            pause();
+        }
     }
 
     private void onSeekLocated(SeekListener.Seek push, PageMatcher.Range match,
