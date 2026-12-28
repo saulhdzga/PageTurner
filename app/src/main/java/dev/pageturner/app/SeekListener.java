@@ -16,12 +16,14 @@ import java.nio.charset.StandardCharsets;
 import dev.pageturner.core.UdpAuth;
 
 /**
- * Receives selection jumps pushed by the Kindle plugin.
+ * Receives pushes sent by the Kindle plugin: selection jumps and explicit
+ * phone-playback commands.
  *
- * <p>Every other exchange has the phone as the client. A selection jump is the
- * opposite direction: the reader taps "Start audiobook here" on the device and
- * the plugin sends one {@code seek {...}} datagram to this listener. The socket
- * only exists while a read-along screen is open; there is no always-on port.
+ * <p>Every other exchange has the phone as the client. These are the
+ * opposite direction: the reader taps "Start audiobook here" or invokes a
+ * KOReader gesture, and the plugin sends one datagram to this listener. The
+ * socket only exists while a read-along screen is open; there is no always-on
+ * port.
  *
  * <p>A fixed port makes the address in {@code listen <port>} predictable, which
  * is what lets the emulator forward it. The outbound client uses a fresh
@@ -40,9 +42,10 @@ final class SeekListener implements Closeable {
     private static final String TAG = "PageTurner/media";
     /** A selection is a sentence or two; anything larger is not this protocol. */
     private static final int MAX_DATAGRAM = 8192;
-    private static final String PREFIX = "seek ";
+    private static final String SEEK_PREFIX = "seek ";
+    private static final String MEDIA_PREFIX = "media ";
 
-    /** One parsed push; the activity decides what to do with it. */
+    /** One parsed selection push; the activity decides where to seek. */
     static final class Seek {
         final int page;
         final String pos0;
@@ -57,9 +60,21 @@ final class SeekListener implements Closeable {
         }
     }
 
+    /** One parsed playback push. Only {@code play} and {@code pause} are valid. */
+    static final class Media {
+        final String action;
+
+        Media(String action) {
+            this.action = action;
+        }
+    }
+
     interface Handler {
         /** Called on the listener thread; the activity must post to its UI. */
         void onSeek(Seek push);
+
+        /** Called on the listener thread; the activity must post to its UI. */
+        void onMedia(Media push);
     }
 
     /** Null when this phone has no pairing key: pushes are accepted unsigned. */
@@ -137,40 +152,51 @@ final class SeekListener implements Closeable {
         if (key != null) {
             UdpAuth.Envelope envelope = UdpAuth.parseEnvelope(wire);
             if (envelope == null) {
-                Log.w(TAG, "read-along: seek dropped from " + host
+                Log.w(TAG, "read-along: push dropped from " + host
                         + ": unsigned or malformed, and this phone is paired");
                 return;
             }
             if (!UdpAuth.verify(key, envelope)) {
-                Log.w(TAG, "read-along: seek dropped from " + host
+                Log.w(TAG, "read-along: push dropped from " + host
                         + ": bad MAC, counter " + envelope.counter);
                 return;
             }
             if (!replays.accept(host, envelope.counter)) {
-                Log.w(TAG, "read-along: seek dropped from " + host
+                Log.w(TAG, "read-along: push dropped from " + host
                         + ": replayed counter " + envelope.counter);
                 return;
             }
             payload = envelope.payload;
         } else {
             if (wire.startsWith("pt1")) {
-                Log.w(TAG, "read-along: signed seek dropped from " + host
+                Log.w(TAG, "read-along: signed push dropped from " + host
                         + ": this phone has no key");
                 return;
             }
             payload = wire;
         }
-        if (!payload.startsWith(PREFIX)) {
-            Log.w(TAG, "read-along: unexpected datagram from " + host + ": "
-                    + preview(payload));
+        if (payload.startsWith(SEEK_PREFIX)) {
+            Seek push = parse(payload.substring(SEEK_PREFIX.length()));
+            if (push == null) {
+                Log.w(TAG, "read-along: unparsable seek from " + host);
+                return;
+            }
+            handler.onSeek(push);
             return;
         }
-        Seek push = parse(payload.substring(PREFIX.length()));
-        if (push == null) {
-            Log.w(TAG, "read-along: unparsable seek from " + host);
+        if (payload.startsWith(MEDIA_PREFIX)) {
+            String action = payload.substring(MEDIA_PREFIX.length()).trim();
+            if (!"play".equals(action) && !"pause".equals(action)) {
+                Log.w(TAG, "read-along: invalid media action from " + host + ": "
+                        + preview(action));
+                return;
+            }
+            Log.i(TAG, "read-along: media " + action + " received from " + host);
+            handler.onMedia(new Media(action));
             return;
         }
-        handler.onSeek(push);
+        Log.w(TAG, "read-along: unexpected datagram from " + host + ": "
+                + preview(payload));
     }
 
     /** Parses {@code {"page":12,"pos0":"...","pos1":"...","text":"..."}}. */

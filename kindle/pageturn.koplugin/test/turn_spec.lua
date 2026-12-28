@@ -143,6 +143,12 @@ package.loaded["logger"] = {
 }
 package.loaded["gettext"] = function(s) return s end
 package.loaded["apps/reader/readerui"] = { instance = reader }
+local dispatcher_actions = {}
+package.loaded["dispatcher"] = {
+    registerAction = function(_, name, value)
+        dispatcher_actions[name] = value
+    end,
+}
 
 -- The status command reads the power device and the screensaver flag. Both are
 -- plain fields/methods on KOReader's generic device, so the stub mirrors them.
@@ -184,6 +190,27 @@ local function check(label, condition)
         failed = failed + 1
     end
 end
+
+-- Dispatcher actions are the native gesture-manager seam. They must exist even
+-- before Read along registers a phone, because KOReader builds its gesture menu
+-- from these entries.
+plugin:init()
+local play_action = dispatcher_actions["pageturn_phone_play"]
+local pause_action = dispatcher_actions["pageturn_phone_pause"]
+check("dispatcher registers play phone audio", play_action ~= nil)
+check("dispatcher registers pause phone audio", pause_action ~= nil)
+check("play action is labelled for the reader",
+    play_action and play_action.title == "Play phone audio")
+check("pause action is labelled for the reader",
+    pause_action and pause_action.title == "Pause phone audio")
+check("play action uses the documented event",
+    play_action and play_action.category == "none"
+        and play_action.event == "PageTurnPhonePlay" and play_action.general == true)
+check("pause action uses the documented event",
+    pause_action and pause_action.category == "none"
+        and pause_action.event == "PageTurnPhonePause" and pause_action.general == true)
+check("no toggle dispatcher action is registered",
+    dispatcher_actions["pageturn_phone_toggle"] == nil)
 
 -- A turn that happened is a reader who is present.
 hook_calls, replied = 0, nil
@@ -275,7 +302,7 @@ check("status reports the battery", status:find('"battery":69', 1, true) ~= nil)
 check("status reports the cached title",
     status:find('"title":"A test book"', 1, true) ~= nil)
 check("status reports the plugin version",
-    status:find('"version":"2026-11-08-selection1"', 1, true) ~= nil)
+    status:find('"version":"2026-12-05-media2"', 1, true) ~= nil)
 check("status defaults to awake", status:find('"screen":"awake"', 1, true) ~= nil)
 check("status defaults to not charging",
     status:find('"charging":false', 1, true) ~= nil)
@@ -636,6 +663,21 @@ check("missing listener shows a message", #shown == 1
     and tostring(shown[1].text):find("has not registered", 1, true) ~= nil)
 check("missing listener sends nothing", #fake_udp.sent == 0)
 check("missing listener leaves the dialog open", this.closed == 0)
+local selection_no_peer_text = tostring(shown[1].text)
+check("selection keeps its original no-phone text",
+    selection_no_peer_text:find(
+        "The phone has not registered for jumps yet.", 1, true) ~= nil)
+
+-- Playback gestures share the registered-peer check; with no listener they
+-- must report and send nothing rather than raising.
+shown = {}
+fake_udp.sent = {}
+plugin:onPageTurnPhonePlay()
+plugin:onPageTurnPhonePause()
+check("media gesture without a listener sends nothing", #fake_udp.sent == 0)
+check("media gesture without a listener reports", #shown == 2
+    and tostring(shown[1].text):find("has not registered", 1, true) ~= nil
+    and tostring(shown[2].text):find("has not registered", 1, true) ~= nil)
 
 -- The app's listen command records the address and port, and the reply names
 -- both halves of the rule: the IP comes from the datagram, the port from here.
@@ -708,6 +750,48 @@ fake_udp.sent = {}
 pressSelection(selectionThis("Palabras que identifican la posicion elegida"))
 local second = fake_udp.sent[1] and Udauth.parse_envelope(fake_udp.sent[1].data)
 check("each push advances the counter", second ~= nil and second.counter == 2)
+
+-- --------------------------------------------------------- phone playback
+
+-- The same registered peer receives explicit play/pause pushes. Plain when
+-- unpaired; the signed form is checked below.
+reset_settings()
+fake_udp.sent = {}
+plugin:onPageTurnPhonePlay()
+plugin:onPageTurnPhonePause()
+check("play action pushes media play", fake_udp.sent[1]
+    and fake_udp.sent[1].data == "media play")
+check("pause action pushes media pause", fake_udp.sent[2]
+    and fake_udp.sent[2].data == "media pause")
+check("media pushes use the registered peer", fake_udp.sent[1]
+    and fake_udp.sent[1].host == "10.0.0.9" and fake_udp.sent[1].port == 41234)
+
+-- Paired media pushes carry the same authenticated envelope and counter stream
+-- as selection jumps, so the phone can reject forged playback controls.
+reset_settings()
+plugin:handleCommand("pair pt1 " .. auth_key_hex, "10.0.0.14", 4000)
+fake_udp.sent = {}
+plugin:onPageTurnPhonePlay()
+plugin:onPageTurnPhonePause()
+local play_envelope = fake_udp.sent[1] and Udauth.parse_envelope(fake_udp.sent[1].data)
+local pause_envelope = fake_udp.sent[2] and Udauth.parse_envelope(fake_udp.sent[2].data)
+check("paired media push is signed", play_envelope ~= nil)
+check("paired media push carries media play",
+    play_envelope and play_envelope.payload == "media play")
+check("paired media push carries media pause",
+    pause_envelope and pause_envelope.payload == "media pause")
+check("paired media pushes advance the counter",
+    play_envelope and pause_envelope
+        and pause_envelope.counter == play_envelope.counter + 1)
+check("paired media push signs media play",
+    play_envelope ~= nil
+        and Udauth.mac_hex(auth_key, play_envelope.counter, play_envelope.payload)
+            == play_envelope.mac)
+check("media pushes persist the shared push counter",
+    pause_envelope ~= nil
+        and settings["pageturn_udp_push_counter"] == pause_envelope.counter)
+check("unknown media action is refused",
+    plugin:pushMedia("toggle") == false and #fake_udp.sent == 2)
 
 -- A send the socket refuses is reported, never raised.
 fake_udp.fail_send = true

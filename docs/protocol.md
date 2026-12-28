@@ -14,7 +14,7 @@ Default port **9099**.
 | `ok` | `ok` | no-op, connectivity check |
 | `status` | JSON | reading state, battery, frontlight, screen |
 | `text` | JSON | the text of the page on screen, for read-along |
-| `listen <port>` | `ok: listening` / `error: <reason>` | where selection jumps are pushed |
+| `listen <port>` | `ok: listening` / `error: <reason>` | where selection jumps and playback controls are pushed |
 | `list` | JSON | up to 20 recent books (reading history) |
 | `ls [path]` | JSON | installed documents under `/mnt/us` |
 | `open <path>` | `ok:<api>` / `error: <reason>` | open a book by absolute path |
@@ -103,7 +103,7 @@ Settings in `G_reader_settings`:
 | `pageturn_udp_key` | 64 hex characters, the pairing key |
 | `pageturn_udp_strict` | refuse unsigned datagrams when a key exists |
 | `pageturn_udp_counter` | persisted high-water mark |
-| `pageturn_udp_push_counter` | counter of the last selection jump pushed to the phone |
+| `pageturn_udp_push_counter` | counter of the last selection or playback push to the phone |
 
 Strict mode is **off by default**, including after pairing. With a key and
 strict off, a signed packet is verified and an unsigned one is logged as
@@ -185,9 +185,9 @@ details matter and both were measured on the device, not assumed:
 
 Control characters are replaced with spaces, so the reply is single-line JSON.
 
-## Selection jumps (`listen` and `seek`)
+## Selection jumps and phone playback (`listen`, `seek`, `media`)
 
-Every other command has the phone as the client. A selection jump inverts that.
+Every other command has the phone as the client. These pushes invert that.
 While a Read along screen is open, the app binds a UDP listener (port **9190**)
 and sends:
 
@@ -224,6 +224,21 @@ Rules, all of them deliberate:
   shows an `InfoMessage` on the Kindle and nothing else happens.
 - The app accepts a match only at or above the shared 0.70 confidence floor.
   A miss changes no audio and is logged at `PageTurner/media`.
+
+### Phone playback
+
+The plugin registers two actions with KOReader's Dispatcher, so they appear in
+the native gesture manager:
+
+- **Play phone audio** sends `media play`.
+- **Pause phone audio** sends `media pause`.
+
+They use the learned `listen` peer, the same signed envelope when paired, and
+the same no-retry rule as a selection jump. They are explicit actions rather
+than a toggle: if a datagram is lost, the next gesture still names the intended
+state instead of inverting an unknown one. The phone routes both through the
+same transport methods as its on-screen controls, so the asleep-Kindle and
+disabled-player guards still apply.
 
 `listen` is an ordinary command, so it is signed when the phone is paired. An
 old plugin answers `error: unknown command`; the app logs it and the device

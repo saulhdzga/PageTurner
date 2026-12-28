@@ -2,6 +2,7 @@ local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Dispatcher = require("dispatcher")
 local logger = require("logger")
 local socket = require("socket")
 local ltn12 = require("ltn12")
@@ -53,10 +54,12 @@ local Udauth = dofile(module_dir .. "udauth.lua")
     public for reads and token-gated for writes; see docs/protocol.md and
     ops/shots/README.md for the tradeoff.
 
-    Selection jumps are the one push the plugin sends. `listen <port>` records
-    the phone that opened a read-along session, and "Start audiobook here" in
-    the text-selection dialog pushes one `seek {...}` datagram to that address.
-    It is signed with the same envelope when a key is paired.
+    Selection jumps and phone playback are the pushes the plugin sends.
+    `listen <port>` records the phone that opened a read-along session.
+    "Start audiobook here" pushes one `seek {...}` datagram, while the
+    Dispatcher actions "Play phone audio" and "Pause phone audio" push
+    `media play` or `media pause`. They are signed with the same envelope when
+    a key is paired.
 
     Every handler is pcall-wrapped and the scheduled tick never raises: an
     error inside a UIManager task takes the whole application down.
@@ -86,7 +89,7 @@ local COUNTER_PERSIST_DELTA = 32
 local DEFAULT_DATA_DIR = "/mnt/us/koreader"
 
 -- Bumped on every change so `diag` can prove which build is actually loaded.
-local PLUGIN_VERSION = "2026-11-08-selection1"
+local PLUGIN_VERSION = "2026-12-05-media2"
 
 -- KOReader opens all of these; anything else in the tree is cover art,
 -- sidecars or the plugin itself.
@@ -263,7 +266,26 @@ local PageTurn = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+-- Native gesture-manager actions. KOReader rebuilds its gesture menu from
+-- Dispatcher registrations, so these must exist as soon as the plugin loads,
+-- not only after Read along has registered a phone.
+function PageTurn:onDispatcherRegisterActions()
+    Dispatcher:registerAction("pageturn_phone_play", {
+        category = "none",
+        event = "PageTurnPhonePlay",
+        title = _("Play phone audio"),
+        general = true,
+    })
+    Dispatcher:registerAction("pageturn_phone_pause", {
+        category = "none",
+        event = "PageTurnPhonePause",
+        title = _("Pause phone audio"),
+        general = true,
+    })
+end
+
 function PageTurn:init()
+    self:onDispatcherRegisterActions()
     self.port = G_reader_settings:readSetting("pageturn_port") or DEFAULT_PORT
     -- The menu may not exist yet depending on which UI is constructing us.
     if self.ui and self.ui.menu then
@@ -725,14 +747,13 @@ local function nextPushCounter()
     return shared.pushCounter
 end
 
--- One datagram, no retry. A lost seek is one more tap away, and a retry would
--- need an acknowledgement the app does not send.
-function PageTurn:pushSeek(payload)
+-- One datagram, no retry. A lost push is one more gesture or tap away, and a
+-- retry would need an acknowledgement the app does not send.
+function PageTurn:pushToPhone(payload, what, no_peer_text)
     local peer = shared.peer
     if not (peer and shared.udp) then
-        logger.info("PageTurn: selection not sent; no phone registered")
-        notify(_("The phone has not registered for jumps yet. "
-            .. "Open Read along on the phone, then try again."))
+        logger.info("PageTurn: " .. what .. " not sent; no phone registered")
+        notify(no_peer_text)
         return false
     end
     local key = authKey()
@@ -742,12 +763,37 @@ function PageTurn:pushSeek(payload)
     end
     local ok, sent, err = pcall(shared.udp.sendto, shared.udp, wire, peer.host, peer.port)
     if not ok or not sent then
-        logger.warn("PageTurn: selection push failed", err or sent)
+        logger.warn("PageTurn: " .. what .. " push failed", err or sent)
         notify(_("Could not reach the phone. Is Read along still open?"))
         return false
     end
-    logger.info("PageTurn: selection pushed to", peer.host, peer.port,
+    logger.info("PageTurn: " .. what .. " pushed to", peer.host, peer.port,
         key and "signed" or "plain")
+    return true
+end
+
+function PageTurn:pushSeek(payload)
+    return self:pushToPhone(payload, "selection",
+        _("The phone has not registered for jumps yet. "
+            .. "Open Read along on the phone, then try again."))
+end
+
+function PageTurn:pushMedia(action)
+    if action ~= "play" and action ~= "pause" then
+        return false
+    end
+    return self:pushToPhone("media " .. action, "phone playback",
+        _("The phone has not registered for controls yet. "
+            .. "Open Read along on the phone, then try again."))
+end
+
+function PageTurn:onPageTurnPhonePlay()
+    self:pushMedia("play")
+    return true
+end
+
+function PageTurn:onPageTurnPhonePause()
+    self:pushMedia("pause")
     return true
 end
 
